@@ -9,16 +9,16 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use abi::{Error, Message};
 use lockfree::mailbox::Mailbox;
+use lockfree::pool::Pool;
 use spin::{Mutex, Once};
 
 use crate::sched::{self, Hart};
 
-/// Upper bound on live actors. Each per-hart run queue is sized to this, so
-/// a run queue can never overflow (an actor is on at most one queue).
+/// Upper bound on live actors.
 pub const MAX_ACTORS: usize = 4096;
 /// Default mailbox bound (the design's "bounded mailboxes").
 pub const MAILBOX_CAPACITY: usize = 1024;
@@ -65,6 +65,11 @@ pub struct Actor {
     pub id: ActorId,
     pub status: AtomicU8,
     pub mailbox: Mailbox<Envelope>,
+    /// Notification word (design review change D). Interrupts and timer
+    /// expiries OR a bit in here instead of queueing an envelope, so
+    /// kernel-originated events never allocate, never fail with `Full` and
+    /// coalesce during a storm. No banker is charged for them.
+    pub notify: AtomicU64,
     /// Only touched by the hart that holds the actor in `Running`.
     behaviour: UnsafeCell<Behaviour>,
 }
@@ -81,6 +86,26 @@ impl Actor {
             2 => Status::Running,
             _ => Status::Dead,
         }
+    }
+
+    /// True if a message or a notification is waiting. Safe from any hart.
+    pub fn has_work(&self) -> bool {
+        self.mailbox.len() > 0 || self.notify.load(SeqCst) != 0
+    }
+
+    /// Next thing to deliver: pending notification bits first, as one
+    /// `#notify(bits)` message (the runtime maps bits to the `#irq` or
+    /// `#timeout` the actor registered), then the oldest mailbox message.
+    ///
+    /// # Safety
+    /// Caller must hold this actor in the `Running` state.
+    pub unsafe fn next_envelope(&self, hart: &Hart, pools: &[Pool<Envelope>]) -> Option<Envelope> {
+        let bits = self.notify.swap(0, SeqCst);
+        if bits != 0 {
+            let msg = Message::with(abi::tag!("notify"), [bits]);
+            return Some(Envelope { msg, badge: 0, reply: None, trace_seq: hart.next_seq() });
+        }
+        self.mailbox.pop(pools, hart.id)
     }
 
     /// # Safety
@@ -139,6 +164,7 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
         id,
         status: AtomicU8::new(Status::Idle as u8),
         mailbox: Mailbox::new(MAILBOX_CAPACITY),
+        notify: AtomicU64::new(0),
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
@@ -162,13 +188,34 @@ pub fn send(hart: &Hart, target: ActorId, reply: Option<ActorId>, msg: Message, 
         return Err(Error::Dead);
     }
     let env = Envelope { msg, badge, reply, trace_seq: hart.next_seq() };
-    a.mailbox.push(env).map_err(|_| Error::Full)?;
+    // SAFETY: the pool indexed by this hart's id belongs to this hart.
+    unsafe { a.mailbox.push(env, &sched::pools()[hart.id]) }.map_err(|_| Error::Full)?;
     // Only the sender that moves Idle -> Queued puts the actor on a run
     // queue. If the actor is Running, its hart re-checks the mailbox after
     // it sets Idle, so the message is not missed.
+    wake(hart, a, target);
+    Ok(())
+}
+
+/// Queue an actor that has new work if it is idle. The fence pairs with the
+/// one after `run_actor` stores Idle: either we see Idle and queue the actor,
+/// or that hart sees our work and requeues it (see lockfree's protocol_model).
+fn wake(hart: &Hart, a: &Actor, id: ActorId) {
+    fence(SeqCst);
     if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
-        sched::enqueue(hart, target);
+        sched::enqueue(hart, id, sched::Place::Next);
     }
+}
+
+/// Raise notification bits on an actor and queue it if it is idle. Used for
+/// interrupts and timer expiries; never allocates and never fails with Full.
+pub fn notify(hart: &Hart, target: ActorId, bits: u64) -> Result<(), Error> {
+    let a = get(target)?;
+    if a.status() == Status::Dead {
+        return Err(Error::Dead);
+    }
+    a.notify.fetch_or(bits, SeqCst);
+    wake(hart, a, target);
     Ok(())
 }
 
@@ -185,6 +232,10 @@ impl Ctx<'_> {
 
     pub fn send(&mut self, target: ActorId, reply: Option<ActorId>, msg: Message) -> Result<(), Error> {
         send(self.hart, target, reply, msg, 0)
+    }
+
+    pub fn notify(&mut self, target: ActorId, bits: u64) -> Result<(), Error> {
+        notify(self.hart, target, bits)
     }
 
     /// Send to the envelope's continuation, if it has one.

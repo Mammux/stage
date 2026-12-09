@@ -5,33 +5,66 @@ computational primitive is sending a message to an actor, after Hewitt, Bishop
 and Steiger (1973). The reference target is QEMU's `virt` machine with 4 harts.
 
 The design lives in the project's design document ("Actor OS on RISC-V — Rust
-design document"). This repository follows its eight milestones in order.
+design document"), amended by the design review ("Stage design review:
+strengths, weaknesses and proposed changes"), all of whose recommendations
+were adopted. This repository follows the milestones in order.
 
 ## Status
 
 | # | Milestone | State |
 |---|-----------|-------|
 | 1 | Hello, hart: boot under OpenSBI, device tree summary, clean exit | done |
-| 2 | Kernel actors on one hart: mailbox, run queue, ping-pong of 1,000,000 messages | done |
-| 3 | All harts: HSM start, per-hart Chase–Lev run queues, stealing, IPI wakeups | done |
-| 4 | Traps and the timer: trap vector, timer actor, PLIC interrupts as messages | next |
-| 5 | User mode and capabilities: Sv39 domains, five syscalls, cap tables, root actor | |
-| 6 | Banker and preemption | |
+| 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
+| 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
+| 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | next (notification bits already in) |
+| 5 | User mode and capabilities: Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
+| 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
 | 7 | virtio-blk and a read-only file system | |
-| 8 | Meta-actors and tracing | |
+| 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
 | Demo | -smp 1 | -smp 4 |
 |------|--------|--------|
-| pingpong, 1,000,000 messages | ~820k msg/s | ~650k msg/s |
+| pingpong, 1,000,000 messages | 1.2–1.9M msg/s | 1.0–1.3M msg/s |
 | fanout, 1000 rounds × 32 workers, same result every round | 1.6 s | 0.5 s (4 harts busy) |
+| notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
+
+A full `demo=all` run on 4 harts delivers over a million messages with fewer
+than 300 envelope nodes ever allocated, because pools recycle them.
+
+## Design review changes
+
+All recommendations of the design review were adopted and the design document
+was updated to match. What is already built:
+
+* **Run queue:** a bounded FIFO ring per hart (owner pops the oldest, thieves
+  steal half in one step), a one-entry LIFO slot for the most recently woken
+  actor (never stolen, at most 3 picks in a row) and an overflow queue for
+  when the ring is full. This replaces the original Chase–Lev deque.
+* **Envelope pools:** mailbox nodes come from the sending hart's pool. A hart
+  that delivers another hart's node pushes it onto that pool's remote free
+  list (a lock-free stack), and the owner takes the whole list in one swap
+  when its local list runs dry.
+* **Notification bits (change D):** each actor has a notification word.
+  Interrupts and alarms OR bits into it and queue the actor; the kernel
+  delivers pending bits first as one `#notify(bits)`. Never allocates, never
+  `Full`, coalesces under storms, costs no budget. An actor is runnable when
+  its mailbox or its notification word is non-empty.
+
+The rest lands with later milestones, as listed in the status table above
+and in the design document: capabilities installed at delivery (C), `#broken`
+and `#monitor` (B) and the register ABI with `send_done` and direct handoff
+(A) in milestone 5; `#writable` (E) and kill-on-overrun in milestone 6; proxy
+actors instead of a kernel meta layer (F) in milestone 8.
 
 ## Layout
 
 ```
 abi/        no_std types shared with user space: Message, CapSlot, syscall numbers, tag!()
-lockfree/   no_std lock-free Mailbox (Vyukov MPSC, bounded) and Chase–Lev deque
+lockfree/   no_std lock-free Mailbox (Vyukov MPSC, bounded), per-hart node Pool with
+            remote free lists, FIFO LocalQueue with steal-half, and a loom model
+            of the actor status protocol
 kernel/     the S-mode kernel binary
   src/boot.S      _start, BSS clear, per-hart stacks, secondary entry
   src/main.rs     kmain, secondary_main, panic handler
@@ -39,12 +72,13 @@ kernel/     the S-mode kernel binary
   src/mem/        kernel heap and bitmap frame allocator
   src/actor.rs    Actor, actor table, send, Ctx
   src/sched.rs    per-hart run queues, stealing, idle/wake
-  src/demos.rs    milestone demos (hello, pingpong, fanout)
+  src/demos.rs    milestone demos (hello, pingpong, fanout, notify)
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
 ```
 
-The mailbox and deque live in their own crate (rather than `kernel/src/mailbox.rs`
-as the design sketches) so they can be tested on the host and under loom.
+The mailbox, pools and run queue live in their own crate (rather than
+`kernel/src/mailbox.rs` as the design sketches) so they can be tested on the
+host and under loom.
 
 ## Build and run
 
@@ -62,7 +96,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, a comma-separated list, or `demo=all` (the default).
+`demo=fanout`, `demo=notify`, a comma-separated list, or `demo=all` (the default).
 
 ## How the multi-hart core works
 
@@ -72,12 +106,20 @@ The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`
 * A hart runs an actor only after winning `Queued -> Running`, so an actor
   never runs on two harts at once. After a batch of up to 16 messages it sets
   `Idle` and re-checks the mailbox, which catches a sender that saw `Running`.
-* A newly queued actor goes on the sending hart's queue. That hart sends an IPI
-  to one idle hart only when it has more than one actor queued, so a ping-pong
-  pair stays on one hart while fan-out work spreads.
-* Idle harts set a flag, re-check every queue, then `wfi`. A fence on both
-  sides guarantees that either the sender sees the flag or the idle hart sees
-  the work.
+* A newly woken actor goes into the sending hart's LIFO slot, pushing any
+  previous occupant to the back of the FIFO ring. An actor that used up its
+  batch also goes to the back.
+* The hart sends an IPI to one idle hart only when its ring holds work (the
+  LIFO slot is not stealable), so a ping-pong pair stays on one hart while
+  fan-out work spreads.
+* Idle harts set a flag, re-check their own queues and try to steal, then
+  `wfi`. A SeqCst fence on both sides guarantees that either the sender sees
+  the flag or the idle hart sees the work.
+* The same fence pattern sits between "push work" and "try Idle -> Queued" in
+  `send`/`notify`, and between "store Idle" and "re-check for work" in
+  `run_actor`. The loom model in `lockfree/src/protocol_model.rs` checks that
+  no message or bit is left on an unqueued actor. (Loom treats SeqCst loads
+  and stores as acquire/release, so it finds a lost wakeup without the fences.)
 
 ## Simplifications so far (to be lifted by later milestones)
 
@@ -90,4 +132,3 @@ The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
 * Actor memory is never freed (the design leaves reclamation out of the first version).
-* Mailbox nodes come from the kernel heap rather than a per-hart pool.

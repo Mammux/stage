@@ -64,7 +64,7 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str) -> Command {
 }
 
 /// (bootargs, expected minimum seconds budget)
-const TESTS: &[(&str, u64)] = &[("demo=hello", 20), ("demo=pingpong", 120), ("demo=fanout", 300)];
+const TESTS: &[(&str, u64)] = &[("demo=hello", 20), ("demo=pingpong", 120), ("demo=fanout", 300), ("demo=notify", 120)];
 
 fn main() {
     let mut argv = env::args().skip(1);
