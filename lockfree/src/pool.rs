@@ -97,6 +97,16 @@ pub unsafe fn release<T>(n: *mut Node<T>, pools: &[Pool<T>], me: usize) {
     }
 }
 
+/// Drop the value in a reserved node that will not be delivered, and
+/// return the node to its pool.
+///
+/// # Safety
+/// As for [`release`]; `n` must come from [`Pool::alloc`] and not be queued.
+pub unsafe fn discard<T>(n: *mut Node<T>, pools: &[Pool<T>], me: usize) {
+    (*n).value.with_mut(|v| drop((*v).take()));
+    release(n, pools, me);
+}
+
 fn free_list<T>(mut n: *mut Node<T>) {
     while !n.is_null() {
         let next = unsafe { (*n).next.load(Relaxed) };

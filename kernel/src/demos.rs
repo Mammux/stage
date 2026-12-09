@@ -10,7 +10,8 @@ use crate::arch;
 use crate::kprintln;
 use crate::sched::{self, Hart};
 
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify"];
+/// `echo` is left out of `all` because it waits for keyboard input.
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -38,12 +39,20 @@ pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
             let hs = sched::harts();
             for h in hs {
                 kprintln!(
-                    "hart {}: {} messages delivered, {} steals, {} envelope nodes allocated",
+                    "hart {}: {} messages delivered, {} steals, {} envelope nodes allocated, {} ticks",
                     h.id,
                     h.delivered.load(core::sync::atomic::Ordering::Relaxed),
                     h.steals.load(core::sync::atomic::Ordering::Relaxed),
-                    sched::pools()[h.id].created()
+                    sched::pools()[h.id].created(),
+                    h.ticks.load(core::sync::atomic::Ordering::Relaxed)
                 );
+            }
+            // Interrupts must become notification bits or reserved envelopes:
+            // no heap allocation may happen inside the trap handler, ever.
+            let trap_allocs: u64 = hs.iter().map(|h| h.trap_allocs.load(core::sync::atomic::Ordering::Relaxed)).sum();
+            if trap_allocs != 0 {
+                kprintln!("{trap_allocs} heap allocation(s) inside the trap handler");
+                failures += 1;
             }
             if failures == 0 {
                 kprintln!("PASS");
@@ -66,6 +75,8 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "pingpong" => pingpong(cx, done, tb),
         "fanout" => fanout(cx, done, tb),
         "notify" => notify_storm(cx, done),
+        "timer" => timer_demo(cx, done),
+        "echo" => echo(cx, done),
         _ => return false,
     }
     true
@@ -257,4 +268,117 @@ fn notify_storm(cx: &mut Ctx, done: ActorId) {
         });
         cx.send(producer, None, Message::new(tag!("go"))).unwrap();
     }
+}
+
+/// Milestone 4: `#after` timeouts fire on time and in deadline order, an
+/// `#alarm` arrives as a notification bit, and `#now` answers.
+fn timer_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::timer;
+    const DELAYS_MS: [u64; 5] = [200, 5, 100, 20, 50];
+    const ALARM_MS: u64 = 30;
+    const ALARM_BIT: u64 = 3;
+    const TOLERANCE_MS: u64 = 10;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let timer_actor = svc.timer;
+    let mut fired: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    let (mut max_late_us, mut early, mut alarm_late_us, mut alarm_seen, mut now_ok) = (0u64, false, 0u64, false, false);
+    let mut t_alarm_req = 0u64;
+    let demo = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        match env.msg.tag {
+            t if t == tag!("start") => {
+                let now = arch::time();
+                for (i, ms) in DELAYS_MS.iter().enumerate() {
+                    let m = Message::with(tag!("after"), [timer::ms_to_ticks(*ms), tag!("fired"), i as u64, now]);
+                    cx.send(timer_actor, Some(me), m).unwrap();
+                }
+                t_alarm_req = now;
+                cx.send(timer_actor, Some(me), Message::with(tag!("alarm"), [timer::ms_to_ticks(ALARM_MS), ALARM_BIT])).unwrap();
+                cx.send(timer_actor, Some(me), Message::new(tag!("now"))).unwrap();
+            }
+            t if t == tag!("now") => now_ok = env.msg.data[0] > 0,
+            t if t == tag!("notify") => {
+                if env.msg.data[0] & (1 << ALARM_BIT) != 0 {
+                    alarm_seen = true;
+                    let due = t_alarm_req + timer::ms_to_ticks(ALARM_MS);
+                    let now = arch::time();
+                    early |= now < due;
+                    alarm_late_us = timer::ticks_to_us(now.saturating_sub(due));
+                }
+            }
+            t if t == tag!("fired") => {
+                let (i, requested) = (env.msg.data[0], env.msg.data[1]);
+                let due = requested + timer::ms_to_ticks(DELAYS_MS[i as usize]);
+                let now = arch::time();
+                early |= now < due;
+                max_late_us = max_late_us.max(timer::ticks_to_us(now.saturating_sub(due)));
+                fired.push(DELAYS_MS[i as usize]);
+                if fired.len() == DELAYS_MS.len() {
+                    let in_order = fired.windows(2).all(|w| w[0] <= w[1]);
+                    let ok = in_order && !early && alarm_seen && now_ok && max_late_us < TOLERANCE_MS * 1000 && alarm_late_us < TOLERANCE_MS * 1000;
+                    kprintln!(
+                        "RESULT timer: #after fired in order {:?} (in order: {in_order}), max lateness {max_late_us} us, early: {early}; #alarm bit seen: {alarm_seen}, lateness {alarm_late_us} us; #now: {now_ok}",
+                        fired
+                    );
+                    cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                    cx.stop();
+                }
+            }
+            _ => {}
+        }
+    });
+    cx.send(demo, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Milestone 4: typing into the QEMU console echoes through the console
+/// actor. Ends at `q`. Also reports how many UART interrupts were claimed,
+/// how many `#notify` deliveries they turned into, and how many heap
+/// allocations happened inside the trap handler (must be zero).
+fn echo(cx: &mut Ctx, done: ActorId) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(console) = crate::SERVICES.get().unwrap().console else {
+        kprintln!("RESULT echo: no console");
+        cx.send(done, None, Message::with(tag!("done"), [0])).unwrap();
+        return;
+    };
+    let (mut bytes, mut dropped) = (0u64, 0u64);
+    let e = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        match env.msg.tag {
+            t if t == tag!("start") => {
+                cx.send(console, Some(me), Message::new(tag!("subscribe"))).unwrap();
+            }
+            t if t == tag!("subscribed") => kprintln!("echo: type something, end with q"),
+            t if t == tag!("byte") => {
+                let b = env.msg.data[0];
+                bytes += 1;
+                if b == b'\r' as u64 {
+                    cx.send(console, None, Message::with(tag!("putc"), [b'\r' as u64])).unwrap();
+                    cx.send(console, None, Message::with(tag!("putc"), [b'\n' as u64])).unwrap();
+                } else if cx.send(console, None, Message::with(tag!("putc"), [b])).is_err() {
+                    dropped += 1;
+                }
+                if b == b'q' as u64 {
+                    // Report once the console has written everything.
+                    cx.send(console, Some(me), Message::new(tag!("sync"))).unwrap();
+                }
+            }
+            t if t == tag!("synced") => {
+                {
+                    let trap_allocs: u64 = sched::harts().iter().map(|h| h.trap_allocs.load(Relaxed)).sum();
+                    let claimed = crate::irq::CLAIMED.load(Relaxed);
+                    let notifies = crate::uart::NOTIFIES.load(Relaxed);
+                    kprintln!("");
+                    kprintln!(
+                        "RESULT echo: {bytes} bytes echoed ({dropped} dropped), {claimed} UART interrupts claimed -> {notifies} #notify deliveries, {trap_allocs} heap allocations in the trap handler"
+                    );
+                    cx.send(done, None, Message::with(tag!("done"), [(trap_allocs == 0 && dropped == 0) as u64])).unwrap();
+                    cx.stop();
+                }
+            }
+            _ => {}
+        }
+    });
+    cx.send(e, None, Message::new(tag!("start"))).unwrap();
 }

@@ -3,6 +3,8 @@
 use core::arch::asm;
 
 pub const SIE_SSIE: usize = 1 << 1;
+pub const SIE_STIE: usize = 1 << 5;
+pub const SIE_SEIE: usize = 1 << 9;
 pub const SIP_SSIP: usize = 1 << 1;
 
 #[inline(always)]
@@ -44,4 +46,50 @@ pub fn tp() -> usize {
 #[inline(always)]
 pub fn interrupts_off() {
     unsafe { asm!("csrci sstatus, 2") };
+}
+
+#[inline(always)]
+pub fn set_stvec(v: usize) {
+    unsafe { asm!("csrw stvec, {}", in(reg) v) };
+}
+
+#[inline(always)]
+pub fn scause() -> usize {
+    let v: usize;
+    unsafe { asm!("csrr {}, scause", out(reg) v) };
+    v
+}
+
+#[inline(always)]
+pub fn stval() -> usize {
+    let v: usize;
+    unsafe { asm!("csrr {}, stval", out(reg) v) };
+    v
+}
+
+/// Briefly enable supervisor interrupts so pending ones are taken here,
+/// at a point where no handler or kernel lock is active.
+#[inline(always)]
+pub fn interrupt_window() {
+    unsafe { asm!("csrsi sstatus, 2", "nop", "csrci sstatus, 2") };
+}
+
+#[inline(always)]
+pub fn read32(addr: usize) -> u32 {
+    unsafe { core::ptr::read_volatile(addr as *const u32) }
+}
+
+#[inline(always)]
+pub fn write32(addr: usize, v: u32) {
+    unsafe { core::ptr::write_volatile(addr as *mut u32, v) }
+}
+
+#[inline(always)]
+pub fn read8(addr: usize) -> u8 {
+    unsafe { core::ptr::read_volatile(addr as *const u8) }
+}
+
+#[inline(always)]
+pub fn write8(addr: usize, v: u8) {
+    unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
 }

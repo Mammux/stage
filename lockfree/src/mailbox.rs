@@ -87,6 +87,19 @@ impl<T> Mailbox<T> {
         Ok(())
     }
 
+    /// Enqueue a node reserved earlier with [`Pool::alloc`], ignoring the
+    /// bound. Used for kernel-originated messages (timeouts, replies,
+    /// notices) whose envelope was set aside when the request was made, so
+    /// delivering them can neither allocate nor fail.
+    ///
+    /// # Safety
+    /// `node` must come from `Pool::alloc` and not be in any queue.
+    pub unsafe fn push_reserved(&self, node: *mut Node<T>) {
+        self.len.fetch_add(1, SeqCst);
+        let prev = self.head.swap(node, AcqRel);
+        (*prev).next.store(node, SeqCst);
+    }
+
     /// Dequeue the oldest value, releasing the old stub node to its pool.
     ///
     /// # Safety
@@ -160,6 +173,20 @@ mod tests {
             assert_eq!(mb.push(3, &pools[0]), Err(Full(3)));
             mb.pop(&pools, 0);
             mb.push(3, &pools[0]).unwrap();
+        }
+    }
+
+    #[test]
+    fn reserved_push_ignores_bound() {
+        let pools = [Pool::new(0)];
+        let mb = Mailbox::new(1);
+        unsafe {
+            mb.push(1, &pools[0]).unwrap();
+            let n = pools[0].alloc(2);
+            mb.push_reserved(n);
+            assert_eq!(mb.len(), 2);
+            assert_eq!(mb.pop(&pools, 0), Some(1));
+            assert_eq!(mb.pop(&pools, 0), Some(2));
         }
     }
 

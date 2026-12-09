@@ -17,6 +17,8 @@ use spin::{Mutex, Once};
 
 use crate::actor::{self, ActorId, Ctx, Envelope, Status};
 use crate::arch;
+use crate::timer::{self, TimerQueue};
+use crate::trap;
 
 /// Messages delivered to one actor before the hart moves on.
 pub const BATCH: usize = 16;
@@ -43,6 +45,15 @@ pub struct Hart {
     rng: AtomicU64,
     pub delivered: AtomicU64,
     pub steals: AtomicU64,
+    /// This hart's timer queue. Touched by actor handlers on this hart and
+    /// by its timer interrupt, which never interrupts a handler.
+    pub timers: Mutex<TimerQueue>,
+    /// Kernel ticks seen by this hart.
+    pub ticks: AtomicU64,
+    /// Set while the trap handler runs (the allocator counts allocations
+    /// made inside it; there should be none).
+    pub in_trap: AtomicBool,
+    pub trap_allocs: AtomicU64,
 }
 
 impl Hart {
@@ -58,6 +69,10 @@ impl Hart {
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15 ^ (id as u64 + 1)),
             delivered: AtomicU64::new(0),
             steals: AtomicU64::new(0),
+            timers: Mutex::new(TimerQueue::new()),
+            ticks: AtomicU64::new(0),
+            in_trap: AtomicBool::new(false),
+            trap_allocs: AtomicU64::new(0),
         }
     }
 
@@ -102,14 +117,21 @@ pub fn harts() -> &'static [Hart] {
 pub fn enter(hartid: usize) -> &'static Hart {
     let h = &harts()[hartid];
     arch::set_tp(h as *const Hart as usize);
-    arch::sie_set(arch::SIE_SSIE);
+    trap::init_hart();
+    timer::init_hart(h);
     h
 }
 
 /// The current hart, via `tp`.
-#[allow(dead_code)]
 pub fn current() -> &'static Hart {
     unsafe { &*(arch::tp() as *const Hart) }
+}
+
+/// The current hart, if this hart has called `enter`.
+pub fn try_current() -> Option<&'static Hart> {
+    let hs = HARTS.get()?;
+    let tp = arch::tp();
+    hs.iter().find(|h| *h as *const Hart as usize == tp)
 }
 
 /// Hart id if this hart has called `enter` (used by the logger during boot).
@@ -215,6 +237,8 @@ fn next(hart: &Hart) -> Option<ActorId> {
 /// The scheduler loop. From here on, everything is message delivery.
 pub fn run(hart: &'static Hart) -> ! {
     loop {
+        // Pending interrupts are taken here, between actors.
+        arch::interrupt_window();
         match next(hart) {
             Some(id) => run_actor(hart, id),
             None => idle(hart),
@@ -257,6 +281,8 @@ fn idle(hart: &Hart) {
         run_actor(hart, id);
         return;
     }
+    // Wakes on any interrupt enabled in `sie` (IPI, timer, external) even
+    // with interrupts globally off; the loop's window then takes it.
     arch::wfi();
     arch::sip_clear(arch::SIP_SSIP);
     hart.idle.store(false, Relaxed);
