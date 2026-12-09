@@ -63,8 +63,37 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str) -> Command {
     c
 }
 
-/// (bootargs, expected minimum seconds budget)
-const TESTS: &[(&str, u64)] = &[("demo=hello", 20), ("demo=pingpong", 120), ("demo=fanout", 300), ("demo=notify", 120)];
+struct Test {
+    args: &'static str,
+    secs: u64,
+    /// Bytes typed into the console (QEMU's stdin).
+    input: fn() -> Vec<u8>,
+    /// Text that must appear in the output besides PASS.
+    expect: &'static str,
+    /// Output that means the kernel is ready for `input`.
+    ready: &'static str,
+}
+
+fn no_input() -> Vec<u8> {
+    Vec::new()
+}
+
+/// A line, then a 3000-byte burst to cause an interrupt storm, then `q`.
+fn echo_input() -> Vec<u8> {
+    let mut v = b"hello stage\r".to_vec();
+    v.extend(std::iter::repeat_n(b'x', 3000));
+    v.extend(b"\rq");
+    v
+}
+
+const TESTS: &[Test] = &[
+    Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "" },
+    Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "" },
+    Test { args: "demo=fanout", secs: 300, input: no_input, expect: "", ready: "" },
+    Test { args: "demo=notify", secs: 120, input: no_input, expect: "", ready: "" },
+    Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "" },
+    Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q" },
+];
 
 fn main() {
     let mut argv = env::args().skip(1);
@@ -97,10 +126,11 @@ fn main() {
             let k = build_kernel(o.release);
             let mut failed = 0;
             for smp in [1, 4] {
-                for (args, secs) in TESTS {
+                for t in TESTS {
+                    let args = t.args;
                     let t0 = Instant::now();
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, args), Duration::from_secs(*secs));
-                    let pass = ok && out.contains("PASS");
+                    let (ok, out) = run_with_timeout(qemu(&k, smp, args), Duration::from_secs(t.secs), &(t.input)(), t.ready);
+                    let pass = ok && out.contains("PASS") && out.contains(t.expect);
                     println!(
                         "{} {args:<16} -smp {smp}  ({:.1}s)",
                         if pass { "ok  " } else { "FAIL" },
@@ -128,28 +158,70 @@ fn main() {
     }
 }
 
-fn run_with_timeout(mut cmd: Command, limit: Duration) -> (bool, String) {
+/// Run QEMU, typing `input` into the console once the kernel has printed
+/// `ready` (the UART drops anything typed before its driver is up, as real
+/// hardware does). Returns (exited successfully, combined output).
+fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str) -> (bool, String) {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_empty() { Stdio::null() } else { Stdio::piped() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("run qemu");
+    let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let readers: Vec<_> = [
+        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+        Box::new(child.stderr.take().unwrap()),
+    ]
+    .into_iter()
+    .map(|mut r| {
+        let out = out.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = r.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                out.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        })
+    })
+    .collect();
+    if let Some(mut stdin) = child.stdin.take() {
+        let (input, ready, out) = (input.to_vec(), ready.as_bytes().to_vec(), out.clone());
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            while !out.lock().unwrap().windows(ready.len().max(1)).any(|w| w == ready.as_slice()) {
+                if start.elapsed() > Duration::from_secs(60) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = stdin.write_all(&input);
+            let _ = stdin.flush();
+            // Keep stdin open; QEMU exits on its own.
+            std::thread::sleep(Duration::from_secs(600));
+        });
+    }
     let start = Instant::now();
-    loop {
+    let ok = loop {
         if let Some(st) = child.try_wait().unwrap() {
-            let out = child.wait_with_output().unwrap();
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str(&String::from_utf8_lossy(&out.stderr));
-            return (st.success(), s);
+            break st.success();
         }
         if start.elapsed() > limit {
             let _ = child.kill();
-            let out = child.wait_with_output().unwrap();
-            let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-            s.push_str("\n<timed out>");
-            return (false, s);
+            let _ = child.wait();
+            out.lock().unwrap().extend_from_slice(b"\n<timed out>");
+            break false;
         }
         std::thread::sleep(Duration::from_millis(50));
+    };
+    for r in readers {
+        let _ = r.join();
     }
+    let s = String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+    (ok, s)
 }

@@ -219,6 +219,26 @@ pub fn notify(hart: &Hart, target: ActorId, bits: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Deliver an envelope whose mailbox node was reserved when the request was
+/// made (timeouts now; replies and notices in milestone 5). Never allocates
+/// and never fails with `Full`. If the target has died, the reserved
+/// envelope is dropped and its node goes home.
+pub fn deliver_reserved(hart: &Hart, target: ActorId, node: *mut lockfree::mailbox::Node<Envelope>) {
+    match get(target) {
+        Ok(a) if a.status() != Status::Dead => {
+            // SAFETY: the node came from Pool::alloc and is in no queue.
+            unsafe { a.mailbox.push_reserved(node) };
+            wake(hart, a, target);
+        }
+        _ => unsafe { lockfree::pool::discard(node, sched::pools(), hart.id) },
+    }
+}
+
+/// Messages waiting in an actor's mailbox (0 if it is gone).
+pub fn mailbox_len(id: ActorId) -> usize {
+    get(id).map_or(0, |a| a.mailbox.len())
+}
+
 /// What a running kernel actor can do.
 pub struct Ctx<'a> {
     pub hart: &'a Hart,
@@ -232,6 +252,11 @@ impl Ctx<'_> {
 
     pub fn send(&mut self, target: ActorId, reply: Option<ActorId>, msg: Message) -> Result<(), Error> {
         send(self.hart, target, reply, msg, 0)
+    }
+
+    /// Messages waiting in this actor's own mailbox.
+    pub fn mailbox_len(&self) -> usize {
+        get(self.me).map_or(0, |a| a.mailbox.len())
     }
 
     pub fn notify(&mut self, target: ActorId, bits: u64) -> Result<(), Error> {

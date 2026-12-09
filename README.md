@@ -16,8 +16,8 @@ were adopted. This repository follows the milestones in order.
 | 1 | Hello, hart: boot under OpenSBI, device tree summary, clean exit | done |
 | 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
 | 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
-| 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | next (notification bits already in) |
-| 5 | User mode and capabilities: Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
+| 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
+| 5 | User mode and capabilities (next): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
 | 7 | virtio-blk and a read-only file system | |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
@@ -29,6 +29,8 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | pingpong, 1,000,000 messages | 1.2–1.9M msg/s | 1.0–1.3M msg/s |
 | fanout, 1000 rounds × 32 workers, same result every round | 1.6 s | 0.5 s (4 harts busy) |
 | notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
+| timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
+| echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -72,7 +74,12 @@ kernel/     the S-mode kernel binary
   src/mem/        kernel heap and bitmap frame allocator
   src/actor.rs    Actor, actor table, send, Ctx
   src/sched.rs    per-hart run queues, stealing, idle/wake
-  src/demos.rs    milestone demos (hello, pingpong, fanout, notify)
+  src/trap.S      trap vector (saves caller-saved registers, calls trap_handler)
+  src/trap.rs     trap dispatch: IPI, timer, external interrupt
+  src/timer.rs    per-hart timer queues, kernel tick, timer actor (#alarm, #after, #now)
+  src/irq.rs      PLIC claim/complete/disable, IRQ line actors (#subscribe, #ack, #mask, #unmask)
+  src/uart.rs     console driver actor for the NS16550A
+  src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, echo)
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
 ```
 
@@ -96,7 +103,34 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, a comma-separated list, or `demo=all` (the default).
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=echo`, a comma-separated list,
+or `demo=all` (the default; everything except `echo`, which waits for typing).
+Try `cargo xtask run --args demo=echo` and type; `q` ends it.
+
+`cargo xtask test` types into the console for `demo=echo` once the kernel prints
+that it is ready, and every run fails if the trap handler ever allocated.
+
+## Interrupts and the timer (milestone 4)
+
+* Until user mode, actors are S-mode closures that run with interrupts off.
+  The scheduler opens a one-instruction interrupt window between actors and
+  sleeps in `wfi`, so a trap never lands inside a handler or a kernel lock.
+* External interrupts go to the boot hart. The trap handler claims the source,
+  completes it, disables it and sets the subscriber's notification bit. The
+  driver sends `#ack` to the IRQ line actor once the device is serviced.
+* Each hart has its own timer queue (a binary heap, not a hashed wheel) with a
+  10 ms kernel tick. `#alarm(ticks, bit)` sets a notification bit;
+  `#after(ticks, tag, d0, d1)` reserves its envelope and mailbox node when it is
+  requested and is pushed with `Mailbox::push_reserved` when it fires. For
+  kernel actors the envelope's continuation names who gets the alarm or timeout.
+* The console actor reads the UART in rounds of 64 bytes. While its own
+  mailbox or a subscriber's is a quarter full, it stops reading and retries on a
+  1 ms alarm, so the UART FIFO and QEMU hold input back instead of dropping it.
+  Milestone 6 replaces the retry with `#writable`. At start it also reads any
+  input that arrived before its receive interrupt was enabled: QEMU raises no
+  interrupt for it.
+* The kernel heap counts allocations made inside the trap handler. The count is
+  zero in every demo.
 
 ## How the multi-hart core works
 
@@ -127,8 +161,10 @@ The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`
   domains and user mode arrive in milestone 5.
 * No paging yet: the kernel runs at its physical load address and the per-hart
   stacks have no guard pages. Sv39 and the high-half kernel come with milestone 5.
-* Supervisor interrupts are globally off; `wfi` still wakes on IPIs because
-  `sie.SSIE` is set. The trap vector comes with milestone 4.
+* Interrupts are taken only between actors (see above); with U-mode actors
+  in milestone 5 they trap directly.
+* The console and IRQ line actors use device registers directly from S-mode;
+  `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
 * Actor memory is never freed (the design leaves reclamation out of the first version).

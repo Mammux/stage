@@ -3,7 +3,6 @@
 use core::arch::asm;
 
 const EID_LEGACY_PUTCHAR: usize = 0x01;
-#[allow(dead_code)] // timer interrupts arrive in milestone 4
 const EID_TIME: usize = 0x5449_4D45;
 const EID_IPI: usize = 0x0073_5049;
 const EID_HSM: usize = 0x0048_534D;
@@ -28,7 +27,6 @@ pub fn console_putchar(c: u8) {
     call(EID_LEGACY_PUTCHAR, 0, c as usize, 0, 0);
 }
 
-#[allow(dead_code)]
 pub fn set_timer(stime: u64) {
     call(EID_TIME, 0, stime as usize, 0, 0);
 }
@@ -45,8 +43,22 @@ pub fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> Result<(),
     }
 }
 
-/// Power off the machine. QEMU exits with status 0 on success and 1 on failure.
+/// Address of QEMU's SiFive test finisher, if the device tree has one.
+static TEST_DEVICE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_test_device(addr: usize) {
+    TEST_DEVICE.store(addr, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Power off the machine. QEMU exits with status 0 on success and 1 on
+/// failure. OpenSBI's system reset ignores the failure reason on QEMU virt,
+/// so a failure is reported through the SiFive test finisher directly.
 pub fn shutdown(success: bool) -> ! {
+    let test = TEST_DEVICE.load(core::sync::atomic::Ordering::Relaxed);
+    if !success && test != 0 {
+        // FINISHER_FAIL with exit code 1.
+        unsafe { core::ptr::write_volatile(test as *mut u32, 0x3333 | (1 << 16)) };
+    }
     let reason = if success { 0 } else { 1 }; // NoReason / SystemFailure
     call(EID_SRST, 0, 0, reason, 0);
     loop {

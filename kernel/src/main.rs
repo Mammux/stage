@@ -11,9 +11,13 @@ mod arch;
 mod console;
 mod demos;
 mod dtb;
+mod irq;
 mod mem;
 mod sbi;
 mod sched;
+mod timer;
+mod trap;
+mod uart;
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +26,15 @@ pub const KSTACK_SHIFT: usize = 14;
 pub const KSTACK_SIZE: usize = 1 << KSTACK_SHIFT; // 16 KiB
 
 global_asm!(include_str!("boot.S"), KSTACK_SHIFT = const KSTACK_SHIFT);
+global_asm!(include_str!("trap.S"));
+
+/// Kernel-implemented service actors created at boot.
+pub struct Services {
+    pub timer: actor::ActorId,
+    pub console: Option<actor::ActorId>,
+}
+
+pub static SERVICES: spin::Once<Services> = spin::Once::new();
 
 #[repr(C, align(16))]
 pub struct Stacks([[u8; KSTACK_SIZE]; sched::MAX_HARTS]);
@@ -41,9 +54,13 @@ extern "C" {
 extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     arch::interrupts_off();
     let info = BOOT_INFO.call_once(|| unsafe { dtb::parse(dtb_addr) });
+    if let Some(t) = info.test_device {
+        sbi::set_test_device(t.base);
+    }
     let (heap, frames) = mem::init(info.ram, dtb_addr);
     sched::init(info.harts);
     actor::init();
+    timer::set_timebase(info.timebase_hz);
     let hart = sched::enter(hartid);
 
     let (ks, ke) = mem::kernel_range();
@@ -67,6 +84,19 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     mem::frame::free(a);
     mem::frame::free(b);
     assert_eq!(mem::frame::stats().0, 0);
+
+    // Hardware actors. Interrupts are routed to the boot hart.
+    let timer_actor = actor::spawn(timer::behaviour());
+    let mut console = None;
+    if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
+        irq::init(plic.base, hartid);
+        let line = actor::spawn(irq::line(uirq));
+        let c = actor::spawn(uart::behaviour(uart.base));
+        actor::send(hart, c, None, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()]), 0).unwrap();
+        console = Some(c);
+        kprintln!("console: uart irq {uirq} -> notification bit 0");
+    }
+    SERVICES.call_once(|| Services { timer: timer_actor, console });
 
     let demo = info.arg("demo").unwrap_or("all");
     demos::start(hart, demo, info.timebase_hz);

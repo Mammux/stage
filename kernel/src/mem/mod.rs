@@ -3,6 +3,9 @@
 
 pub mod frame;
 
+use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::Ordering::Relaxed;
+
 use linked_list_allocator::LockedHeap;
 
 use crate::dtb::Region;
@@ -10,8 +13,27 @@ use crate::dtb::Region;
 pub const PAGE_SIZE: usize = 4096;
 pub const HEAP_SIZE: usize = 32 << 20;
 
+/// The kernel heap, wrapped to count any allocation made inside the trap
+/// handler. Interrupts must become notification bits or reserved envelopes,
+/// so that count should stay zero.
+struct KernelHeap(LockedHeap);
+
+unsafe impl GlobalAlloc for KernelHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if let Some(h) = crate::sched::try_current() {
+            if h.in_trap.load(Relaxed) {
+                h.trap_allocs.fetch_add(1, Relaxed);
+            }
+        }
+        self.0.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        self.0.dealloc(ptr, layout)
+    }
+}
+
 #[global_allocator]
-static HEAP: LockedHeap = LockedHeap::empty();
+static HEAP: KernelHeap = KernelHeap(LockedHeap::empty());
 
 extern "C" {
     static __kernel_start: u8;
@@ -27,7 +49,7 @@ pub fn kernel_range() -> (usize, usize) {
 pub fn init(ram: Region, dtb: usize) -> (Region, Region) {
     let (_, kend) = kernel_range();
     let heap = Region { base: align_up(kend, PAGE_SIZE), size: HEAP_SIZE };
-    unsafe { HEAP.lock().init(heap.base as *mut u8, heap.size) };
+    unsafe { HEAP.0.lock().init(heap.base as *mut u8, heap.size) };
 
     let mut free_start = heap.base + heap.size;
     // QEMU places the device tree near the top of RAM; keep it out of the pool.
