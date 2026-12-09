@@ -17,7 +17,7 @@ use abi::{Delivery, ImageHeader, IMAGE_MAGIC};
 use spin::Mutex;
 
 use crate::cap::CapTable;
-use crate::mem::paging::{AddressSpace, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X, USER_BOTTOM, USER_TOP};
+use crate::mem::paging::{AddressSpace, MapError, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X, USER_BOTTOM, USER_TOP};
 use crate::mem::{frame, phys_to_virt, PAGE_SIZE};
 use crate::sched;
 
@@ -97,7 +97,7 @@ impl Domain {
             va += PAGE_SIZE;
         }
         // Instruction fetches must see the bytes just written.
-        unsafe { core::arch::asm!("fence.i") };
+        crate::user::CODE_GEN.fetch_add(1, Release);
         Ok(h)
     }
 
@@ -110,10 +110,62 @@ impl Domain {
     }
 
     /// Write the delivery record into this hart's receive page.
-    pub fn write_delivery(&self, hart: usize, d: &Delivery) {
+    pub fn write_delivery(&self, hart: usize, d: &Delivery, payload: Option<&[u8]>) {
+        let page = phys_to_virt(self.recv[hart]);
         // SAFETY: the domain owns the frame; only this hart writes it, and
-        // only between handlers.
-        unsafe { (phys_to_virt(self.recv[hart]) as *mut Delivery).write(*d) };
+        // only between handlers. Payloads are at most PAYLOAD_MAX bytes.
+        unsafe {
+            (page as *mut Delivery).write(*d);
+            if let Some(p) = payload {
+                let dst = (page + abi::PAYLOAD_OFFSET) as *mut u8;
+                core::ptr::copy_nonoverlapping(p.as_ptr(), dst, p.len());
+            }
+        }
+    }
+
+    /// Map a fresh zeroed page at `va` (memory actor `#alloc`).
+    pub fn alloc_page(&self, va: usize, flags: u64) -> Result<(), MapError> {
+        let pa = frame::alloc().ok_or(MapError::OutOfMemory)?;
+        if let Err(e) = self.space.table.lock().map(va, pa, flags) {
+            frame::free(pa);
+            return Err(e);
+        }
+        self.frames.lock().push(pa);
+        Ok(())
+    }
+
+    /// Map physical pages the domain does not own (device registers, the
+    /// initial archive). They are not freed with the domain.
+    pub fn map_phys(&self, va: usize, pa: usize, flags: u64) -> Result<(), MapError> {
+        self.space.table.lock().map(va, pa, flags)
+    }
+
+    /// Copy bytes into this domain's memory at `va`. Every page must be a
+    /// mapped user page; it need not be user-writable, so a loader can fill
+    /// read-only and code pages (memory actor `#load`).
+    pub fn write_user(&self, va: usize, data: &[u8]) -> Result<(), abi::Error> {
+        let end = va.checked_add(data.len()).ok_or(abi::Error::BadAddr)?;
+        if va < USER_BOTTOM || end > USER_TOP {
+            return Err(abi::Error::BadAddr);
+        }
+        let mut t = self.space.table.lock();
+        let mut done = 0;
+        while done < data.len() {
+            let a = va + done;
+            let (pa, flags) = t.translate(a).ok_or(abi::Error::BadAddr)?;
+            let need = PTE_V | PTE_U;
+            if flags & need != need {
+                return Err(abi::Error::BadAddr);
+            }
+            let n = (PAGE_SIZE - a % PAGE_SIZE).min(data.len() - done);
+            // SAFETY: a frame mapped in this domain, through the direct map.
+            unsafe { core::ptr::copy_nonoverlapping(data[done..].as_ptr(), phys_to_virt(pa) as *mut u8, n) };
+            done += n;
+        }
+        // The bytes may be code: every hart syncs its instruction cache
+        // before its next user handler.
+        crate::user::CODE_GEN.fetch_add(1, Release);
+        Ok(())
     }
 
     /// Copy user memory at `va` into `out`, checking that every page is a

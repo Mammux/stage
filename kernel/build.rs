@@ -2,9 +2,12 @@
 //!
 //! The user crates (../user, a separate workspace) are built for
 //! riscv64imac-unknown-none-elf with a nested cargo into OUT_DIR, and the
-//! resulting ELF is flattened into `root.img`: the bytes of every loadable
-//! segment placed at `vaddr - IMAGE_BASE`. The kernel copies that into a
-//! domain at IMAGE_BASE and zero-fills up to the header's `end` (the bss).
+//! root actor's ELF is flattened into `root.img`: the bytes of every
+//! loadable segment placed at `vaddr - IMAGE_BASE`. The kernel copies that
+//! into a domain at IMAGE_BASE and zero-fills up to the header's `end` (the
+//! bss). The other programs stay ELF files and are packed into
+//! `archive.img`, which the kernel maps into the root domain; the root
+//! actor's own loader starts them.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -19,7 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "rt", "root"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
@@ -29,7 +32,8 @@ fn main() {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(&user)
-        .args(["build", "--release", "-p", "stage-root", "--target", USER_TARGET, "--target-dir"])
+        .args(["build", "--release", "-p", "stage-root", "-p", "stage-console", "-p", "stage-shell"])
+        .args(["--target", USER_TARGET, "--target-dir"])
         .arg(&target_dir);
     // Don't let the outer build's settings leak into the user build.
     for (k, _) in env::vars() {
@@ -40,9 +44,37 @@ fn main() {
     let status = cmd.status().expect("running cargo for the user crates");
     assert!(status.success(), "building the user crates failed");
 
-    let elf = fs::read(target_dir.join(USER_TARGET).join("release/root")).expect("user ELF");
-    let flat = flatten(&elf);
-    fs::write(out.join("root.img"), flat).unwrap();
+    let bin = target_dir.join(USER_TARGET).join("release");
+    let elf = fs::read(bin.join("root")).expect("user ELF");
+    fs::write(out.join("root.img"), flatten(&elf)).unwrap();
+
+    let programs: Vec<(&str, Vec<u8>)> =
+        PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
+    fs::write(out.join("archive.img"), archive(&programs)).unwrap();
+}
+
+/// Programs packed into the initial archive.
+const PROGRAMS: &[&str] = &["console", "shell"];
+
+/// The layout of `abi::ArchiveHeader` and `abi::ArchiveEntry`.
+fn archive(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut a = Vec::new();
+    a.extend_from_slice(b"STAGEARC");
+    a.extend_from_slice(&(files.len() as u64).to_le_bytes());
+    let mut offset = 16 + 32 * files.len();
+    for (name, data) in files {
+        let mut n = [0u8; 16];
+        n[..name.len()].copy_from_slice(name.as_bytes());
+        a.extend_from_slice(&n);
+        a.extend_from_slice(&(offset as u64).to_le_bytes());
+        a.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        offset += data.len().next_multiple_of(8);
+    }
+    for (_, data) in files {
+        a.extend_from_slice(data);
+        a.resize(a.len().next_multiple_of(8), 0);
+    }
+    a
 }
 
 fn u16_at(b: &[u8], o: usize) -> u64 {

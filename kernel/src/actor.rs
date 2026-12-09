@@ -59,6 +59,8 @@ pub struct Envelope {
     /// The continuation: a one-shot reply capability. Dropping the envelope
     /// with the continuation unused sends the asker `#broken`.
     pub reply: Option<ReplyCap>,
+    /// Bytes copied with the message (at most `abi::PAYLOAD_MAX`).
+    pub payload: Option<Box<[u8]>>,
     /// `(hart << 56) | per-hart counter`, unique without a global clock.
     #[allow(dead_code)] // read by tracing (milestone 8)
     pub trace_seq: u64,
@@ -67,7 +69,6 @@ pub struct Envelope {
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
 
 pub struct Actor {
-    #[allow(dead_code)]
     pub id: ActorId,
     pub status: AtomicU8,
     pub mailbox: Mailbox<Envelope>,
@@ -78,6 +79,10 @@ pub struct Actor {
     pub notify: AtomicU64,
     /// Set while a hart throws away a dead actor's mailbox.
     draining: AtomicBool,
+    /// Continuations that get `#down(reason)` when the actor dies (`#monitor`).
+    monitors: Mutex<Vec<ReplyCap>>,
+    /// Why the actor died (an `abi::down` value), once it has.
+    death: AtomicU64,
     /// Only touched by the hart that holds the actor in `Running`.
     behaviour: UnsafeCell<Behaviour>,
 }
@@ -111,7 +116,7 @@ impl Actor {
         let bits = self.notify.swap(0, SeqCst);
         if bits != 0 {
             let msg = Message::with(abi::tag!("notify"), [bits]);
-            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, trace_seq: hart.next_seq() });
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: hart.next_seq() });
         }
         self.mailbox.pop(pools, hart.id)
     }
@@ -197,6 +202,8 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
         mailbox: Mailbox::new(MAILBOX_CAPACITY),
         notify: AtomicU64::new(0),
         draining: AtomicBool::new(false),
+        monitors: Mutex::new(Vec::new()),
+        death: AtomicU64::new(0),
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
@@ -210,8 +217,11 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
 /// Messages already in the mailbox are thrown away and their continuations
 /// break with `Undeliverable`: by the killer if the actor is not running,
 /// otherwise by the hart running it once the current handler ends.
-pub fn kill(id: ActorId) {
+///
+/// Monitors get `#down(reason)` (an `abi::down` value).
+pub fn kill(id: ActorId, reason: u64) {
     let Ok(a) = get(id) else { return };
+    let _ = a.death.compare_exchange(0, reason, SeqCst, SeqCst);
     table().slots[id.index as usize].gen.fetch_add(1, AcqRel);
     loop {
         let s = a.status.load(SeqCst);
@@ -219,12 +229,39 @@ pub fn kill(id: ActorId) {
             return;
         }
         if a.status.compare_exchange(s, Status::Dead as u8, SeqCst, SeqCst).is_ok() {
+            let monitors = core::mem::take(&mut *a.monitors.lock());
+            for m in monitors {
+                m.send(Message::with(abi::tag!("down"), [reason]), [None, None]);
+            }
             if s != Status::Running as u8 {
                 drain(sched::current(), a);
             }
             return;
         }
     }
+}
+
+/// Register a continuation that gets `#down(reason)` when `id` dies, or
+/// at once if it is already gone.
+pub fn monitor(id: ActorId, k: ReplyCap) {
+    // Look the actor up even if it is dead (its id is then stale), to
+    // report why it died. Slots are not reused, so the id check suffices.
+    let a = table().slots.get(id.index as usize).map(|s| s.actor.load(Acquire)).filter(|p| !p.is_null());
+    // SAFETY: actor memory is never freed.
+    let a = a.map(|p| unsafe { &*p }).filter(|a| a.id == id);
+    let mut reason = abi::down::STOPPED;
+    if let Some(a) = a {
+        let mut m = a.monitors.lock();
+        if a.status() != Status::Dead {
+            m.push(k);
+            return;
+        }
+        reason = match a.death.load(SeqCst) {
+            0 => abi::down::STOPPED,
+            r => r,
+        };
+    }
+    k.send(Message::with(abi::tag!("down"), [reason]), [None, None]);
 }
 
 /// Called by the scheduler when an actor it was running turned out dead.
@@ -268,6 +305,7 @@ pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
         badge: 0,
         caps: [None, None],
         reply: reply.map(|k| ReplyCap::new(k, 0)),
+        payload: None,
         trace_seq: hart.next_seq(),
     }
 }
@@ -367,7 +405,7 @@ impl Ctx<'_> {
 
     /// Stop the current actor after this handler returns.
     pub fn stop(&mut self) {
-        kill(self.me);
+        kill(self.me, abi::down::STOPPED);
     }
 
     pub fn shutdown(&mut self, success: bool) -> ! {

@@ -124,6 +124,26 @@ impl BrokenReason {
     }
 }
 
+/// Why a monitored actor went down (`#down(reason)`, badge of the monitor).
+pub mod down {
+    /// Stopped with `#stop`, or by the kernel.
+    pub const STOPPED: u64 = 1;
+    /// Faulted (bad address, illegal instruction, ...).
+    pub const FAULTED: u64 = 2;
+}
+
+/// Page rights for the memory actor's `#alloc` (data word 2).
+pub mod prot {
+    pub const R: u64 = 1;
+    pub const W: u64 = 2;
+    pub const X: u64 = 4;
+}
+
+/// Largest payload copied with a message (`t2` pointer, `t3` length).
+pub const PAYLOAD_MAX: usize = 2048;
+/// Where the payload starts in the receive page.
+pub const PAYLOAD_OFFSET: usize = 128;
+
 /// What a handler finds in its receive page when it starts (pointer in `a1`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -136,8 +156,19 @@ pub struct Delivery {
     pub caps: [CapSlot; 2],
     /// Receive-window slot of the reply capability, or `NO_CAP`.
     pub reply: CapSlot,
-    /// Length of a copied payload following this record (0 if none).
+    /// Length of the copied payload at `PAYLOAD_OFFSET` in the receive page (0 if none).
     pub buf_len: u32,
+}
+
+impl Delivery {
+    /// The payload copied with the message.
+    ///
+    /// # Safety
+    /// `self` must be the delivery in a receive page, as passed to a handler.
+    pub unsafe fn payload(&self) -> &[u8] {
+        let p = (self as *const Delivery as *const u8).add(PAYLOAD_OFFSET);
+        core::slice::from_raw_parts(p, self.buf_len as usize)
+    }
 }
 
 /// Fixed user-space addresses every domain has.
@@ -151,7 +182,29 @@ pub mod layout {
     pub const STACK_BASE: usize = 0x3E_0000_0000;
     pub const STACK_SIZE: usize = 16 * 1024;
     pub const STACK_STRIDE: usize = 64 * 1024;
+    /// The initial archive, mapped read-only into the root domain.
+    pub const ARCHIVE_BASE: usize = 0x20_0000_0000;
 }
+
+/// The initial archive of programs: a header, `count` entries, then the
+/// files. Offsets are from the start of the archive.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveHeader {
+    pub magic: u64,
+    pub count: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ArchiveEntry {
+    /// NUL-padded file name.
+    pub name: [u8; 16],
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub const ARCHIVE_MAGIC: u64 = u64::from_le_bytes(*b"STAGEARC");
 
 /// Header at the start of a flat actor image (the root actor's).
 #[repr(C)]
@@ -263,5 +316,12 @@ mod tests {
     fn message_layout_is_register_friendly() {
         // tag + 5 data words + 2 x u32 caps = 56 bytes.
         assert_eq!(core::mem::size_of::<Message>(), 56);
+    }
+
+    #[test]
+    fn delivery_fits_before_payload() {
+        assert!(core::mem::size_of::<Delivery>() <= PAYLOAD_OFFSET);
+        assert!(PAYLOAD_OFFSET + PAYLOAD_MAX <= 4096);
+        assert_eq!(core::mem::size_of::<ArchiveEntry>(), 32);
     }
 }

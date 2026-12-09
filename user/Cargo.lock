@@ -7,6 +7,13 @@ name = "stage-abi"
 version = "0.1.0"
 
 [[package]]
+name = "stage-console"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-root"
 version = "0.1.0"
 dependencies = [
@@ -18,4 +25,11 @@ name = "stage-rt"
 version = "0.1.0"
 dependencies = [
  "stage-abi",
+]
+
+[[package]]
+name = "stage-shell"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
 ]

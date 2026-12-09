@@ -12,6 +12,8 @@
 //! drops it, ends its handler without keeping it, faults, or dies with the
 //! request still in its mailbox.
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 
@@ -19,6 +21,7 @@ use abi::{rights, BrokenReason, CapSlot, Error, Message};
 use lockfree::mailbox::Node;
 
 use crate::actor::{self, ActorId, Envelope};
+use crate::domain::Domain;
 use crate::sched;
 
 /// Upper bound on slots in one domain's cap table.
@@ -27,13 +30,21 @@ pub const MAX_SLOTS: usize = 4096;
 pub enum Cap {
     Actor { id: ActorId, rights: u8, badge: u64 },
     Reply(ReplyCap),
+    /// A protection domain: lets the spawn and memory actors create actors
+    /// in it and map memory into it.
+    Domain(Arc<Domain>),
+    /// One device's register range (physical base and length).
+    Mmio { base: usize, len: usize },
 }
 
 impl Cap {
-    /// A copy of an actor capability, if it may be transferred.
+    /// A copy of the capability, if it may be transferred. Reply
+    /// capabilities are never copied (they move).
     pub fn grant(&self) -> Option<Cap> {
-        match *self {
-            Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
+        match self {
+            &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
+            Cap::Domain(d) => Some(Cap::Domain(d.clone())),
+            &Cap::Mmio { base, len } => Some(Cap::Mmio { base, len }),
             _ => None,
         }
     }
@@ -59,6 +70,7 @@ impl ReplyCap {
             badge,
             caps: [None, None],
             reply: None,
+            payload: None,
             trace_seq: hart.next_seq(),
         };
         // SAFETY: this hart owns its pool.
@@ -69,14 +81,14 @@ impl ReplyCap {
     /// Deliver the reply. Never allocates and never fails: if the asker has
     /// died, the reply is dropped.
     pub fn send(self, msg: Message, caps: [Option<Cap>; 2]) {
-        self.send_with(msg, caps, None)
+        self.send_with(msg, caps, None, None)
     }
 
     /// Deliver the reply with a continuation of its own.
-    pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>) {
+    pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>, payload: Option<Box<[u8]>>) {
         let me = ManuallyDrop::new(self);
         let hart = sched::current();
-        let env = Envelope { msg, badge: me.badge, caps, reply, trace_seq: hart.next_seq() };
+        let env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq() };
         // SAFETY: the node is ours and in no queue.
         unsafe { Node::replace(me.node, env) };
         actor::deliver_reserved(hart, me.target, me.node);
@@ -112,7 +124,7 @@ impl ReplyCap {
     /// kernel service that delivers it later (the timer's `#after`).
     pub fn into_reserved(self, msg: Message) -> (ActorId, *mut Node<Envelope>) {
         let me = ManuallyDrop::new(self);
-        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, trace_seq: 0 };
+        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0 };
         // SAFETY: the node is ours and in no queue.
         unsafe { Node::replace(me.node, env) };
         (me.target, me.node)

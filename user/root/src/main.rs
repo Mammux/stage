@@ -9,6 +9,8 @@
 use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
 use rt::println;
 
+mod boot;
+
 // The image header the kernel reads: handler entries by role, then state
 // pointers, then the end of the image's memory.
 core::arch::global_asm!(
@@ -120,6 +122,9 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
 }
 
 fn root(_state: usize, d: &Delivery) {
+    if d.tag == tag!("boot") || boot::active() {
+        return boot::handle(d);
+    }
     let step = unsafe { STEP };
     match advance(step, d) {
         Ok(()) => unsafe { STEP = step + 1 },

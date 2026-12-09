@@ -26,14 +26,14 @@ fn caps_word(m: &Message) -> u64 {
 }
 
 #[inline(always)]
-fn send_call(nr: usize, target: CapSlot, reply: CapSlot, m: &Message) -> (i64, u64) {
+fn send_call(nr: usize, target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> (i64, u64) {
     let (a0, a1): (i64, u64);
     unsafe {
         asm!("ecall",
             inlateout("a0") target.0 as u64 => a0,
             inlateout("a1") reply.0 as u64 => a1,
             in("a2") m.tag, in("a3") m.data[0], in("a4") m.data[1], in("a5") m.data[2], in("a6") m.data[3],
-            in("t0") m.data[4], in("t1") caps_word(m), in("t2") 0, in("t3") 0,
+            in("t0") m.data[4], in("t1") caps_word(m), in("t2") buf.as_ptr(), in("t3") buf.len(),
             in("a7") nr, options(nostack));
     }
     (a0, a1)
@@ -43,14 +43,21 @@ fn send_call(nr: usize, target: CapSlot, reply: CapSlot, m: &Message) -> (i64, u
 /// `REPLY_NEW` (a fresh reply capability to this actor; its badge is
 /// returned), or a slot holding a reply capability to pass on.
 pub fn send(target: CapSlot, reply: CapSlot, m: &Message) -> Result<u64, Error> {
-    let (a0, a1) = send_call(syscall::SEND, target, reply, m);
+    let (a0, a1) = send_call(syscall::SEND, target, reply, m, &[]);
+    result(a0).map(|_| a1)
+}
+
+/// `send` with a payload of up to `abi::PAYLOAD_MAX` bytes, copied by the
+/// kernel and handed to the receiver in its receive page.
+pub fn send_buf(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Result<u64, Error> {
+    let (a0, a1) = send_call(syscall::SEND, target, reply, m, buf);
     result(a0).map(|_| a1)
 }
 
 /// Send and end the handler in one call. Returns only if the send failed;
 /// the handler then continues.
 pub fn send_done(target: CapSlot, reply: CapSlot, m: &Message) -> Error {
-    let (a0, _) = send_call(syscall::SEND_DONE, target, reply, m);
+    let (a0, _) = send_call(syscall::SEND_DONE, target, reply, m, &[]);
     Error::from_code(a0).unwrap_or(Error::BadCap)
 }
 
