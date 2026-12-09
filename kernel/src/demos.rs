@@ -38,10 +38,11 @@ pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
             let hs = sched::harts();
             for h in hs {
                 kprintln!(
-                    "hart {}: {} messages delivered, {} steals",
+                    "hart {}: {} messages delivered, {} steals, {} envelope nodes allocated",
                     h.id,
                     h.delivered.load(core::sync::atomic::Ordering::Relaxed),
-                    h.steals.load(core::sync::atomic::Ordering::Relaxed)
+                    h.steals.load(core::sync::atomic::Ordering::Relaxed),
+                    sched::pools()[h.id].created()
                 );
             }
             if failures == 0 {
@@ -204,25 +205,20 @@ fn fanout(cx: &mut Ctx, done: ActorId, tb: u64) {
 /// deliveries must coalesce (far fewer than raises), nothing may fail with
 /// `Full`, and ordinary messages sent alongside must all arrive.
 fn notify_storm(cx: &mut Ctx, done: ActorId) {
-    use crate::actor::NOTIFY_TIMER;
     const PRODUCERS: u64 = 8;
     const RAISES: u64 = 20_000;
     const PING_EVERY: u64 = 1000;
 
-    let all_bits = ((1u64 << PRODUCERS) - 1) | NOTIFY_TIMER;
-    let (mut seen, mut irqs, mut timeouts, mut pings, mut fins) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // Producer p raises bit p; producer 0 also raises bit 63.
+    let all_bits = ((1u64 << PRODUCERS) - 1) | 1 << 63;
+    let (mut seen, mut deliveries, mut pings, mut fins) = (0u64, 0u64, 0u64, 0u64);
     let target = cx.spawn(move |cx, env| {
         let me = cx.me;
         match env.msg.tag {
-            t if t == tag!("irq") => {
-                assert_eq!(env.msg.data[0] & NOTIFY_TIMER, 0, "timer bit delivered as #irq");
+            t if t == tag!("notify") => {
+                assert_ne!(env.msg.data[0], 0, "#notify with no bits");
                 seen |= env.msg.data[0];
-                irqs += 1;
-            }
-            t if t == tag!("timeout") => {
-                assert_eq!(env.msg.data[0], NOTIFY_TIMER);
-                seen |= NOTIFY_TIMER;
-                timeouts += 1;
+                deliveries += 1;
             }
             t if t == tag!("ping") => pings += 1,
             t if t == tag!("fin") => {
@@ -234,10 +230,9 @@ fn notify_storm(cx: &mut Ctx, done: ActorId) {
             }
             t if t == tag!("check") => {
                 let raised = PRODUCERS * RAISES;
-                let delivered = irqs + timeouts;
-                let ok = seen == all_bits && pings == PRODUCERS * (RAISES / PING_EVERY) && delivered < raised;
+                let ok = seen == all_bits && pings == PRODUCERS * (RAISES / PING_EVERY) && deliveries < raised;
                 kprintln!(
-                    "RESULT notify: {raised} raises from {PRODUCERS} actors -> {delivered} deliveries ({irqs} #irq, {timeouts} #timeout), {pings} pings, all bits seen: {}",
+                    "RESULT notify: {raised} raises from {PRODUCERS} actors -> {deliveries} #notify deliveries, {pings} pings, all bits seen: {}",
                     seen == all_bits
                 );
                 cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -247,7 +242,7 @@ fn notify_storm(cx: &mut Ctx, done: ActorId) {
         }
     });
     for p in 0..PRODUCERS {
-        let bit = if p == 0 { NOTIFY_TIMER | 1 } else { 1 << p };
+        let bit = if p == 0 { 1 | 1 << 63 } else { 1 << p };
         let producer = cx.spawn(move |cx, env| {
             if env.msg.tag == tag!("go") {
                 for i in 1..=RAISES {

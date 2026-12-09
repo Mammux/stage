@@ -1,24 +1,28 @@
 //! Per-hart scheduling: each hart runs its own loop over its own run queue
-//! of actors with pending messages. The queue is a Chase–Lev deque used in
-//! FIFO order (the owner takes from the top, like a thief), plus a
-//! one-entry LIFO slot for the most recently woken actor, as Tokio does:
-//! request/response pairs stay hot in cache, and nothing queued earlier can
-//! be starved by a stream of newer work. Idle harts steal whole actors
+//! of actors with pending messages. As in Tokio, the queue is a bounded FIFO
+//! ring (owner pops the oldest, thieves take half), a one-entry LIFO slot
+//! for the most recently woken actor, and an overflow queue for when the
+//! ring is full. Request/response pairs stay hot in cache, and nothing
+//! queued earlier can be starved by a stream of newer work. Idle harts steal whole actors
 //! from busy ones and sleep in `wfi`; senders wake them with an IPI.
 //! There is no global lock and no global run queue.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
-use lockfree::deque::{Deque, Steal};
-use spin::Once;
+use lockfree::pool::Pool;
+use lockfree::runq::LocalQueue;
+use spin::{Mutex, Once};
 
-use crate::actor::{self, ActorId, Ctx, Status, MAX_ACTORS};
+use crate::actor::{self, ActorId, Ctx, Envelope, Status};
 use crate::arch;
 
 /// Messages delivered to one actor before the hart moves on.
 pub const BATCH: usize = 16;
 pub const MAX_HARTS: usize = 8;
+/// Slots in each hart's FIFO ring; beyond this, actors go to the overflow queue.
+pub const RING_SIZE: usize = 256;
 /// After this many consecutive picks from the LIFO slot, the hart takes
 /// the oldest actor from its FIFO queue instead.
 pub const LIFO_LIMIT: u32 = 3;
@@ -26,8 +30,10 @@ const EMPTY: u64 = u64::MAX;
 
 pub struct Hart {
     pub id: usize,
-    /// Owner pushes/pops at the bottom, thieves steal at the top.
-    pub runq: Deque,
+    /// Bounded FIFO ring: owner pops at the head, thieves steal half.
+    pub runq: LocalQueue,
+    /// Used when the ring is full; thieves may take from it too.
+    pub overflow: Mutex<VecDeque<u64>>,
     /// Most recently woken actor (packed id, or EMPTY). Owner only; not stealable.
     lifo: AtomicU64,
     lifo_streak: AtomicU32,
@@ -43,7 +49,8 @@ impl Hart {
     fn new(id: usize) -> Self {
         Hart {
             id,
-            runq: Deque::new(MAX_ACTORS),
+            runq: LocalQueue::new(RING_SIZE),
+            overflow: Mutex::new(VecDeque::new()),
             lifo: AtomicU64::new(EMPTY),
             lifo_streak: AtomicU32::new(0),
             idle: AtomicBool::new(false),
@@ -72,10 +79,19 @@ impl Hart {
 }
 
 static HARTS: Once<Box<[Hart]>> = Once::new();
+/// Envelope pools, one per hart (index = hart id): a local free list plus a
+/// remote free list for envelopes delivered on other harts.
+static POOLS: Once<Box<[Pool<Envelope>]>> = Once::new();
 
 /// Create per-hart structures for `n` harts. Boot hart only, before others start.
 pub fn init(n: usize) {
-    HARTS.call_once(|| (0..n.min(MAX_HARTS)).map(Hart::new).collect());
+    let n = n.min(MAX_HARTS);
+    HARTS.call_once(|| (0..n).map(Hart::new).collect());
+    POOLS.call_once(|| (0..n as u32).map(Pool::new).collect());
+}
+
+pub fn pools() -> &'static [Pool<Envelope>] {
+    POOLS.get().expect("pools not initialised")
 }
 
 pub fn harts() -> &'static [Hart] {
@@ -122,10 +138,17 @@ pub fn enqueue(hart: &Hart, id: ActorId, place: Place) {
         Place::Back => id.pack(),
     };
     if displaced != EMPTY {
-        hart.runq.push(displaced).expect("run queue overflow: more queued actors than MAX_ACTORS");
+        push_back(hart, displaced);
     }
     if !hart.runq.is_empty() {
         wake_one(hart);
+    }
+}
+
+/// Back of this hart's FIFO ring, or its overflow queue if the ring is full.
+fn push_back(hart: &Hart, v: u64) {
+    if let Err(v) = hart.runq.push(v) {
+        hart.overflow.lock().push_back(v);
     }
 }
 
@@ -142,6 +165,8 @@ fn wake_one(me: &Hart) {
     }
 }
 
+/// Steal half of a random victim's ring (or one entry of its overflow queue).
+/// Only called when this hart's own ring is empty, so the stolen half fits.
 fn steal(hart: &Hart) -> Option<ActorId> {
     let hs = harts();
     let n = hs.len();
@@ -154,48 +179,37 @@ fn steal(hart: &Hart) -> Option<ActorId> {
         if victim.id == hart.id {
             continue;
         }
-        loop {
-            match victim.runq.steal() {
-                Steal::Success(v) => {
-                    hart.steals.fetch_add(1, Relaxed);
-                    return Some(ActorId::unpack(v));
-                }
-                Steal::Retry => continue,
-                Steal::Empty => break,
-            }
+        let got = victim.runq.steal_half_into(&hart.runq).or_else(|| victim.overflow.lock().pop_front());
+        if let Some(v) = got {
+            hart.steals.fetch_add(1, Relaxed);
+            return Some(ActorId::unpack(v));
         }
     }
     None
 }
 
-/// Oldest actor in this hart's own FIFO queue.
-fn pop_fifo(hart: &Hart) -> Option<ActorId> {
-    loop {
-        match hart.runq.steal() {
-            Steal::Success(v) => return Some(ActorId::unpack(v)),
-            Steal::Retry => continue,
-            Steal::Empty => return None,
-        }
+fn take_lifo(hart: &Hart) -> Option<ActorId> {
+    let v = hart.lifo.swap(EMPTY, Relaxed);
+    if v == EMPTY {
+        hart.lifo_streak.store(0, Relaxed);
+        return None;
     }
+    let streak = hart.lifo_streak.load(Relaxed);
+    if streak < LIFO_LIMIT {
+        hart.lifo_streak.store(streak + 1, Relaxed);
+        return Some(ActorId::unpack(v));
+    }
+    // Used three times in a row: give older work a turn.
+    push_back(hart, v);
+    hart.lifo_streak.store(0, Relaxed);
+    None
 }
 
 fn next(hart: &Hart) -> Option<ActorId> {
-    let streak = hart.lifo_streak.load(Relaxed);
-    if streak < LIFO_LIMIT {
-        let v = hart.lifo.swap(EMPTY, Relaxed);
-        if v != EMPTY {
-            hart.lifo_streak.store(streak + 1, Relaxed);
-            return Some(ActorId::unpack(v));
-        }
-    } else {
-        // Give older work a turn; the LIFO occupant joins the back of the queue.
-        let v = hart.lifo.swap(EMPTY, Relaxed);
-        if v != EMPTY {
-            hart.runq.push(v).expect("run queue overflow");
-        }
-    }
-    hart.lifo_streak.store(0, Relaxed);
-    pop_fifo(hart).or_else(|| steal(hart))
+    take_lifo(hart)
+        .or_else(|| hart.runq.pop().map(ActorId::unpack))
+        .or_else(|| hart.overflow.lock().pop_front().map(ActorId::unpack))
+        .or_else(|| steal(hart))
 }
 
 /// The scheduler loop. From here on, everything is message delivery.
@@ -216,7 +230,7 @@ fn run_actor(hart: &Hart, id: ActorId) {
     let mut cx = Ctx { hart, me: id };
     for _ in 0..BATCH {
         // SAFETY: we hold the actor in Running, so we are its only consumer.
-        let Some(env) = (unsafe { a.next_envelope(hart) }) else { break };
+        let Some(env) = (unsafe { a.next_envelope(hart, pools()) }) else { break };
         unsafe { (a.behaviour())(&mut cx, env) };
         hart.delivered.fetch_add(1, Relaxed);
         if a.status() == Status::Dead {
@@ -224,6 +238,7 @@ fn run_actor(hart: &Hart, id: ActorId) {
         }
     }
     a.status.store(Status::Idle as u8, SeqCst);
+    fence(SeqCst); // pairs with the fence in actor::wake
     // A sender (or notifier) that saw Running did not queue the actor; catch
     // its message. `has_work` uses the mailbox's length counter rather than
     // its links because once Idle another hart may already be the consumer.

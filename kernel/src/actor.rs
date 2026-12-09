@@ -9,16 +9,16 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use abi::{Error, Message};
 use lockfree::mailbox::Mailbox;
+use lockfree::pool::Pool;
 use spin::{Mutex, Once};
 
 use crate::sched::{self, Hart};
 
-/// Upper bound on live actors. Each per-hart run queue is sized to this, so
-/// a run queue can never overflow (an actor is on at most one queue).
+/// Upper bound on live actors.
 pub const MAX_ACTORS: usize = 4096;
 /// Default mailbox bound (the design's "bounded mailboxes").
 pub const MAILBOX_CAPACITY: usize = 1024;
@@ -58,9 +58,6 @@ pub struct Envelope {
     pub trace_seq: u64,
 }
 
-/// Notification bit reserved for timer expiry; delivered as `#timeout(bits)`.
-pub const NOTIFY_TIMER: u64 = 1 << 63;
-
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
 
 pub struct Actor {
@@ -96,27 +93,19 @@ impl Actor {
         self.mailbox.len() > 0 || self.notify.load(SeqCst) != 0
     }
 
-    /// Next thing to deliver: pending notifications first, synthesised into
-    /// `#timeout` / `#irq` envelopes, then the oldest mailbox message.
+    /// Next thing to deliver: pending notification bits first, as one
+    /// `#notify(bits)` message (the runtime maps bits to the `#irq` or
+    /// `#timeout` the actor registered), then the oldest mailbox message.
     ///
     /// # Safety
     /// Caller must hold this actor in the `Running` state.
-    pub unsafe fn next_envelope(&self, hart: &Hart) -> Option<Envelope> {
+    pub unsafe fn next_envelope(&self, hart: &Hart, pools: &[Pool<Envelope>]) -> Option<Envelope> {
         let bits = self.notify.swap(0, SeqCst);
         if bits != 0 {
-            // Put back the half we do not deliver now so both kinds arrive.
-            let (now, later) = if bits & NOTIFY_TIMER != 0 && bits != NOTIFY_TIMER {
-                (NOTIFY_TIMER, bits & !NOTIFY_TIMER)
-            } else {
-                (bits, 0)
-            };
-            if later != 0 {
-                self.notify.fetch_or(later, SeqCst);
-            }
-            let tag = if now == NOTIFY_TIMER { abi::tag!("timeout") } else { abi::tag!("irq") };
-            return Some(Envelope { msg: Message::with(tag, [now]), badge: 0, reply: None, trace_seq: hart.next_seq() });
+            let msg = Message::with(abi::tag!("notify"), [bits]);
+            return Some(Envelope { msg, badge: 0, reply: None, trace_seq: hart.next_seq() });
         }
-        self.mailbox.pop()
+        self.mailbox.pop(pools, hart.id)
     }
 
     /// # Safety
@@ -199,14 +188,23 @@ pub fn send(hart: &Hart, target: ActorId, reply: Option<ActorId>, msg: Message, 
         return Err(Error::Dead);
     }
     let env = Envelope { msg, badge, reply, trace_seq: hart.next_seq() };
-    a.mailbox.push(env).map_err(|_| Error::Full)?;
+    // SAFETY: the pool indexed by this hart's id belongs to this hart.
+    unsafe { a.mailbox.push(env, &sched::pools()[hart.id]) }.map_err(|_| Error::Full)?;
     // Only the sender that moves Idle -> Queued puts the actor on a run
     // queue. If the actor is Running, its hart re-checks the mailbox after
     // it sets Idle, so the message is not missed.
-    if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
-        sched::enqueue(hart, target, sched::Place::Next);
-    }
+    wake(hart, a, target);
     Ok(())
+}
+
+/// Queue an actor that has new work if it is idle. The fence pairs with the
+/// one after `run_actor` stores Idle: either we see Idle and queue the actor,
+/// or that hart sees our work and requeues it (see lockfree's protocol_model).
+fn wake(hart: &Hart, a: &Actor, id: ActorId) {
+    fence(SeqCst);
+    if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
+        sched::enqueue(hart, id, sched::Place::Next);
+    }
 }
 
 /// Raise notification bits on an actor and queue it if it is idle. Used for
@@ -217,9 +215,7 @@ pub fn notify(hart: &Hart, target: ActorId, bits: u64) -> Result<(), Error> {
         return Err(Error::Dead);
     }
     a.notify.fetch_or(bits, SeqCst);
-    if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
-        sched::enqueue(hart, target, sched::Place::Next);
-    }
+    wake(hart, a, target);
     Ok(())
 }
 
