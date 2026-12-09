@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU8, Ordering::*};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use abi::{Error, Message};
 use lockfree::mailbox::Mailbox;
@@ -58,6 +58,9 @@ pub struct Envelope {
     pub trace_seq: u64,
 }
 
+/// Notification bit reserved for timer expiry; delivered as `#timeout(bits)`.
+pub const NOTIFY_TIMER: u64 = 1 << 63;
+
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
 
 pub struct Actor {
@@ -65,6 +68,11 @@ pub struct Actor {
     pub id: ActorId,
     pub status: AtomicU8,
     pub mailbox: Mailbox<Envelope>,
+    /// Notification word (design review change D). Interrupts and timer
+    /// expiries OR a bit in here instead of queueing an envelope, so
+    /// kernel-originated events never allocate, never fail with `Full` and
+    /// coalesce during a storm. No banker is charged for them.
+    pub notify: AtomicU64,
     /// Only touched by the hart that holds the actor in `Running`.
     behaviour: UnsafeCell<Behaviour>,
 }
@@ -81,6 +89,34 @@ impl Actor {
             2 => Status::Running,
             _ => Status::Dead,
         }
+    }
+
+    /// True if a message or a notification is waiting. Safe from any hart.
+    pub fn has_work(&self) -> bool {
+        self.mailbox.len() > 0 || self.notify.load(SeqCst) != 0
+    }
+
+    /// Next thing to deliver: pending notifications first, synthesised into
+    /// `#timeout` / `#irq` envelopes, then the oldest mailbox message.
+    ///
+    /// # Safety
+    /// Caller must hold this actor in the `Running` state.
+    pub unsafe fn next_envelope(&self, hart: &Hart) -> Option<Envelope> {
+        let bits = self.notify.swap(0, SeqCst);
+        if bits != 0 {
+            // Put back the half we do not deliver now so both kinds arrive.
+            let (now, later) = if bits & NOTIFY_TIMER != 0 && bits != NOTIFY_TIMER {
+                (NOTIFY_TIMER, bits & !NOTIFY_TIMER)
+            } else {
+                (bits, 0)
+            };
+            if later != 0 {
+                self.notify.fetch_or(later, SeqCst);
+            }
+            let tag = if now == NOTIFY_TIMER { abi::tag!("timeout") } else { abi::tag!("irq") };
+            return Some(Envelope { msg: Message::with(tag, [now]), badge: 0, reply: None, trace_seq: hart.next_seq() });
+        }
+        self.mailbox.pop()
     }
 
     /// # Safety
@@ -139,6 +175,7 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
         id,
         status: AtomicU8::new(Status::Idle as u8),
         mailbox: Mailbox::new(MAILBOX_CAPACITY),
+        notify: AtomicU64::new(0),
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
@@ -167,7 +204,21 @@ pub fn send(hart: &Hart, target: ActorId, reply: Option<ActorId>, msg: Message, 
     // queue. If the actor is Running, its hart re-checks the mailbox after
     // it sets Idle, so the message is not missed.
     if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
-        sched::enqueue(hart, target);
+        sched::enqueue(hart, target, sched::Place::Next);
+    }
+    Ok(())
+}
+
+/// Raise notification bits on an actor and queue it if it is idle. Used for
+/// interrupts and timer expiries; never allocates and never fails with Full.
+pub fn notify(hart: &Hart, target: ActorId, bits: u64) -> Result<(), Error> {
+    let a = get(target)?;
+    if a.status() == Status::Dead {
+        return Err(Error::Dead);
+    }
+    a.notify.fetch_or(bits, SeqCst);
+    if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
+        sched::enqueue(hart, target, sched::Place::Next);
     }
     Ok(())
 }
@@ -185,6 +236,10 @@ impl Ctx<'_> {
 
     pub fn send(&mut self, target: ActorId, reply: Option<ActorId>, msg: Message) -> Result<(), Error> {
         send(self.hart, target, reply, msg, 0)
+    }
+
+    pub fn notify(&mut self, target: ActorId, bits: u64) -> Result<(), Error> {
+        notify(self.hart, target, bits)
     }
 
     /// Send to the envelope's continuation, if it has one.

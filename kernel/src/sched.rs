@@ -1,10 +1,14 @@
-//! Per-hart scheduling: each hart runs its own loop over its own Chase–Lev
-//! run queue of actors with pending messages. Idle harts steal whole actors
+//! Per-hart scheduling: each hart runs its own loop over its own run queue
+//! of actors with pending messages. The queue is a Chase–Lev deque used in
+//! FIFO order (the owner takes from the top, like a thief), plus a
+//! one-entry LIFO slot for the most recently woken actor, as Tokio does:
+//! request/response pairs stay hot in cache, and nothing queued earlier can
+//! be starved by a stream of newer work. Idle harts steal whole actors
 //! from busy ones and sleep in `wfi`; senders wake them with an IPI.
 //! There is no global lock and no global run queue.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
 use lockfree::deque::{Deque, Steal};
 use spin::Once;
@@ -15,11 +19,18 @@ use crate::arch;
 /// Messages delivered to one actor before the hart moves on.
 pub const BATCH: usize = 16;
 pub const MAX_HARTS: usize = 8;
+/// After this many consecutive picks from the LIFO slot, the hart takes
+/// the oldest actor from its FIFO queue instead.
+pub const LIFO_LIMIT: u32 = 3;
+const EMPTY: u64 = u64::MAX;
 
 pub struct Hart {
     pub id: usize,
     /// Owner pushes/pops at the bottom, thieves steal at the top.
     pub runq: Deque,
+    /// Most recently woken actor (packed id, or EMPTY). Owner only; not stealable.
+    lifo: AtomicU64,
+    lifo_streak: AtomicU32,
     pub idle: AtomicBool,
     /// Per-hart event counter for trace sequence numbers.
     seq: AtomicU64,
@@ -33,6 +44,8 @@ impl Hart {
         Hart {
             id,
             runq: Deque::new(MAX_ACTORS),
+            lifo: AtomicU64::new(EMPTY),
+            lifo_streak: AtomicU32::new(0),
             idle: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15 ^ (id as u64 + 1)),
@@ -90,13 +103,28 @@ pub fn try_hart_id() -> Option<usize> {
     hs.iter().find(|h| *h as *const Hart as usize == tp).map(|h| h.id)
 }
 
-/// Put a newly queued actor on this hart's run queue (locality for
-/// request/response pairs). Wake an idle hart only when this hart has more
-/// queued work than the one actor it will run next: otherwise a ping-pong
-/// pair would bounce between harts on every message.
-pub fn enqueue(hart: &Hart, id: ActorId) {
-    hart.runq.push(id.pack()).expect("run queue overflow: more queued actors than MAX_ACTORS");
-    if hart.runq.len() > 1 {
+/// Where `enqueue` puts an actor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// A newly woken actor: the LIFO slot, for locality with its sender.
+    Next,
+    /// An actor that used up its batch: the back of the FIFO queue.
+    Back,
+}
+
+/// Put a newly queued actor on this hart's run queue. Wake an idle hart
+/// only when the FIFO part holds work, i.e. more than the one actor this
+/// hart will run next; otherwise a ping-pong pair would bounce between
+/// harts on every message.
+pub fn enqueue(hart: &Hart, id: ActorId, place: Place) {
+    let displaced = match place {
+        Place::Next => hart.lifo.swap(id.pack(), Relaxed),
+        Place::Back => id.pack(),
+    };
+    if displaced != EMPTY {
+        hart.runq.push(displaced).expect("run queue overflow: more queued actors than MAX_ACTORS");
+    }
+    if !hart.runq.is_empty() {
         wake_one(hart);
     }
 }
@@ -140,8 +168,34 @@ fn steal(hart: &Hart) -> Option<ActorId> {
     None
 }
 
+/// Oldest actor in this hart's own FIFO queue.
+fn pop_fifo(hart: &Hart) -> Option<ActorId> {
+    loop {
+        match hart.runq.steal() {
+            Steal::Success(v) => return Some(ActorId::unpack(v)),
+            Steal::Retry => continue,
+            Steal::Empty => return None,
+        }
+    }
+}
+
 fn next(hart: &Hart) -> Option<ActorId> {
-    hart.runq.pop().map(ActorId::unpack).or_else(|| steal(hart))
+    let streak = hart.lifo_streak.load(Relaxed);
+    if streak < LIFO_LIMIT {
+        let v = hart.lifo.swap(EMPTY, Relaxed);
+        if v != EMPTY {
+            hart.lifo_streak.store(streak + 1, Relaxed);
+            return Some(ActorId::unpack(v));
+        }
+    } else {
+        // Give older work a turn; the LIFO occupant joins the back of the queue.
+        let v = hart.lifo.swap(EMPTY, Relaxed);
+        if v != EMPTY {
+            hart.runq.push(v).expect("run queue overflow");
+        }
+    }
+    hart.lifo_streak.store(0, Relaxed);
+    pop_fifo(hart).or_else(|| steal(hart))
 }
 
 /// The scheduler loop. From here on, everything is message delivery.
@@ -162,7 +216,7 @@ fn run_actor(hart: &Hart, id: ActorId) {
     let mut cx = Ctx { hart, me: id };
     for _ in 0..BATCH {
         // SAFETY: we hold the actor in Running, so we are its only consumer.
-        let Some(env) = (unsafe { a.mailbox.pop() }) else { break };
+        let Some(env) = (unsafe { a.next_envelope(hart) }) else { break };
         unsafe { (a.behaviour())(&mut cx, env) };
         hart.delivered.fetch_add(1, Relaxed);
         if a.status() == Status::Dead {
@@ -170,13 +224,13 @@ fn run_actor(hart: &Hart, id: ActorId) {
         }
     }
     a.status.store(Status::Idle as u8, SeqCst);
-    // A sender that saw Running did not queue the actor; catch its message.
-    // `len` (not `is_empty`) because once Idle another hart may already be
-    // the consumer.
-    if a.mailbox.len() > 0
+    // A sender (or notifier) that saw Running did not queue the actor; catch
+    // its message. `has_work` uses the mailbox's length counter rather than
+    // its links because once Idle another hart may already be the consumer.
+    if a.has_work()
         && a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok()
     {
-        enqueue(hart, id);
+        enqueue(hart, id, Place::Back);
     }
 }
 

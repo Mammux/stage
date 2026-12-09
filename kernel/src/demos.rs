@@ -10,7 +10,7 @@ use crate::arch;
 use crate::kprintln;
 use crate::sched::{self, Hart};
 
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -64,6 +64,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         }
         "pingpong" => pingpong(cx, done, tb),
         "fanout" => fanout(cx, done, tb),
+        "notify" => notify_storm(cx, done),
         _ => return false,
     }
     true
@@ -197,4 +198,68 @@ fn fanout(cx: &mut Ctx, done: ActorId, tb: u64) {
     });
     driver_slot.call_once(|| driver);
     cx.send(driver, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Change D: a notification storm from several harts. Every bit must arrive,
+/// deliveries must coalesce (far fewer than raises), nothing may fail with
+/// `Full`, and ordinary messages sent alongside must all arrive.
+fn notify_storm(cx: &mut Ctx, done: ActorId) {
+    use crate::actor::NOTIFY_TIMER;
+    const PRODUCERS: u64 = 8;
+    const RAISES: u64 = 20_000;
+    const PING_EVERY: u64 = 1000;
+
+    let all_bits = ((1u64 << PRODUCERS) - 1) | NOTIFY_TIMER;
+    let (mut seen, mut irqs, mut timeouts, mut pings, mut fins) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let target = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        match env.msg.tag {
+            t if t == tag!("irq") => {
+                assert_eq!(env.msg.data[0] & NOTIFY_TIMER, 0, "timer bit delivered as #irq");
+                seen |= env.msg.data[0];
+                irqs += 1;
+            }
+            t if t == tag!("timeout") => {
+                assert_eq!(env.msg.data[0], NOTIFY_TIMER);
+                seen |= NOTIFY_TIMER;
+                timeouts += 1;
+            }
+            t if t == tag!("ping") => pings += 1,
+            t if t == tag!("fin") => {
+                fins += 1;
+                if fins == PRODUCERS {
+                    // Any bit raised before a #fin is delivered before this.
+                    cx.send(me, None, Message::new(tag!("check"))).unwrap();
+                }
+            }
+            t if t == tag!("check") => {
+                let raised = PRODUCERS * RAISES;
+                let delivered = irqs + timeouts;
+                let ok = seen == all_bits && pings == PRODUCERS * (RAISES / PING_EVERY) && delivered < raised;
+                kprintln!(
+                    "RESULT notify: {raised} raises from {PRODUCERS} actors -> {delivered} deliveries ({irqs} #irq, {timeouts} #timeout), {pings} pings, all bits seen: {}",
+                    seen == all_bits
+                );
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                cx.stop();
+            }
+            _ => {}
+        }
+    });
+    for p in 0..PRODUCERS {
+        let bit = if p == 0 { NOTIFY_TIMER | 1 } else { 1 << p };
+        let producer = cx.spawn(move |cx, env| {
+            if env.msg.tag == tag!("go") {
+                for i in 1..=RAISES {
+                    cx.notify(target, bit).unwrap();
+                    if i % PING_EVERY == 0 {
+                        cx.send(target, None, Message::new(tag!("ping"))).unwrap();
+                    }
+                }
+                cx.send(target, None, Message::new(tag!("fin"))).unwrap();
+                cx.stop();
+            }
+        });
+        cx.send(producer, None, Message::new(tag!("go"))).unwrap();
+    }
 }
