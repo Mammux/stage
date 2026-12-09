@@ -98,6 +98,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "" },
     Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "" },
     Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "" },
+    Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "" },
     Test { args: "demo=shell", secs: 60, input: shell_input, expect: "hello from the shell", ready: "stage> " },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q" },
 ];

@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo` and `shell` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -79,6 +79,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
         "shell" => shell_demo(cx, done, tb),
+        "bench" => bench_demo(cx, done, tb),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -440,6 +441,61 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
     }
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb])).unwrap();
+}
+
+/// Milestone 5d: ask round trips between user actors, in one domain and
+/// across two. A client in domain A asks a server `ROUNDS` times, one ask
+/// at a time (`send_done` with `REPLY_NEW`; the server answers with
+/// `send_done` to the reply capability): first a server in its own domain,
+/// then one in domain B. The kernel times each run.
+fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+    const ROUNDS: u64 = 20_000;
+
+    let a = Domain::new().expect("out of memory");
+    let h = a.load_image(USER_IMAGE).expect("bad user image");
+    let b = Domain::new().expect("out of memory");
+    b.load_image(USER_IMAGE).expect("bad user image");
+    let client = user::spawn(&a, h.entries[3] as usize, 0);
+    let local = user::spawn(&a, h.entries[4] as usize, 0);
+    let remote = user::spawn(&b, h.entries[4] as usize, 0);
+
+    let mut phase = 0;
+    let mut t0 = 0;
+    let mut us = [0u64; 2];
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("start") || env.msg.tag == tag!("done") {
+            let now = arch::time();
+            if phase > 0 {
+                us[phase - 1] = (now - t0) * 1_000_000 / tb;
+            }
+            if phase < 2 {
+                phase += 1;
+                t0 = arch::time();
+                // Slot 1: the in-domain server; slot 2: the other domain's.
+                cx.send(client, None, Message::with(tag!("start"), [ROUNDS, phase as u64])).unwrap();
+            } else {
+                let per = |u: u64| u as f64 / ROUNDS as f64;
+                kprintln!(
+                    "RESULT bench: ask round trip in one domain {:.2} us, across domains {:.2} us ({} rounds each, {} ASID bits)",
+                    per(us[0]),
+                    per(us[1]),
+                    ROUNDS,
+                    crate::mem::paging::asid_bits()
+                );
+                cx.send(done, None, Message::with(tag!("done"), [1])).unwrap();
+            }
+        }
+    });
+    {
+        let mut t = a.caps.lock();
+        for id in [reporter, local, remote] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+    }
+    cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 5b: user mode, capabilities and `#broken`. Loads the user
