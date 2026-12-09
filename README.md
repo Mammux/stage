@@ -17,7 +17,7 @@ were adopted. This repository follows the milestones in order.
 | 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
 | 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
 | 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
-| 5 | User mode and capabilities (next): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
+| 5 | User mode and capabilities (in progress; 5a paging done): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
 | 7 | virtio-blk and a read-only file system | |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
@@ -30,6 +30,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | fanout, 1000 rounds × 32 workers, same result every round | 1.6 s | 0.5 s (4 harts busy) |
 | notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
+| paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
@@ -71,7 +72,8 @@ kernel/     the S-mode kernel binary
   src/boot.S      _start, BSS clear, per-hart stacks, secondary entry
   src/main.rs     kmain, secondary_main, panic handler
   src/dtb.rs      device tree -> BootInfo
-  src/mem/        kernel heap and bitmap frame allocator
+  src/mem/        high-half layout, kernel heap, bitmap frame allocator,
+                  Sv39 page tables and ASIDs (paging.rs)
   src/actor.rs    Actor, actor table, send, Ctx
   src/sched.rs    per-hart run queues, stealing, idle/wake
   src/trap.S      trap vector (saves caller-saved registers, calls trap_handler)
@@ -109,6 +111,20 @@ Try `cargo xtask run --args demo=echo` and type; `q` ends it.
 
 `cargo xtask test` types into the console for `demo=echo` once the kernel prints
 that it is ready, and every run fails if the trap handler ever allocated.
+
+## Paging (milestone 5a)
+
+* `boot.S` builds `BOOT_PT` before any Rust runs: an identity map of
+  0x8000_0000 (for the jump), a direct map of physical 0..4 GiB at
+  `0xFFFF_FFC0_0000_0000`, and the kernel image at `0xFFFF_FFFF_8000_0000`,
+  all as 1 GiB pages. It turns on Sv39 and jumps to the high half; secondary
+  harts do the same from their physical entry point.
+* Each domain's root table copies the upper half of `BOOT_PT`, so the kernel is
+  mapped everywhere and the identity entry never is. User pages are 4 KiB.
+* The ASID width is probed at boot (16 bits on QEMU). ASIDs are assigned
+  lazily per generation; when they run out the generation is bumped and each
+  hart flushes its TLB once on its next switch. With 0 bits, every switch
+  flushes. Unmaps are fenced on all harts with SBI `remote_sfence_vma_asid`.
 
 ## Interrupts and the timer (milestone 4)
 
@@ -159,8 +175,8 @@ that it is ready, and every run fails if the trap handler ever allocated.
 
 * Actors are kernel closures in S-mode, addressed by `ActorId`; capabilities,
   domains and user mode arrive in milestone 5.
-* No paging yet: the kernel runs at its physical load address and the per-hart
-  stacks have no guard pages. Sv39 and the high-half kernel come with milestone 5.
+* The kernel and direct map use 1 GiB pages from the boot table, so the per-hart
+  kernel stacks have no guard pages yet.
 * Interrupts are taken only between actors (see above); with U-mode actors
   in milestone 5 they trap directly.
 * The console and IRQ line actors use device registers directly from S-mode;

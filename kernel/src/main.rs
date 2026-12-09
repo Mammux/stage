@@ -53,9 +53,11 @@ extern "C" {
 #[no_mangle]
 extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     arch::interrupts_off();
-    let info = BOOT_INFO.call_once(|| unsafe { dtb::parse(dtb_addr) });
+    // Running in the high half on BOOT_PT; physical memory is reached
+    // through the direct map.
+    let info = BOOT_INFO.call_once(|| unsafe { dtb::parse(mem::phys_to_virt(dtb_addr)) });
     if let Some(t) = info.test_device {
-        sbi::set_test_device(t.base);
+        sbi::set_test_device(mem::phys_to_virt(t.base));
     }
     let (heap, frames) = mem::init(info.ram, dtb_addr);
     sched::init(info.harts);
@@ -68,6 +70,8 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     kprintln!("machine: {}, {} hart(s), timebase {} Hz", info.model(), info.harts, info.timebase_hz);
     kprintln!("ram:    {:#x}..{:#x} ({} MiB)", info.ram.base, info.ram.base + info.ram.size, info.ram.size >> 20);
     kprintln!("kernel: {ks:#x}..{ke:#x}, heap {} MiB, {} free frames", heap.size >> 20, frames.size / mem::PAGE_SIZE);
+    let asid_bits = mem::paging::init();
+    kprintln!("paging: Sv39, high-half kernel, {asid_bits} ASID bits");
     if let Some(u) = info.uart {
         kprintln!("uart:   ns16550a @ {:#x}", u.base);
     }
@@ -89,9 +93,9 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let timer_actor = actor::spawn(timer::behaviour());
     let mut console = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
-        irq::init(plic.base, hartid);
+        irq::init(mem::phys_to_virt(plic.base), hartid);
         let line = actor::spawn(irq::line(uirq));
-        let c = actor::spawn(uart::behaviour(uart.base));
+        let c = actor::spawn(uart::behaviour(mem::phys_to_virt(uart.base)));
         actor::send(hart, c, None, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()]), 0).unwrap();
         console = Some(c);
         kprintln!("console: uart irq {uirq} -> notification bit 0");
@@ -105,7 +109,9 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     ONLINE.store(1, Ordering::SeqCst);
     for h in sched::harts().iter().filter(|h| h.id != hartid) {
         let top = core::ptr::addr_of!(KSTACKS) as usize + (h.id + 1) * KSTACK_SIZE;
-        if let Err(e) = sbi::hart_start(h.id, _secondary_start as *const () as usize, top) {
+        // Secondaries start with the MMU off, so they need the physical entry.
+        let entry = mem::virt_to_phys(_secondary_start as *const () as usize);
+        if let Err(e) = sbi::hart_start(h.id, entry, top) {
             kprintln!("hart {} failed to start: SBI error {e}", h.id);
         }
     }

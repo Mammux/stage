@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo` is left out of `all` because it waits for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -77,6 +77,10 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "notify" => notify_storm(cx, done),
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
+        "paging" => {
+            let ok = paging_demo(cx);
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
         _ => return false,
     }
     true
@@ -381,4 +385,72 @@ fn echo(cx: &mut Ctx, done: ActorId) {
         }
     });
     cx.send(e, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Milestone 5a: per-domain Sv39 tables. Builds two address spaces that map
+/// different frames at the same user address, switches between them on
+/// this hart, and checks each sees its own frame; unmaps and checks the
+/// mapping is gone; and runs the ASID allocator through a rollover with a
+/// small width.
+fn paging_demo(cx: &mut Ctx) -> bool {
+    use crate::mem::{self, frame, paging::*};
+    const VA: usize = 0x1000_0000;
+    let mut ok = true;
+
+    let a = AddressSpace::new().expect("no memory");
+    let b = AddressSpace::new().expect("no memory");
+    let (fa, fb) = (frame::alloc().unwrap(), frame::alloc().unwrap());
+    a.table.lock().map(VA, fa, PTE_R | PTE_W).unwrap();
+    b.table.lock().map(VA, fb, PTE_R | PTE_W).unwrap();
+    ok &= a.table.lock().map(VA, fb, PTE_R) == Err(MapError::AlreadyMapped);
+    ok &= a.table.lock().map(0, fb, PTE_R) == Err(MapError::BadAddr);
+    ok &= a.table.lock().map(USER_TOP, fb, PTE_R) == Err(MapError::BadAddr);
+
+    // Write through each address space's user mapping, then read back
+    // through the direct map.
+    arch::user_access(true);
+    for (asp, val) in [(&a, 0xAAAA_u64), (&b, 0xBBBB), (&a, 0xAAAB)] {
+        asp.activate(&cx.hart.asid_gen);
+        unsafe {
+            let p = VA as *mut u64;
+            let before = p.read_volatile();
+            p.write_volatile(val);
+            // Same VA, other space: must not see the other one's value.
+            ok &= before != if val == 0xBBBB { 0xAAAA } else { 0xBBBB };
+        }
+    }
+    arch::user_access(false);
+    mem::paging::activate_kernel();
+    let read = |pa: usize| unsafe { (mem::phys_to_virt(pa) as *const u64).read_volatile() };
+    ok &= read(fa) == 0xAAAB && read(fb) == 0xBBBB;
+    let distinct_asids = asid_bits() == 0 || a.asid() != b.asid();
+
+    ok &= a.table.lock().translate(VA + 8) == Some((fa + 8, PTE_R | PTE_W | PTE_U | PTE_V | PTE_A | PTE_D));
+    ok &= a.table.lock().unmap(VA) == Some(fa);
+    a.fence_page(VA);
+    ok &= a.table.lock().translate(VA).is_none();
+
+    // ASID rollover with 2 bits: ASIDs 1..=3, then a new generation.
+    let mut al = AsidAllocator::new(2);
+    let slots: alloc::vec::Vec<u64> = (0..3).map(|_| al.assign(0)).collect();
+    let gen1 = al.generation;
+    let kept = al.assign(slots[0]) == slots[0];
+    let fourth = al.assign(0);
+    let rolled = al.generation == gen1 + 1 && fourth & 0xffff == 1;
+    let renewed = al.assign(slots[1]) >> 16 == al.generation;
+    ok &= kept && rolled && renewed && distinct_asids;
+
+    drop(a);
+    drop(b);
+    frame::free(fa);
+    frame::free(fb);
+    ok &= frame::stats().0 == 0;
+    kprintln!(
+        "RESULT paging: two address spaces at the same VA kept apart: {}, ASIDs {} and distinct, rollover ok: {}, frames all freed: {}",
+        read(fa) == 0xAAAB && read(fb) == 0xBBBB,
+        asid_bits(),
+        kept && rolled && renewed,
+        frame::stats().0 == 0
+    );
+    ok
 }

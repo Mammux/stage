@@ -54,6 +54,8 @@ pub struct Hart {
     /// made inside it; there should be none).
     pub in_trap: AtomicBool,
     pub trap_allocs: AtomicU64,
+    /// Last ASID generation this hart flushed its TLB for.
+    pub asid_gen: AtomicU64,
 }
 
 impl Hart {
@@ -73,6 +75,7 @@ impl Hart {
             ticks: AtomicU64::new(0),
             in_trap: AtomicBool::new(false),
             trap_allocs: AtomicU64::new(0),
+            asid_gen: AtomicU64::new(0),
         }
     }
 

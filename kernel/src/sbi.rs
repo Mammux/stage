@@ -7,6 +7,7 @@ const EID_TIME: usize = 0x5449_4D45;
 const EID_IPI: usize = 0x0073_5049;
 const EID_HSM: usize = 0x0048_534D;
 const EID_SRST: usize = 0x5352_5354;
+const EID_RFENCE: usize = 0x5246_4E43;
 
 #[inline(always)]
 fn call(eid: usize, fid: usize, a0: usize, a1: usize, a2: usize) -> (isize, usize) {
@@ -34,6 +35,24 @@ pub fn set_timer(stime: u64) {
 /// Send a supervisor software interrupt to the harts in `mask` (relative to hart 0).
 pub fn send_ipi(mask: usize) {
     call(EID_IPI, 0, mask, 0, 0);
+}
+
+/// Flush `size` bytes at `start` for `asid` on the harts in `mask`
+/// (relative to hart 0; `usize::MAX` with base -1 means all harts).
+pub fn remote_sfence_vma_asid(mask: usize, start: usize, size: usize, asid: usize) {
+    let (mask, base) = if mask == usize::MAX { (0, usize::MAX) } else { (mask, 0) };
+    let (_err, _): (isize, usize);
+    unsafe {
+        asm!("ecall",
+            inlateout("a0") mask => _err,
+            inlateout("a1") base => _,
+            in("a2") start,
+            in("a3") size,
+            in("a4") asid,
+            in("a6") 2usize,
+            in("a7") EID_RFENCE,
+            options(nostack));
+    }
 }
 
 pub fn hart_start(hartid: usize, start_addr: usize, opaque: usize) -> Result<(), isize> {
