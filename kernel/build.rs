@@ -1,5 +1,81 @@
+//! Links the kernel with linker.ld and embeds the user image.
+//!
+//! The user crates (../user, a separate workspace) are built for
+//! riscv64imac-unknown-none-elf with a nested cargo into OUT_DIR, and the
+//! resulting ELF is flattened into `root.img`: the bytes of every loadable
+//! segment placed at `vaddr - IMAGE_BASE`. The kernel copies that into a
+//! domain at IMAGE_BASE and zero-fills up to the header's `end` (the bss).
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::{env, fs};
+
+const USER_TARGET: &str = "riscv64imac-unknown-none-elf";
+const IMAGE_BASE: u64 = 0x1_0000;
+
 fn main() {
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rustc-link-arg-bins=-T{dir}/linker.ld");
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    println!("cargo:rustc-link-arg-bins=-T{}/linker.ld", dir.display());
     println!("cargo:rerun-if-changed=linker.ld");
+
+    let user = dir.join("../user");
+    for p in ["Cargo.toml", "Cargo.lock", "rt", "root"] {
+        println!("cargo:rerun-if-changed={}", user.join(p).display());
+    }
+    println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
+
+    let out = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let target_dir = out.join("user-target");
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let mut cmd = Command::new(cargo);
+    cmd.current_dir(&user)
+        .args(["build", "--release", "-p", "stage-root", "--target", USER_TARGET, "--target-dir"])
+        .arg(&target_dir);
+    // Don't let the outer build's settings leak into the user build.
+    for (k, _) in env::vars() {
+        if (k.starts_with("CARGO_") && k != "CARGO_HOME") || k == "RUSTFLAGS" || k == "RUSTC_WORKSPACE_WRAPPER" {
+            cmd.env_remove(k);
+        }
+    }
+    let status = cmd.status().expect("running cargo for the user crates");
+    assert!(status.success(), "building the user crates failed");
+
+    let elf = fs::read(target_dir.join(USER_TARGET).join("release/root")).expect("user ELF");
+    let flat = flatten(&elf);
+    fs::write(out.join("root.img"), flat).unwrap();
+}
+
+fn u16_at(b: &[u8], o: usize) -> u64 {
+    u16::from_le_bytes(b[o..o + 2].try_into().unwrap()) as u64
+}
+fn u32_at(b: &[u8], o: usize) -> u64 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as u64
+}
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Lay out the PT_LOAD segments of a 64-bit little-endian ELF as one flat
+/// image starting at IMAGE_BASE.
+fn flatten(elf: &[u8]) -> Vec<u8> {
+    assert_eq!(&elf[..4], b"\x7fELF", "not an ELF file");
+    assert_eq!(elf[4], 2, "not a 64-bit ELF");
+    let (phoff, phentsize, phnum) = (u64_at(elf, 0x20), u16_at(elf, 0x36), u16_at(elf, 0x38));
+    let mut img = Vec::new();
+    for i in 0..phnum {
+        let ph = (phoff + i * phentsize) as usize;
+        if u32_at(elf, ph) != 1 {
+            continue; // not PT_LOAD
+        }
+        let (off, vaddr, filesz) = (u64_at(elf, ph + 8), u64_at(elf, ph + 16), u64_at(elf, ph + 32));
+        assert!(vaddr >= IMAGE_BASE, "segment below IMAGE_BASE");
+        let start = (vaddr - IMAGE_BASE) as usize;
+        let end = start + filesz as usize;
+        if img.len() < end {
+            img.resize(end, 0);
+        }
+        img[start..end].copy_from_slice(&elf[off as usize..(off + filesz) as usize]);
+    }
+    assert_eq!(&img[..8], b"STAGEIMG", "user image does not start with its header");
+    img
 }

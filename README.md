@@ -17,7 +17,7 @@ were adopted. This repository follows the milestones in order.
 | 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
 | 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
 | 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
-| 5 | User mode and capabilities (in progress; 5a paging done): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
+| 5 | User mode and capabilities (in progress; 5a paging and 5b user mode, syscalls and capabilities done): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
 | 7 | virtio-blk and a read-only file system | |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
@@ -31,6 +31,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
+| user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
@@ -64,7 +65,8 @@ actors instead of a kernel meta layer (F) in milestone 8.
 ## Layout
 
 ```
-abi/        no_std types shared with user space: Message, CapSlot, syscall numbers, tag!()
+abi/        no_std types shared with user space: Message, CapSlot, syscall numbers and
+            register map, rights, Delivery, user layout, image header, tag!()
 lockfree/   no_std lock-free Mailbox (Vyukov MPSC, bounded), per-hart node Pool with
             remote free lists, FIFO LocalQueue with steal-half, and a loom model
             of the actor status protocol
@@ -74,14 +76,22 @@ kernel/     the S-mode kernel binary
   src/dtb.rs      device tree -> BootInfo
   src/mem/        high-half layout, kernel heap, bitmap frame allocator,
                   Sv39 page tables and ASIDs (paging.rs)
-  src/actor.rs    Actor, actor table, send, Ctx
+  src/actor.rs    Actor, actor table, send, kill and drain, Ctx
+  src/cap.rs      capabilities, reply capabilities with reserved nodes, cap tables
+  src/domain.rs   domains: address space, cap table, receive pages, handler stacks, image loading
+  src/user.rs     user actors, U-mode entry, the seven system calls
+  src/user.S      enter_user and the U-mode trap path
   src/sched.rs    per-hart run queues, stealing, idle/wake
-  src/trap.S      trap vector (saves caller-saved registers, calls trap_handler)
+  src/trap.S      trap vector (S-mode traps; U-mode traps go to user.S)
   src/trap.rs     trap dispatch: IPI, timer, external interrupt
   src/timer.rs    per-hart timer queues, kernel tick, timer actor (#alarm, #after, #now)
   src/irq.rs      PLIC claim/complete/disable, IRQ line actors (#subscribe, #ack, #mask, #unmask)
   src/uart.rs     console driver actor for the NS16550A
-  src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, echo)
+  src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, paging, user, echo)
+  build.rs        builds ../user and embeds it as a flat image
+user/       user-mode crates, a separate workspace built for riscv64imac
+  rt/             system calls, handler entry!, println!
+  root/           the first image: root actor, echo server, victim
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
 ```
 
@@ -105,12 +115,50 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=echo`, a comma-separated list,
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=echo`, a comma-separated list,
 or `demo=all` (the default; everything except `echo`, which waits for typing).
 Try `cargo xtask run --args demo=echo` and type; `q` ends it.
 
 `cargo xtask test` types into the console for `demo=echo` once the kernel prints
 that it is ready, and every run fails if the trap handler ever allocated.
+
+## User mode and capabilities (milestone 5b)
+
+* A **domain** is an address space plus a cap table. Each domain maps, for
+  every hart, a read-only receive page and a 16 KiB handler stack with a
+  guard gap below it (`abi::layout`). User code is built for
+  `riscv64imac` (no FP registers to save) by `kernel/build.rs` and loaded as a
+  flat image whose `ImageHeader` lists the handler entries.
+* A **user actor** is an ordinary actor whose behaviour enters U-mode. Each
+  delivery calls the handler afresh with `a0` = state pointer and `a1` = the
+  `Delivery` in the receive page; the handler ends with `done` or
+  `send_done`. `enter_user` saves the kernel context in the hart's
+  `UserFrame` and returns to the scheduler like a longjmp when the handler
+  ends. `sscratch` is the frame pointer while in U-mode and 0 in S-mode,
+  which is how the trap vector tells the two apart. Interrupts that arrive
+  in U-mode are handled and the handler resumes (preemption comes with the
+  banker in milestone 6).
+* The **seven system calls** use the register map in `abi::syscall`: `send`
+  and `send_done` (message in `a2`–`a6`, `t0`, caps in `t1`), `done`, `keep`,
+  `mint`, `drop`, and `debug`. Every slot is checked before anything moves,
+  so a failed send leaves the caller's caps as they were. Forged slots give
+  `BadCap`; pointers outside the domain give `BadAddr` (the kernel reads user
+  memory only through the domain's page table, never by dereferencing).
+* **Caps are installed at delivery** (review C): transferred caps and the
+  reply cap travel in the envelope and land in the hart's three-slot receive
+  window (`abi::window(i)`); `keep` moves one into the cap table, and
+  whatever is left is dropped when the handler ends.
+* A **reply capability** owns a mailbox node reserved when the request is
+  made (`REPLY_NEW` returns its badge), so the reply never allocates and
+  never fails with `Full`. Kernel actors use the same mechanism through
+  `Ctx::send(target, Some(me), msg)` and `Ctx::reply`. If a reply cap is
+  dropped unused, the node is delivered as **`#broken(reason)`** with the
+  cap's badge (review B): `Dropped` (dropped or not kept by `done`),
+  `HolderDead` (the holder faulted while holding it), `Undeliverable` (the
+  request was still queued when the receiver died). A fault kills only the
+  faulting actor; its queued requests break, its domain stays.
+* Not yet: buffers in `t2`/`t3` (return `BadAddr`), `#monitor`/`#down`,
+  spawn and memory actors, per-segment permissions; these come in 5c.
 
 ## Paging (milestone 5a)
 
@@ -173,12 +221,17 @@ that it is ready, and every run fails if the trap handler ever allocated.
 
 ## Simplifications so far (to be lifted by later milestones)
 
-* Actors are kernel closures in S-mode, addressed by `ActorId`; capabilities,
-  domains and user mode arrive in milestone 5.
+* Kernel actors are closures in S-mode, addressed by `ActorId`; only user
+  actors go through capabilities.
+* The user image is one RWX region, the kernel always runs with the
+  domain's table of the last user handler loaded, and domains are never
+  destroyed (5c).
+* `send_done` is `send` followed by `done`; direct handoff is decided by the
+  5d benchmark.
 * The kernel and direct map use 1 GiB pages from the boot table, so the per-hart
   kernel stacks have no guard pages yet.
-* Interrupts are taken only between actors (see above); with U-mode actors
-  in milestone 5 they trap directly.
+* Kernel actors take interrupts only between actors (see above); user
+  handlers take them directly.
 * The console and IRQ line actors use device registers directly from S-mode;
   `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and

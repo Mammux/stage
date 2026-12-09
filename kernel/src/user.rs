@@ -1,0 +1,390 @@
+//! User actors and the system-call interface (milestone 5b).
+//!
+//! A user actor is an actor whose behaviour enters U-mode: for every
+//! delivery it installs the transferred capabilities and the reply
+//! capability in the hart's receive window, writes a [`Delivery`] into the
+//! domain's receive page for this hart, and calls the handler entry on the
+//! hart's handler stack with `a0` = state pointer and `a1` = the delivery.
+//! The handler ends with `done` or `send_done`; a fault kills the actor and
+//! breaks the reply capabilities it held with `#broken(HolderDead)`.
+//!
+//! The seven system calls follow the register map in `abi::syscall`.
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use core::cell::UnsafeCell;
+
+use abi::{rights, syscall, window, window_index, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use spin::Once;
+
+use crate::actor::{self, ActorId, Ctx, Envelope};
+use crate::cap::{require, Cap, ReplyCap};
+use crate::domain::Domain;
+use crate::sched::{self, Hart};
+use crate::{arch, kprintln, trap};
+
+// Register numbers.
+const SP: usize = 2;
+const T0: usize = 5;
+const T1: usize = 6;
+const T3: usize = 28;
+const A0: usize = 10;
+const A1: usize = 11;
+const A2: usize = 12;
+const A3: usize = 13;
+const A4: usize = 14;
+const A5: usize = 15;
+const A6: usize = 16;
+const A7: usize = 17;
+
+/// What `user_trap` tells the assembly to do.
+const RESUME: usize = 0;
+const DONE: usize = 1;
+const FAULT: usize = 2;
+
+const ECALL_FROM_U: usize = 8;
+
+/// Layout shared with user.S.
+#[repr(C)]
+pub struct UserFrame {
+    regs: [usize; 32],
+    sepc: usize,
+    kctx: [usize; 16],
+}
+
+/// Per-hart state of the handler that is running (or last ran) here.
+#[repr(C)]
+struct UserCtx {
+    frame: UserFrame, // first: user.S passes a pointer to it
+    /// The receive window: two transferred capabilities, then the reply.
+    window: [Option<Cap>; 3],
+    domain: *const Domain,
+    me: ActorId,
+    /// scause/sepc/stval of the fault that ended the handler.
+    fault: (usize, usize, usize),
+}
+
+struct PerHart(UnsafeCell<UserCtx>);
+// SAFETY: each entry is only touched by its own hart.
+unsafe impl Sync for PerHart {}
+// SAFETY: as above; the raw domain pointer is only valid during a handler.
+unsafe impl Send for PerHart {}
+
+static CTX: Once<Box<[PerHart]>> = Once::new();
+
+extern "C" {
+    fn enter_user(frame: *mut UserFrame) -> usize;
+}
+
+pub fn init(harts: usize) {
+    CTX.call_once(|| {
+        (0..harts)
+            .map(|_| {
+                PerHart(UnsafeCell::new(UserCtx {
+                    frame: UserFrame { regs: [0; 32], sepc: 0, kctx: [0; 16] },
+                    window: [None, None, None],
+                    domain: core::ptr::null(),
+                    me: ActorId { index: 0, gen: 0 },
+                    fault: (0, 0, 0),
+                }))
+            })
+            .collect()
+    });
+}
+
+fn ctx(hart: usize) -> *mut UserCtx {
+    CTX.get().expect("user::init not called")[hart].0.get()
+}
+
+/// Spawn a user actor in `dom` running the handler at `entry`.
+pub fn spawn(dom: &Arc<Domain>, entry: usize, state: usize) -> ActorId {
+    let dom = dom.clone();
+    actor::spawn(move |cx: &mut Ctx, env: Envelope| run_handler(cx, &dom, entry, state, env))
+}
+
+fn slot_or_none(present: bool, s: CapSlot) -> CapSlot {
+    if present {
+        s
+    } else {
+        NO_CAP
+    }
+}
+
+fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut env: Envelope) {
+    let hart = cx.hart;
+    let u = ctx(hart.id);
+    let [c0, c1] = core::mem::replace(&mut env.caps, [None, None]);
+    let reply = env.reply.take();
+    let d = Delivery {
+        tag: env.msg.tag,
+        data: env.msg.data,
+        badge: env.badge,
+        caps: [slot_or_none(c0.is_some(), window(0)), slot_or_none(c1.is_some(), window(1))],
+        reply: slot_or_none(reply.is_some(), window(2)),
+        buf_len: 0,
+    };
+    dom.write_delivery(hart.id, &d);
+    // SAFETY: this hart's context; no reference to it outlives a statement,
+    // because user_trap reaches it through the frame pointer.
+    unsafe {
+        (*u).window = [c0, c1, reply.map(Cap::Reply)];
+        (*u).domain = Arc::as_ptr(dom);
+        (*u).me = cx.me;
+        let f = &mut (*u).frame;
+        f.regs = [0; 32];
+        f.regs[SP] = Domain::stack_top(hart.id);
+        f.regs[A0] = state;
+        f.regs[A1] = Domain::recv_addr(hart.id);
+        f.sepc = entry;
+    }
+    dom.space.activate(&hart.asid_gen);
+    // SAFETY: the frame is set up; interrupts are off in S-mode.
+    let verdict = unsafe { enter_user(&mut (*u).frame) };
+    let window = unsafe { core::mem::replace(&mut (*u).window, [None, None, None]) };
+    if verdict == FAULT {
+        let (scause, sepc, stval) = unsafe { (*u).fault };
+        kprintln!(
+            "user fault in actor {} (domain {}): scause={} sepc={:#x} stval={:#x}; actor killed",
+            cx.me.index, dom.id, scause, sepc, stval
+        );
+        // Kill first, so an asker woken by #broken already finds it Dead.
+        actor::kill(cx.me);
+        for c in window.into_iter().flatten() {
+            if let Cap::Reply(r) = c {
+                r.break_with(BrokenReason::HolderDead);
+            }
+        }
+    }
+    // On `done`, whatever is still in the window drops here: an unused
+    // reply capability breaks with #broken(Dropped).
+}
+
+/// Called from user.S for every trap taken in U-mode.
+#[no_mangle]
+extern "C" fn user_trap(frame: *mut UserFrame) -> usize {
+    let scause = arch::scause();
+    if trap::is_interrupt(scause) {
+        return if trap::interrupt(scause) { RESUME } else { fault(frame as *mut UserCtx, scause) };
+    }
+    let u = frame as *mut UserCtx;
+    if scause != ECALL_FROM_U {
+        return fault(u, scause);
+    }
+    // SAFETY: this hart's context, set up by run_handler.
+    let u = unsafe { &mut *u };
+    u.frame.sepc += 4;
+    let hart = sched::current();
+    // SAFETY: run_handler holds an Arc to the domain for the whole handler.
+    let dom = unsafe { &*u.domain };
+    let r = u.frame.regs;
+    let nr = r[A7] & 0xff;
+    let result: Result<(usize, usize), Error> = match nr {
+        syscall::SEND | syscall::SEND_DONE => {
+            let res = sys_send(u, hart, dom, &r);
+            if nr == syscall::SEND_DONE && res.is_ok() {
+                return DONE;
+            }
+            res.map(|badge| (0, badge as usize))
+        }
+        syscall::DONE => return DONE,
+        syscall::KEEP => sys_keep(u, dom, CapSlot(r[A0] as u32)).map(|s| (s.0 as usize, 0)),
+        syscall::MINT => sys_mint(u, dom, CapSlot(r[A0] as u32), r[A1] as u64, r[A2] as u8).map(|s| (s.0 as usize, 0)),
+        syscall::DROP => u.take(dom, CapSlot(r[A0] as u32)).map(|_| (0, 0)).ok_or(Error::BadCap),
+        syscall::DEBUG => sys_debug(u, dom, r[A0], r[A1]).map(|_| (0, 0)),
+        _ => Err(Error::BadCap),
+    };
+    match result {
+        Ok((a0, a1)) => {
+            u.frame.regs[A0] = a0;
+            u.frame.regs[A1] = a1;
+        }
+        Err(e) => u.frame.regs[A0] = e.code() as usize,
+    }
+    RESUME
+}
+
+fn fault(u: *mut UserCtx, scause: usize) -> usize {
+    // SAFETY: this hart's context.
+    unsafe { (*u).fault = (scause, (*u).frame.sepc, arch::stval()) };
+    FAULT
+}
+
+impl UserCtx {
+    fn with<R>(&self, dom: &Domain, s: CapSlot, f: impl FnOnce(&Cap) -> R) -> Option<R> {
+        match window_index(s) {
+            Some(i) => self.window[i as usize].as_ref().map(f),
+            None => dom.caps.lock().get(s).map(f),
+        }
+    }
+
+    fn take(&mut self, dom: &Domain, s: CapSlot) -> Option<Cap> {
+        match window_index(s) {
+            Some(i) => self.window[i as usize].take(),
+            None => dom.caps.lock().take(s),
+        }
+    }
+
+    fn restore(&mut self, dom: &Domain, s: CapSlot, cap: Cap) {
+        match window_index(s) {
+            Some(i) => self.window[i as usize] = Some(cap),
+            None => dom.caps.lock().restore(s, cap),
+        }
+    }
+}
+
+enum Dest {
+    Actor(ActorId, u64),
+    Reply,
+}
+
+/// `send`: a0 target, a1 reply (NO_CAP, REPLY_NEW or a reply capability to
+/// pass on), a2 tag, a3-a6 and t0 data, t1 two transferred slots, t2/t3 a
+/// buffer (not until 5c). Returns the new reply badge for REPLY_NEW.
+///
+/// Every slot is checked before anything moves, so a failed send leaves
+/// the caller's capabilities as they were.
+fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Result<u64, Error> {
+    let target = CapSlot(r[A0] as u32);
+    let reply_slot = CapSlot(r[A1] as u32);
+    let msg = Message {
+        tag: r[A2] as u64,
+        data: [r[A3] as u64, r[A4] as u64, r[A5] as u64, r[A6] as u64, r[T0] as u64],
+        caps: [NO_CAP; 2],
+    };
+    let cap_slots = [CapSlot(r[T1] as u32), CapSlot((r[T1] >> 32) as u32)];
+    if r[T3] != 0 {
+        return Err(Error::BadAddr); // buffers arrive with milestone 5c
+    }
+
+    let dest = u
+        .with(dom, target, |c| match *c {
+            Cap::Actor { id, rights: rt, badge } => require(rt, rights::SEND).map(|_| Dest::Actor(id, badge)),
+            Cap::Reply(_) => Ok(Dest::Reply),
+        })
+        .ok_or(Error::BadCap)??;
+    // Slots whose capability moves (reply capabilities) must be distinct.
+    let mut moved: [CapSlot; 4] = [NO_CAP; 4];
+    if let Dest::Reply = dest {
+        moved[0] = target;
+    }
+    for (i, &s) in cap_slots.iter().enumerate() {
+        if s == NO_CAP {
+            continue;
+        }
+        let is_reply = u
+            .with(dom, s, |c| match c {
+                Cap::Reply(_) => Ok(true),
+                c => c.grant().map(|_| false).ok_or(Error::BadCap),
+            })
+            .ok_or(Error::BadCap)??;
+        if is_reply {
+            moved[1 + i] = s;
+        }
+    }
+    if reply_slot != NO_CAP && reply_slot != REPLY_NEW {
+        let ok = u.with(dom, reply_slot, |c| matches!(c, Cap::Reply(_))).ok_or(Error::BadCap)?;
+        if !ok {
+            return Err(Error::BadCap);
+        }
+        moved[3] = reply_slot;
+    }
+    for i in 0..4 {
+        for j in i + 1..4 {
+            if moved[i] != NO_CAP && moved[i] == moved[j] {
+                return Err(Error::BadCap);
+            }
+        }
+    }
+
+    // Everything checked: move or copy.
+    let caps = cap_slots.map(|s| {
+        if s == NO_CAP {
+            None
+        } else if moved.contains(&s) {
+            u.take(dom, s)
+        } else {
+            u.with(dom, s, |c| c.grant()).flatten()
+        }
+    });
+    let mut badge_out = 0;
+    let reply = match reply_slot {
+        NO_CAP => None,
+        REPLY_NEW => {
+            badge_out = hart.next_seq();
+            Some(ReplyCap::new(u.me, badge_out))
+        }
+        s => match u.take(dom, s) {
+            Some(Cap::Reply(rc)) => Some(rc),
+            _ => unreachable!("checked above"),
+        },
+    };
+
+    match dest {
+        Dest::Reply => {
+            let Some(Cap::Reply(rc)) = u.take(dom, target) else { unreachable!("checked above") };
+            rc.send_with(msg, caps, reply);
+            Ok(badge_out)
+        }
+        Dest::Actor(id, badge) => {
+            let env = Envelope { msg, badge, caps, reply, trace_seq: hart.next_seq() };
+            match actor::send(hart, id, env) {
+                Ok(()) => Ok(badge_out),
+                Err((e, mut env)) => {
+                    // Put moved capabilities back where they came from.
+                    for (i, c) in env.caps.iter_mut().enumerate() {
+                        if let Some(c @ Cap::Reply(_)) = c.take() {
+                            u.restore(dom, cap_slots[i], c);
+                        }
+                    }
+                    if let Some(rc) = env.reply.take() {
+                        if reply_slot == REPLY_NEW {
+                            rc.into_target();
+                        } else {
+                            u.restore(dom, reply_slot, Cap::Reply(rc));
+                        }
+                    }
+                    Err(e)
+                }
+            }
+        }
+    }
+}
+
+/// `keep(window slot)`: move a received capability into the cap table.
+fn sys_keep(u: &mut UserCtx, dom: &Domain, s: CapSlot) -> Result<CapSlot, Error> {
+    window_index(s).ok_or(Error::BadCap)?;
+    let cap = u.take(dom, s).ok_or(Error::BadCap)?;
+    let res = dom.caps.lock().insert(cap);
+    res.map_err(|cap| {
+        u.restore(dom, s, cap);
+        Error::Full
+    })
+}
+
+/// `mint(slot, badge, rights)`: a copy of an actor capability with a subset
+/// of its rights and, if it is not badged yet, a badge.
+fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> Result<CapSlot, Error> {
+    let new = u
+        .with(dom, s, |c| match *c {
+            Cap::Actor { id, rights: have, badge: old } => {
+                if want & !have != 0 || (badge != 0 && old != 0) {
+                    Err(Error::BadCap)
+                } else {
+                    Ok(Cap::Actor { id, rights: want, badge: if badge != 0 { badge } else { old } })
+                }
+            }
+            Cap::Reply(_) => Err(Error::BadCap),
+        })
+        .ok_or(Error::BadCap)??;
+    dom.caps.lock().insert(new).map_err(|_| Error::Full)
+}
+
+/// `debug(ptr, len)`: print user bytes on the kernel console.
+fn sys_debug(u: &UserCtx, dom: &Domain, ptr: usize, len: usize) -> Result<(), Error> {
+    let mut buf = [0u8; 160];
+    let n = len.min(buf.len());
+    dom.read_user(ptr, &mut buf[..n])?;
+    let s = core::str::from_utf8(&buf[..n]).unwrap_or("<not utf-8>");
+    kprintln!("[d{}.a{}] {}", dom.id, u.me.index, s);
+    Ok(())
+}

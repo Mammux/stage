@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo` is left out of `all` because it waits for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -63,7 +63,7 @@ pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
             }
         }
     });
-    actor::send(hart, runner, None, Message::new(tag!("start")), 0).unwrap();
+    actor::post(hart, runner, Message::new(tag!("start"))).unwrap();
 }
 
 fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
@@ -77,6 +77,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "notify" => notify_storm(cx, done),
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
+        "user" => user_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -89,9 +90,10 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
 /// Milestone 2: a ping-pong pair exchanges 1,000,000 messages.
 fn pingpong(cx: &mut Ctx, done: ActorId, tb: u64) {
     const MESSAGES: u64 = 1_000_000;
-    let pong = cx.spawn(|cx, env| {
+    let pong = cx.spawn(|cx, mut env| {
         if env.msg.tag == tag!("ping") {
-            cx.reply(&env, Message::with(tag!("pong"), [env.msg.data[0] + 1])).unwrap();
+            let n = env.msg.data[0] + 1;
+            cx.reply(&mut env, Message::with(tag!("pong"), [n])).unwrap();
         }
     });
     let mut t0 = 0u64;
@@ -147,10 +149,10 @@ fn fanout(cx: &mut Ctx, done: ActorId, tb: u64) {
 
     let workers: alloc::vec::Vec<ActorId> = (0..WORKERS)
         .map(|_| {
-            cx.spawn(|cx, env| {
+            cx.spawn(|cx, mut env| {
                 if env.msg.tag == tag!("work") {
                     let r = work(env.msg.data[0], env.msg.data[1], env.msg.data[2] as u32);
-                    cx.reply(&env, Message::with(tag!("result"), [r, cx.hart_id() as u64])).unwrap();
+                    cx.reply(&mut env, Message::with(tag!("result"), [r, cx.hart_id() as u64])).unwrap();
                 }
             })
         })
@@ -385,6 +387,72 @@ fn echo(cx: &mut Ctx, done: ActorId) {
         }
     });
     cx.send(e, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// The user image built from ../user by build.rs.
+static USER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/root.img"));
+
+/// Milestone 5b: user mode, capabilities and `#broken`. Loads the user
+/// image into two domains: the root actor and an echo server in one, a
+/// victim in the other. The root actor gets capabilities to the timer, a
+/// reporter, a kernel "black hole" that drops every request, the victim and
+/// the echo server, then walks through the capability rules (see
+/// user/root/src/main.rs) and reports `#done(ok, step)`.
+fn user_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let root_dom = Domain::new().expect("out of memory");
+    let h = root_dom.load_image(USER_IMAGE).expect("bad user image");
+    let victim_dom = Domain::new().expect("out of memory");
+    victim_dom.load_image(USER_IMAGE).expect("bad user image");
+    let root = user::spawn(&root_dom, h.entries[0] as usize, h.states[0] as usize);
+    let victim = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
+    let echo = user::spawn(&root_dom, h.entries[2] as usize, h.states[2] as usize);
+    let blackhole = cx.spawn(|_, _| {});
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("done") {
+            let ok = env.msg.data[0] == 1;
+            let victim_dead = actor::get(victim).is_err();
+            let root_alive = actor::get(root).is_ok() && actor::get(echo).is_ok();
+            kprintln!(
+                "RESULT user: root actor passed all {} steps in U-mode: {}; faulting victim killed: {}, root domain unharmed: {}",
+                env.msg.data[1], ok, victim_dead, root_alive
+            );
+            cx.send(done, None, Message::with(tag!("done"), [(ok && victim_dead && root_alive) as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = root_dom.caps.lock();
+        for id in [svc.timer, reporter, blackhole, victim, echo] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+    }
+    kprintln!("user: root domain {} and victim domain {} loaded ({} byte image)", root_dom.id, victim_dom.id, USER_IMAGE.len());
+
+    // Kernel-side check first: a request still in the mailbox of an actor
+    // that is killed breaks with #broken(Undeliverable). (With more than one
+    // hart the server may already have taken it, then dropped it: Dropped.)
+    let server = cx.spawn(|_, _| {});
+    let probe = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("start") {
+            let me = cx.me;
+            cx.send(server, Some(me), Message::new(tag!("ask"))).unwrap();
+            actor::kill(server);
+        } else if env.msg.tag == tag!("broken") {
+            let reason = abi::BrokenReason::from_u64(env.msg.data[0]);
+            let ok = matches!(reason, Some(abi::BrokenReason::Undeliverable | abi::BrokenReason::Dropped));
+            kprintln!("user: killed server's queued request came back as #broken({})", reason.map_or("?", |r| r.name()));
+            if ok {
+                cx.send(root, None, Message::new(tag!("start"))).unwrap();
+            } else {
+                cx.send(done, None, Message::with(tag!("done"), [0])).unwrap();
+            }
+        }
+    });
+    cx.send(probe, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 5a: per-domain Sv39 tables. Builds two address spaces that map

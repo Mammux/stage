@@ -2,11 +2,11 @@
 //! kernel as a notification bit or a reserved envelope, never as a freshly
 //! allocated message.
 //!
-//! Until user mode exists (milestone 5), actors are kernel closures that run
-//! to completion with interrupts off. The scheduler opens a short interrupt
-//! window between actors and sleeps in `wfi`, so a trap never interrupts a
-//! handler or a kernel lock holder. Once actors run in U-mode, their
-//! interrupts trap directly.
+//! Kernel actors run to completion with interrupts off. The scheduler opens a
+//! short interrupt window between actors and sleeps in `wfi`, so a trap in
+//! S-mode never interrupts a handler or a kernel lock holder. User handlers
+//! run with interrupts enabled; their traps go through `user::user_trap`,
+//! which handles interrupts with [`interrupt`] and resumes the handler.
 
 use core::sync::atomic::Ordering::*;
 
@@ -31,25 +31,49 @@ extern "C" {
 /// Point stvec at the trap vector and enable software, timer and external
 /// interrupts in `sie`. Each hart calls this for itself.
 pub fn init_hart() {
+    // 0 in sscratch means "trapped from S-mode" to the vector.
+    unsafe { core::arch::asm!("csrw sscratch, zero") };
     arch::set_stvec(__trap_vector as *const () as usize);
     arch::sie_set(arch::SIE_SSIE | arch::SIE_STIE | arch::SIE_SEIE);
 }
 
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
-    let hart = sched::current();
-    hart.in_trap.store(true, Relaxed);
     let scause = arch::scause();
-    match (scause & INTERRUPT != 0, scause & !INTERRUPT) {
-        (true, S_SOFT) => arch::sip_clear(arch::SIP_SSIP), // "look at your queue"
-        (true, S_TIMER) => timer::on_interrupt(hart),
-        (true, S_EXTERNAL) => irq::on_interrupt(hart),
-        (int, code) => panic!(
-            "unexpected {} {code} at sepc={:#x} stval={:#x}",
-            if int { "interrupt" } else { "exception" },
+    if scause & INTERRUPT == 0 || !interrupt(scause) {
+        panic!(
+            "unexpected {} {} at sepc={:#x} stval={:#x}",
+            if scause & INTERRUPT != 0 { "interrupt" } else { "exception" },
+            scause & !INTERRUPT,
             frame.sepc,
             arch::stval()
-        ),
+        );
     }
+}
+
+/// Handle an interrupt cause; false if it is not one we expect.
+pub fn interrupt(scause: usize) -> bool {
+    let hart = sched::current();
+    hart.in_trap.store(true, Relaxed);
+    let known = match scause & !INTERRUPT {
+        S_SOFT => {
+            arch::sip_clear(arch::SIP_SSIP); // "look at your queue"
+            true
+        }
+        S_TIMER => {
+            timer::on_interrupt(hart);
+            true
+        }
+        S_EXTERNAL => {
+            irq::on_interrupt(hart);
+            true
+        }
+        _ => false,
+    };
     hart.in_trap.store(false, Relaxed);
+    known
+}
+
+pub const fn is_interrupt(scause: usize) -> bool {
+    scause & INTERRUPT != 0
 }

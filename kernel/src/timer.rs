@@ -25,7 +25,7 @@ use abi::{tag, Message};
 use lockfree::mailbox::Node;
 
 use crate::actor::{self, ActorId, Ctx, Envelope};
-use crate::sched::{self, Hart};
+use crate::sched::Hart;
 use crate::{arch, sbi};
 
 static TIMEBASE_HZ: AtomicU64 = AtomicU64::new(10_000_000);
@@ -152,22 +152,22 @@ fn schedule(hart: &Hart, deadline: u64, entry: Entry) {
 pub fn behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
     |cx: &mut Ctx, env: Envelope| {
         let now = arch::time();
-        let Some(requester) = env.reply else { return };
+        let mut env = env;
+        let Some(requester) = env.reply.take() else { return };
         match env.msg.tag {
             t if t == tag!("alarm") => {
                 let (ticks, bit) = (env.msg.data[0], env.msg.data[1] % 64);
-                schedule(cx.hart, now + ticks, Entry::Alarm { actor: requester, bit: 1 << bit });
+                schedule(cx.hart, now + ticks, Entry::Alarm { actor: requester.into_target(), bit: 1 << bit });
             }
             t if t == tag!("after") => {
                 let d = env.msg.data;
                 let msg = Message::with(d[1], [d[2], d[3]]);
-                let reserved = Envelope { msg, badge: 0, reply: None, trace_seq: 0 };
-                // SAFETY: this hart's own pool.
-                let node = unsafe { sched::pools()[cx.hart.id].alloc(reserved) };
-                schedule(cx.hart, now + d[0], Entry::After { target: requester, node: NodePtr(node) });
+                // The reply capability's reserved node carries the message.
+                let (target, node) = requester.into_reserved(msg);
+                schedule(cx.hart, now + d[0], Entry::After { target, node: NodePtr(node) });
             }
             t if t == tag!("now") => {
-                let _ = cx.reply(&env, Message::with(tag!("now"), [now]));
+                requester.send(Message::with(tag!("now"), [now]), [None, None]);
             }
             _ => {}
         }
