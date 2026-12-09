@@ -1,0 +1,17 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install QEMU
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-misc opensbi
+      - name: Rust toolchain
+        run: rustup show
+      - name: Host unit tests
+        run: cargo test-host
+      - name: Loom model checks
+        run: RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release
+      - name: Kernel demos in QEMU (-smp 1 and -smp 4)
+        run: cargo xtask test --release

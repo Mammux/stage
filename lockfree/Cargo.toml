@@ -1,0 +1,15 @@
+[package]
+name = "stage-lockfree"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Lock-free mailbox (MPSC) and work-stealing deque used by the Stage kernel"
+
+[lib]
+name = "lockfree"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

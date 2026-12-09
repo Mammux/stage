@@ -1,0 +1,99 @@
+//! Stage: an actor-model microkernel for 64-bit RISC-V.
+//!
+//! See README.md for the milestone this code is at.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod actor;
+mod arch;
+mod console;
+mod demos;
+mod dtb;
+mod mem;
+mod sbi;
+mod sched;
+
+use core::arch::global_asm;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+pub const KSTACK_SHIFT: usize = 14;
+pub const KSTACK_SIZE: usize = 1 << KSTACK_SHIFT; // 16 KiB
+
+global_asm!(include_str!("boot.S"), KSTACK_SHIFT = const KSTACK_SHIFT);
+
+#[repr(C, align(16))]
+pub struct Stacks([[u8; KSTACK_SIZE]; sched::MAX_HARTS]);
+
+/// Per-hart kernel stacks. Guard pages come with Sv39 in milestone 5.
+#[no_mangle]
+pub static mut KSTACKS: Stacks = Stacks([[0; KSTACK_SIZE]; sched::MAX_HARTS]);
+
+static BOOT_INFO: spin::Once<dtb::BootInfo> = spin::Once::new();
+static ONLINE: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" {
+    fn _secondary_start();
+}
+
+#[no_mangle]
+extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
+    arch::interrupts_off();
+    let info = BOOT_INFO.call_once(|| unsafe { dtb::parse(dtb_addr) });
+    let (heap, frames) = mem::init(info.ram, dtb_addr);
+    sched::init(info.harts);
+    actor::init();
+    let hart = sched::enter(hartid);
+
+    let (ks, ke) = mem::kernel_range();
+    kprintln!("Stage actor kernel {} booting on hart {hartid}", env!("CARGO_PKG_VERSION"));
+    kprintln!("machine: {}, {} hart(s), timebase {} Hz", info.model(), info.harts, info.timebase_hz);
+    kprintln!("ram:    {:#x}..{:#x} ({} MiB)", info.ram.base, info.ram.base + info.ram.size, info.ram.size >> 20);
+    kprintln!("kernel: {ks:#x}..{ke:#x}, heap {} MiB, {} free frames", heap.size >> 20, frames.size / mem::PAGE_SIZE);
+    if let Some(u) = info.uart {
+        kprintln!("uart:   ns16550a @ {:#x}", u.base);
+    }
+    if let Some(p) = info.plic {
+        kprintln!("plic:   @ {:#x}", p.base);
+    }
+    let virtio = info.virtio.iter().flatten().count();
+    kprintln!("virtio: {virtio} mmio slot(s); bootargs: \"{}\"", info.bootargs());
+
+    // Self-check of the frame allocator before anything depends on it.
+    let a = mem::frame::alloc().expect("no frames");
+    let b = mem::frame::alloc().expect("no frames");
+    assert_ne!(a, b);
+    mem::frame::free(a);
+    mem::frame::free(b);
+    assert_eq!(mem::frame::stats().0, 0);
+
+    let demo = info.arg("demo").unwrap_or("all");
+    demos::start(hart, demo, info.timebase_hz);
+
+    // Start the other harts; they go straight into their scheduler loops.
+    ONLINE.store(1, Ordering::SeqCst);
+    for h in sched::harts().iter().filter(|h| h.id != hartid) {
+        let top = core::ptr::addr_of!(KSTACKS) as usize + (h.id + 1) * KSTACK_SIZE;
+        if let Err(e) = sbi::hart_start(h.id, _secondary_start as *const () as usize, top) {
+            kprintln!("hart {} failed to start: SBI error {e}", h.id);
+        }
+    }
+    sched::run(hart)
+}
+
+#[no_mangle]
+extern "C" fn secondary_main(hartid: usize) -> ! {
+    arch::interrupts_off();
+    let hart = sched::enter(hartid);
+    ONLINE.fetch_add(1, Ordering::SeqCst);
+    sched::run(hart)
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    use core::fmt::Write;
+    let h = sched::try_hart_id().map_or(-1, |h| h as isize);
+    let _ = writeln!(console::Raw, "\n[h{h}] kernel panic: {info}");
+    sbi::shutdown(false)
+}

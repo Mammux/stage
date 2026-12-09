@@ -1,0 +1,18 @@
+[package]
+name = "stage-kernel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "stage-kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { package = "stage-abi", path = "../abi" }
+lockfree = { package = "stage-lockfree", path = "../lockfree" }
+fdt = "0.1.5"
+spin = "0.10"
+linked_list_allocator = "0.10"

@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["abi", "lockfree", "kernel", "xtask"]
+# Plain `cargo build` / `cargo run` only touch the kernel (cross-compiled).
+# Host crates are built through the aliases in .cargo/config.toml.
+default-members = ["kernel"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+debug = true
