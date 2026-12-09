@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["abi", "lockfree", "kernel", "xtask"]
+# User-mode crates have their own workspace (built by kernel/build.rs).
+exclude = ["user"]
 # Plain `cargo build` / `cargo run` only touch the kernel (cross-compiled).
 # Host crates are built through the aliases in .cargo/config.toml.
 default-members = ["kernel"]

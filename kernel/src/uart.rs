@@ -60,7 +60,7 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
         None
     }
 
-    move |cx: &mut Ctx, env: Envelope| match env.msg.tag {
+    move |cx: &mut Ctx, mut env: Envelope| match env.msg.tag {
         t if t == tag!("start") => {
             let l = ActorId::unpack(env.msg.data[0]);
             line = Some(l);
@@ -73,7 +73,7 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
             cx.send(me, None, Message::new(tag!("more"))).unwrap();
         }
         t if t == tag!("subscribe") => {
-            if let Some(s) = env.reply {
+            if let Some(s) = env.reply.take().map(|r| r.into_target()) {
                 subscribers.push(s);
                 let _ = cx.send(s, None, Message::new(tag!("subscribed")));
             }
@@ -133,7 +133,7 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
         t if t == tag!("putc") => putc_raw(base, env.msg.data[0] as u8),
         // Replies once everything sent to the console before it is written.
         t if t == tag!("sync") => {
-            let _ = cx.reply(&env, Message::new(tag!("synced")));
+            let _ = cx.reply(&mut env, Message::new(tag!("synced")));
         }
         _ => {}
     }

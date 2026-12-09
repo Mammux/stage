@@ -83,9 +83,9 @@ pub fn on_interrupt(hart: &Hart) {
 /// `#subscribe(bit)` (the continuation names the subscriber), `#ack`, `#mask`, `#unmask`.
 pub fn line(irq: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
     assert!(irq > 0 && irq < MAX_IRQ);
-    move |_cx: &mut Ctx, env: Envelope| match env.msg.tag {
+    move |_cx: &mut Ctx, mut env: Envelope| match env.msg.tag {
         t if t == tag!("subscribe") => {
-            if let Some(sub) = env.reply {
+            if let Some(sub) = env.reply.take().map(|r| r.into_target()) {
                 BIT[irq].store(1 << env.msg.data[0], Relaxed);
                 SUBSCRIBER[irq].store(sub.pack() + 1, Release);
                 arch::write32(priority(irq), 1);

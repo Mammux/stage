@@ -1,0 +1,17 @@
+# User-mode crates. A separate workspace: they are built for
+# riscv64imac-unknown-none-elf (no FP registers, so the kernel need not save
+# them) by the kernel's build script, which embeds the result.
+[workspace]
+resolver = "2"
+members = ["rt", "root"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"

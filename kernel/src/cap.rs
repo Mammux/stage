@@ -1,0 +1,178 @@
+//! Capabilities (milestone 5b).
+//!
+//! An actor capability names an actor, the rights its holder has and the
+//! badge the receiver sees. A reply capability is a one-shot continuation:
+//! it owns a mailbox node reserved when the request was made, so the reply
+//! (or the `#broken` notice that replaces it) can neither allocate nor fail
+//! with `Full` (design review change B).
+//!
+//! A reply capability that is dropped without being used breaks: its node
+//! is delivered to the asker as `#broken(reason)` carrying the capability's
+//! badge. Dropping covers every way a continuation can be lost: the holder
+//! drops it, ends its handler without keeping it, faults, or dies with the
+//! request still in its mailbox.
+
+use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
+
+use abi::{rights, BrokenReason, CapSlot, Error, Message};
+use lockfree::mailbox::Node;
+
+use crate::actor::{self, ActorId, Envelope};
+use crate::sched;
+
+/// Upper bound on slots in one domain's cap table.
+pub const MAX_SLOTS: usize = 4096;
+
+pub enum Cap {
+    Actor { id: ActorId, rights: u8, badge: u64 },
+    Reply(ReplyCap),
+}
+
+impl Cap {
+    /// A copy of an actor capability, if it may be transferred.
+    pub fn grant(&self) -> Option<Cap> {
+        match *self {
+            Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
+            _ => None,
+        }
+    }
+}
+
+/// A one-shot continuation to `target` with a reserved delivery node.
+pub struct ReplyCap {
+    target: ActorId,
+    badge: u64,
+    node: *mut Node<Envelope>,
+}
+
+// SAFETY: the node is owned exclusively by this capability until delivery.
+unsafe impl Send for ReplyCap {}
+
+impl ReplyCap {
+    /// Reserve a continuation to `target`. The reserved node is taken from
+    /// the calling hart's pool and pre-filled with the `#broken` notice.
+    pub fn new(target: ActorId, badge: u64) -> ReplyCap {
+        let hart = sched::current();
+        let notice = Envelope {
+            msg: Message::with(abi::tag!("broken"), [BrokenReason::Dropped as u64]),
+            badge,
+            caps: [None, None],
+            reply: None,
+            trace_seq: hart.next_seq(),
+        };
+        // SAFETY: this hart owns its pool.
+        let node = unsafe { sched::pools()[hart.id].alloc(notice) };
+        ReplyCap { target, badge, node }
+    }
+
+    /// Deliver the reply. Never allocates and never fails: if the asker has
+    /// died, the reply is dropped.
+    pub fn send(self, msg: Message, caps: [Option<Cap>; 2]) {
+        self.send_with(msg, caps, None)
+    }
+
+    /// Deliver the reply with a continuation of its own.
+    pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>) {
+        let me = ManuallyDrop::new(self);
+        let hart = sched::current();
+        let env = Envelope { msg, badge: me.badge, caps, reply, trace_seq: hart.next_seq() };
+        // SAFETY: the node is ours and in no queue.
+        unsafe { Node::replace(me.node, env) };
+        actor::deliver_reserved(hart, me.target, me.node);
+    }
+
+    /// Deliver `#broken(reason)` to the asker.
+    pub fn break_with(self, reason: BrokenReason) {
+        let me = ManuallyDrop::new(self);
+        // SAFETY: the node is ours and holds the pre-filled notice.
+        unsafe {
+            Node::with_value(me.node, |v| {
+                if let Some(e) = v {
+                    e.msg.data[0] = reason as u64;
+                }
+            })
+        };
+        actor::deliver_reserved(sched::current(), me.target, me.node);
+    }
+
+    /// Give up the reserved node without notifying anyone and return the
+    /// target. Kernel services that keep a continuation as a standing
+    /// subscription (an interrupt line's subscriber, an alarm's owner) use
+    /// this: they address the actor directly from then on.
+    pub fn into_target(self) -> ActorId {
+        let me = ManuallyDrop::new(self);
+        let hart = sched::current();
+        // SAFETY: the node is ours and in no queue.
+        unsafe { lockfree::pool::discard(me.node, sched::pools(), hart.id) };
+        me.target
+    }
+
+    /// Hand out the reserved node itself, already holding `env`, for a
+    /// kernel service that delivers it later (the timer's `#after`).
+    pub fn into_reserved(self, msg: Message) -> (ActorId, *mut Node<Envelope>) {
+        let me = ManuallyDrop::new(self);
+        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, trace_seq: 0 };
+        // SAFETY: the node is ours and in no queue.
+        unsafe { Node::replace(me.node, env) };
+        (me.target, me.node)
+    }
+}
+
+impl Drop for ReplyCap {
+    fn drop(&mut self) {
+        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node };
+        r.break_with(BrokenReason::Dropped);
+    }
+}
+
+/// A domain's capability table: slot numbers index it.
+pub struct CapTable {
+    slots: Vec<Option<Cap>>,
+    free: Vec<u32>,
+}
+
+impl CapTable {
+    pub const fn new() -> Self {
+        CapTable { slots: Vec::new(), free: Vec::new() }
+    }
+
+    pub fn insert(&mut self, cap: Cap) -> Result<CapSlot, Cap> {
+        if let Some(i) = self.free.pop() {
+            self.slots[i as usize] = Some(cap);
+            return Ok(CapSlot(i));
+        }
+        if self.slots.len() >= MAX_SLOTS {
+            return Err(cap);
+        }
+        self.slots.push(Some(cap));
+        Ok(CapSlot(self.slots.len() as u32 - 1))
+    }
+
+    pub fn get(&self, s: CapSlot) -> Option<&Cap> {
+        self.slots.get(s.0 as usize)?.as_ref()
+    }
+
+    pub fn take(&mut self, s: CapSlot) -> Option<Cap> {
+        let c = self.slots.get_mut(s.0 as usize)?.take()?;
+        self.free.push(s.0);
+        Some(c)
+    }
+
+    /// Put a capability back into the slot it was just taken from.
+    pub fn restore(&mut self, s: CapSlot, cap: Cap) {
+        if let Some(pos) = self.free.iter().rposition(|&f| f == s.0) {
+            self.free.swap_remove(pos);
+        }
+        self.slots[s.0 as usize] = Some(cap);
+    }
+}
+
+/// Rights check helper for syscalls.
+pub fn require(r: u8, need: u8) -> Result<(), Error> {
+    if r & need == need {
+        Ok(())
+    } else {
+        Err(Error::BadCap)
+    }
+}

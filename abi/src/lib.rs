@@ -41,14 +41,132 @@ pub struct CapSlot(pub u32);
 /// "No capability" marker for unused cap fields and the reply slot.
 pub const NO_CAP: CapSlot = CapSlot(u32::MAX);
 
-/// System call numbers (in `a7`).
+/// As the reply slot of `send`: the kernel makes a fresh badged reply
+/// capability to the calling actor and returns the badge in `a1`.
+pub const REPLY_NEW: CapSlot = CapSlot(u32::MAX - 1);
+
+/// Receive-window slots: capabilities that arrived with the current message.
+/// Usable as slot numbers until the handler ends; `keep` moves one into an
+/// ordinary slot.
+pub const WINDOW_SLOTS: u32 = 3;
+pub const fn window(i: u32) -> CapSlot {
+    CapSlot(u32::MAX - 16 + i)
+}
+pub const fn window_index(s: CapSlot) -> Option<u32> {
+    if s.0 >= u32::MAX - 16 && s.0 < u32::MAX - 16 + WINDOW_SLOTS {
+        Some(s.0 - (u32::MAX - 16))
+    } else {
+        None
+    }
+}
+
+/// System call numbers (in bits 0-7 of `a7`; flags in bits 8-15).
+///
+/// Register map for `send` and `send_done`: `a0` target slot, `a1` reply
+/// slot (`NO_CAP`, `REPLY_NEW` or a slot), `a2` tag, `a3`-`a6` and `t0` the
+/// five data words, `t1` the two transferred capability slots (low and high
+/// 32 bits), `t2`/`t3` an optional buffer pointer and length. Result in
+/// `a0` (0 or a negative [`Error`]), second value in `a1`.
 pub mod syscall {
     pub const SEND: usize = 0;
-    pub const DONE: usize = 1;
-    pub const MINT: usize = 2;
-    pub const DROP: usize = 3;
-    pub const DEBUG: usize = 4;
+    pub const SEND_DONE: usize = 1;
+    pub const DONE: usize = 2;
+    pub const KEEP: usize = 3;
+    pub const MINT: usize = 4;
+    pub const DROP: usize = 5;
+    pub const DEBUG: usize = 6;
+
+    /// Flag (bits 8-15 of a7): ask for one `#writable` if the send fails with Full.
+    pub const WANT_WRITABLE: usize = 1 << 8;
 }
+
+/// Capability rights.
+pub mod rights {
+    pub const SEND: u8 = 1 << 0;
+    pub const GRANT: u8 = 1 << 1;
+    pub const ONCE: u8 = 1 << 2;
+    pub const KILL: u8 = 1 << 3;
+    pub const ALL: u8 = SEND | GRANT | KILL;
+}
+
+/// Why a reply capability broke (`#broken(reason)`), or why an actor went
+/// down (`#down(badge, reason)`).
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenReason {
+    /// The holder dropped it, or did not keep it before `done`.
+    Dropped = 1,
+    /// The holder was killed, faulted or overran its slice.
+    HolderDead = 2,
+    DomainDestroyed = 3,
+    /// It was still in a mailbox when the receiver died.
+    Undeliverable = 4,
+}
+
+impl BrokenReason {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Dropped => "Dropped",
+            Self::HolderDead => "HolderDead",
+            Self::DomainDestroyed => "DomainDestroyed",
+            Self::Undeliverable => "Undeliverable",
+        }
+    }
+
+    pub const fn from_u64(v: u64) -> Option<Self> {
+        match v {
+            1 => Some(Self::Dropped),
+            2 => Some(Self::HolderDead),
+            3 => Some(Self::DomainDestroyed),
+            4 => Some(Self::Undeliverable),
+            _ => None,
+        }
+    }
+}
+
+/// What a handler finds in its receive page when it starts (pointer in `a1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Delivery {
+    pub tag: u64,
+    pub data: [u64; 5],
+    /// Badge of the capability the sender used.
+    pub badge: u64,
+    /// Receive-window slots of the transferred capabilities, or `NO_CAP`.
+    pub caps: [CapSlot; 2],
+    /// Receive-window slot of the reply capability, or `NO_CAP`.
+    pub reply: CapSlot,
+    /// Length of a copied payload following this record (0 if none).
+    pub buf_len: u32,
+}
+
+/// Fixed user-space addresses every domain has.
+pub mod layout {
+    /// Where the root actor's flat image is loaded.
+    pub const IMAGE_BASE: usize = 0x1_0000;
+    /// Per-hart receive pages: `RECV_BASE + hart * 4 KiB`.
+    pub const RECV_BASE: usize = 0x3F_0000_0000;
+    /// Per-hart handler stacks: `STACK_BASE + hart * STACK_STRIDE`, growing
+    /// down from the top of each; an unmapped guard page sits below each.
+    pub const STACK_BASE: usize = 0x3E_0000_0000;
+    pub const STACK_SIZE: usize = 16 * 1024;
+    pub const STACK_STRIDE: usize = 64 * 1024;
+}
+
+/// Header at the start of a flat actor image (the root actor's).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ImageHeader {
+    pub magic: u64,
+    /// Handler entry points, by role (0 = unused).
+    pub entries: [u64; 6],
+    /// State pointers for those actors.
+    pub states: [u64; 6],
+    /// End of the image's memory (bss included), as an address.
+    pub end: u64,
+}
+
+pub const IMAGE_MAGIC: u64 = u64::from_le_bytes(*b"STAGEIMG");
 
 /// Errors returned by system calls and by in-kernel sends.
 /// Values are what user code sees in `a0` (negative).
@@ -128,6 +246,17 @@ mod tests {
             assert_eq!(Error::from_code(e.code()), Some(e));
         }
         assert_eq!(Error::from_code(0), None);
+    }
+
+    #[test]
+    fn window_slots() {
+        for i in 0..WINDOW_SLOTS {
+            assert_eq!(window_index(window(i)), Some(i));
+        }
+        assert_eq!(window_index(NO_CAP), None);
+        assert_eq!(window_index(REPLY_NEW), None);
+        assert_eq!(window_index(CapSlot(5)), None);
+        assert_ne!(window(0), REPLY_NEW);
     }
 
     #[test]

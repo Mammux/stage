@@ -8,8 +8,10 @@ extern crate alloc;
 
 mod actor;
 mod arch;
+mod cap;
 mod console;
 mod demos;
+mod domain;
 mod dtb;
 mod irq;
 mod mem;
@@ -18,6 +20,7 @@ mod sched;
 mod timer;
 mod trap;
 mod uart;
+mod user;
 
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -27,6 +30,7 @@ pub const KSTACK_SIZE: usize = 1 << KSTACK_SHIFT; // 16 KiB
 
 global_asm!(include_str!("boot.S"), KSTACK_SHIFT = const KSTACK_SHIFT);
 global_asm!(include_str!("trap.S"));
+global_asm!(include_str!("user.S"));
 
 /// Kernel-implemented service actors created at boot.
 pub struct Services {
@@ -61,6 +65,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     }
     let (heap, frames) = mem::init(info.ram, dtb_addr);
     sched::init(info.harts);
+    user::init(info.harts);
     actor::init();
     timer::set_timebase(info.timebase_hz);
     let hart = sched::enter(hartid);
@@ -96,7 +101,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         irq::init(mem::phys_to_virt(plic.base), hartid);
         let line = actor::spawn(irq::line(uirq));
         let c = actor::spawn(uart::behaviour(mem::phys_to_virt(uart.base)));
-        actor::send(hart, c, None, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()]), 0).unwrap();
+        actor::post(hart, c, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()])).unwrap();
         console = Some(c);
         kprintln!("console: uart irq {uirq} -> notification bit 0");
     }

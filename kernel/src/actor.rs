@@ -1,21 +1,22 @@
 //! Actors, the actor table and in-kernel message sending.
 //!
-//! Milestones 2–3: actors are kernel Rust closures running in S-mode. There
-//! are no capabilities or domains yet, so an actor is addressed directly by
-//! its `ActorId`. User-mode actors, cap tables and domains replace this
-//! addressing in milestone 5 without changing the scheduler.
+//! Kernel actors are Rust closures running in S-mode and address each other
+//! directly by `ActorId`. User actors (milestone 5b) are closures too: their
+//! behaviour enters U-mode in the actor's domain and addresses others only
+//! through the domain's capability table (see `user`).
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use abi::{Error, Message};
 use lockfree::mailbox::Mailbox;
 use lockfree::pool::Pool;
 use spin::{Mutex, Once};
 
+use crate::cap::{Cap, ReplyCap};
 use crate::sched::{self, Hart};
 
 /// Upper bound on live actors.
@@ -47,14 +48,19 @@ pub enum Status {
     Dead = 3,
 }
 
-#[allow(dead_code)] // badge and trace_seq are read once capabilities (M5) and tracing (M8) land
 pub struct Envelope {
+    /// Tag and data words. `msg.caps` is unused inside the kernel: the
+    /// transferred capabilities travel in `caps` and are installed in the
+    /// receiver's window when the message is delivered (review change C).
     pub msg: Message,
-    /// From the capability the sender used (0 until capabilities exist).
+    /// From the capability the sender used (0 for kernel senders).
     pub badge: u64,
-    /// The continuation: who to answer.
-    pub reply: Option<ActorId>,
+    pub caps: [Option<Cap>; 2],
+    /// The continuation: a one-shot reply capability. Dropping the envelope
+    /// with the continuation unused sends the asker `#broken`.
+    pub reply: Option<ReplyCap>,
     /// `(hart << 56) | per-hart counter`, unique without a global clock.
+    #[allow(dead_code)] // read by tracing (milestone 8)
     pub trace_seq: u64,
 }
 
@@ -70,6 +76,8 @@ pub struct Actor {
     /// kernel-originated events never allocate, never fail with `Full` and
     /// coalesce during a storm. No banker is charged for them.
     pub notify: AtomicU64,
+    /// Set while a hart throws away a dead actor's mailbox.
+    draining: AtomicBool,
     /// Only touched by the hart that holds the actor in `Running`.
     behaviour: UnsafeCell<Behaviour>,
 }
@@ -103,7 +111,7 @@ impl Actor {
         let bits = self.notify.swap(0, SeqCst);
         if bits != 0 {
             let msg = Message::with(abi::tag!("notify"), [bits]);
-            return Some(Envelope { msg, badge: 0, reply: None, trace_seq: hart.next_seq() });
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, trace_seq: hart.next_seq() });
         }
         self.mailbox.pop(pools, hart.id)
     }
@@ -112,6 +120,29 @@ impl Actor {
     /// Caller must hold this actor in the `Running` state.
     pub unsafe fn behaviour(&self) -> &mut Behaviour {
         &mut *self.behaviour.get()
+    }
+}
+
+/// Throw away everything in a dead actor's mailbox. Continuations in it
+/// break with `Undeliverable`. Only one hart drains at a time (`draining`),
+/// so the single-consumer rule of the mailbox holds; a sender that raced
+/// with the kill and pushed afterwards drains again itself (see `send`).
+fn drain(hart: &Hart, a: &Actor) {
+    loop {
+        if a.draining.swap(true, SeqCst) {
+            return;
+        }
+        // SAFETY: the `draining` flag makes us the only consumer; the actor
+        // is Dead, so no hart runs it.
+        while let Some(mut env) = unsafe { a.mailbox.pop(sched::pools(), hart.id) } {
+            if let Some(r) = env.reply.take() {
+                r.break_with(abi::BrokenReason::Undeliverable);
+            }
+        }
+        a.draining.store(false, SeqCst);
+        if a.mailbox.len() == 0 {
+            return;
+        }
     }
 }
 
@@ -165,6 +196,7 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
         status: AtomicU8::new(Status::Idle as u8),
         mailbox: Mailbox::new(MAILBOX_CAPACITY),
         notify: AtomicU64::new(0),
+        draining: AtomicBool::new(false),
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
@@ -174,27 +206,70 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
 /// Mark an actor dead. Pending and future sends to it fail with `Dead`.
 /// The slot's generation is bumped so old ids stay harmless; the slot itself
 /// is not reused yet because the memory is not reclaimed.
+///
+/// Messages already in the mailbox are thrown away and their continuations
+/// break with `Undeliverable`: by the killer if the actor is not running,
+/// otherwise by the hart running it once the current handler ends.
 pub fn kill(id: ActorId) {
-    if let Ok(a) = get(id) {
-        a.status.store(Status::Dead as u8, SeqCst);
-        table().slots[id.index as usize].gen.fetch_add(1, AcqRel);
+    let Ok(a) = get(id) else { return };
+    table().slots[id.index as usize].gen.fetch_add(1, AcqRel);
+    loop {
+        let s = a.status.load(SeqCst);
+        if s == Status::Dead as u8 {
+            return;
+        }
+        if a.status.compare_exchange(s, Status::Dead as u8, SeqCst, SeqCst).is_ok() {
+            if s != Status::Running as u8 {
+                drain(sched::current(), a);
+            }
+            return;
+        }
     }
 }
 
+/// Called by the scheduler when an actor it was running turned out dead.
+pub fn reap(hart: &Hart, a: &Actor) {
+    drain(hart, a);
+}
+
 /// Enqueue a message. Never blocks and never runs the receiver directly.
-pub fn send(hart: &Hart, target: ActorId, reply: Option<ActorId>, msg: Message, badge: u64) -> Result<(), Error> {
-    let a = get(target)?;
-    if a.status() == Status::Dead {
-        return Err(Error::Dead);
-    }
-    let env = Envelope { msg, badge, reply, trace_seq: hart.next_seq() };
+pub fn send(hart: &Hart, target: ActorId, env: Envelope) -> Result<(), (Error, Envelope)> {
+    let a = match get(target) {
+        Ok(a) if a.status() != Status::Dead => a,
+        Ok(_) => return Err((Error::Dead, env)),
+        Err(e) => return Err((e, env)),
+    };
     // SAFETY: the pool indexed by this hart's id belongs to this hart.
-    unsafe { a.mailbox.push(env, &sched::pools()[hart.id]) }.map_err(|_| Error::Full)?;
+    if let Err(full) = unsafe { a.mailbox.push(env, &sched::pools()[hart.id]) } {
+        return Err((Error::Full, full.0));
+    }
     // Only the sender that moves Idle -> Queued puts the actor on a run
     // queue. If the actor is Running, its hart re-checks the mailbox after
     // it sets Idle, so the message is not missed.
     wake(hart, a, target);
+    // If the receiver died while we pushed, its drain may have missed our
+    // message; drain again so a continuation in it still breaks.
+    if a.status() == Status::Dead {
+        drain(hart, a);
+    }
     Ok(())
+}
+
+/// Send a plain message with no continuation (boot code, outside any actor).
+pub fn post(hart: &Hart, target: ActorId, msg: Message) -> Result<(), Error> {
+    send(hart, target, envelope(hart, msg, None)).map_err(|(e, _)| e)
+}
+
+/// Build an envelope for a kernel-originated send: no caps, and a fresh
+/// continuation to `reply` if given.
+pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
+    Envelope {
+        msg,
+        badge: 0,
+        caps: [None, None],
+        reply: reply.map(|k| ReplyCap::new(k, 0)),
+        trace_seq: hart.next_seq(),
+    }
 }
 
 /// Queue an actor that has new work if it is idle. The fence pairs with the
@@ -229,6 +304,9 @@ pub fn deliver_reserved(hart: &Hart, target: ActorId, node: *mut lockfree::mailb
             // SAFETY: the node came from Pool::alloc and is in no queue.
             unsafe { a.mailbox.push_reserved(node) };
             wake(hart, a, target);
+            if a.status() == Status::Dead {
+                drain(hart, a);
+            }
         }
         _ => unsafe { lockfree::pool::discard(node, sched::pools(), hart.id) },
     }
@@ -250,9 +328,17 @@ impl Ctx<'_> {
         self.hart.id
     }
 
+    /// Send `msg`, with a continuation to `reply` if given. If the send
+    /// fails, the unused continuation is given up silently.
     pub fn send(&mut self, target: ActorId, reply: Option<ActorId>, msg: Message) -> Result<(), Error> {
-        send(self.hart, target, reply, msg, 0)
+        send(self.hart, target, envelope(self.hart, msg, reply)).map_err(|(e, mut env)| {
+            if let Some(r) = env.reply.take() {
+                r.into_target();
+            }
+            e
+        })
     }
+
 
     /// Messages waiting in this actor's own mailbox.
     pub fn mailbox_len(&self) -> usize {
@@ -263,10 +349,14 @@ impl Ctx<'_> {
         notify(self.hart, target, bits)
     }
 
-    /// Send to the envelope's continuation, if it has one.
-    pub fn reply(&mut self, env: &Envelope, msg: Message) -> Result<(), Error> {
-        match env.reply {
-            Some(k) => send(self.hart, k, None, msg, 0),
+    /// Answer through the envelope's continuation, if it has one. Replies
+    /// use the node reserved by the asker, so they never fail with `Full`.
+    pub fn reply(&mut self, env: &mut Envelope, msg: Message) -> Result<(), Error> {
+        match env.reply.take() {
+            Some(r) => {
+                r.send(msg, [None, None]);
+                Ok(())
+            }
             None => Err(Error::BadCap),
         }
     }

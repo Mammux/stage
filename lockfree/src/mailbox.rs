@@ -28,6 +28,24 @@ impl<T> Node<T> {
     pub(crate) fn alloc(value: Option<T>, home: u32) -> *mut Node<T> {
         Box::into_raw(Box::new(Node { next: AtomicPtr::new(ptr::null_mut()), value: UnsafeCell::new(value), home }))
     }
+
+    /// Replace the value of a reserved node (one from [`Pool::alloc`] that
+    /// is in no queue), returning the old one. A reply capability fills its
+    /// reserved node with the actual reply this way.
+    ///
+    /// # Safety
+    /// The caller must own `node` exclusively.
+    pub unsafe fn replace(node: *mut Node<T>, value: T) -> Option<T> {
+        (*node).value.with_mut(|v| (*v).replace(value))
+    }
+
+    /// Mutable access to a reserved node's value.
+    ///
+    /// # Safety
+    /// As for [`Node::replace`].
+    pub unsafe fn with_value<R>(node: *mut Node<T>, f: impl FnOnce(&mut Option<T>) -> R) -> R {
+        (*node).value.with_mut(|v| f(&mut *v))
+    }
 }
 
 /// Returned by [`Mailbox::push`] when the mailbox is at capacity.

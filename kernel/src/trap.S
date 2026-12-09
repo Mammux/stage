@@ -1,12 +1,18 @@
-# Supervisor trap vector. In milestone 4 every trap is taken in S-mode
-# (actors are kernel closures), and only at the scheduler's interrupt
-# window or in wfi, so the handler runs on the current kernel stack.
-# Saves the caller-saved registers, calls trap_handler(frame), returns.
+# Supervisor trap vector.
+#
+# sscratch is 0 while the hart runs in S-mode and points at the hart's
+# UserFrame while it runs a user handler (see user.S). A trap from U-mode
+# goes to __user_trap. A trap from S-mode happens only at the scheduler's
+# interrupt window or in wfi; it runs on the current kernel stack: save the
+# caller-saved registers, call trap_handler(frame), return.
 
     .section .text
     .align  4
     .globl  __trap_vector
 __trap_vector:
+    csrrw   sp, sscratch, sp
+    bnez    sp, __user_trap
+    csrrw   sp, sscratch, sp
     addi    sp, sp, -18*8
     sd      ra,  0*8(sp)
     sd      t0,  1*8(sp)

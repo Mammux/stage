@@ -261,10 +261,15 @@ fn run_actor(hart: &Hart, id: ActorId) {
         unsafe { (a.behaviour())(&mut cx, env) };
         hart.delivered.fetch_add(1, Relaxed);
         if a.status() == Status::Dead {
+            actor::reap(hart, a);
             return;
         }
     }
-    a.status.store(Status::Idle as u8, SeqCst);
+    // A CAS, not a store: another hart may have killed the actor meanwhile.
+    if a.status.compare_exchange(Status::Running as u8, Status::Idle as u8, SeqCst, SeqCst).is_err() {
+        actor::reap(hart, a);
+        return;
+    }
     fence(SeqCst); // pairs with the fence in actor::wake
     // A sender (or notifier) that saw Running did not queue the actor; catch
     // its message. `has_work` uses the mailbox's length counter rather than
