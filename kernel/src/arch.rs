@@ -93,3 +93,13 @@ pub fn read8(addr: usize) -> u8 {
 pub fn write8(addr: usize, v: u8) {
     unsafe { core::ptr::write_volatile(addr as *mut u8, v) }
 }
+
+/// Allow S-mode loads and stores to user pages (sstatus.SUM).
+#[inline(always)]
+pub fn user_access(on: bool) {
+    if on {
+        unsafe { asm!("csrs sstatus, {}", in(reg) 1usize << 18) };
+    } else {
+        unsafe { asm!("csrc sstatus, {}", in(reg) 1usize << 18) };
+    }
+}

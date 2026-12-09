@@ -1,7 +1,13 @@
-//! Kernel memory: a heap for kernel objects and a bitmap frame allocator over
-//! the rest of RAM. (Sv39 page tables arrive with user mode in milestone 5.)
+//! Kernel memory: the high-half layout, a heap for kernel objects, a bitmap
+//! frame allocator over the rest of RAM, and Sv39 page tables.
+//!
+//! Virtual layout (Sv39):
+//! * `0x0000_0000_0000_1000 ..= 0x0000_003F_FFFF_FFFF`: the current domain.
+//! * `DIRECT_MAP + pa`: all physical memory, MMIO included (1 GiB pages).
+//! * `0xFFFF_FFFF_8000_0000`: the kernel image (linked at +0x20_0000).
 
 pub mod frame;
+pub mod paging;
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::sync::atomic::Ordering::Relaxed;
@@ -11,6 +17,22 @@ use linked_list_allocator::LockedHeap;
 use crate::dtb::Region;
 
 pub const PAGE_SIZE: usize = 4096;
+/// Kernel image virtual address minus its physical address.
+pub const KERNEL_OFFSET: usize = 0xFFFF_FFFF_0000_0000;
+/// Start of the direct map of physical memory.
+pub const DIRECT_MAP: usize = 0xFFFF_FFC0_0000_0000;
+
+/// Kernel virtual address of a physical address (RAM or MMIO).
+#[inline(always)]
+pub const fn phys_to_virt(pa: usize) -> usize {
+    pa + DIRECT_MAP
+}
+
+/// Physical address of a direct-map or kernel-image virtual address.
+#[inline(always)]
+pub const fn virt_to_phys(va: usize) -> usize {
+    if va >= KERNEL_OFFSET + 0x8000_0000 { va - KERNEL_OFFSET } else { va - DIRECT_MAP }
+}
 pub const HEAP_SIZE: usize = 32 << 20;
 
 /// The kernel heap, wrapped to count any allocation made inside the trap
@@ -45,11 +67,12 @@ pub fn kernel_range() -> (usize, usize) {
 }
 
 /// Set up the heap right after the kernel image, and hand everything after
-/// it to the frame allocator. Returns (heap, frames) for the boot log.
+/// it to the frame allocator. `ram` and `dtb` are physical. Returns
+/// (heap, frames) as physical regions for the boot log.
 pub fn init(ram: Region, dtb: usize) -> (Region, Region) {
     let (_, kend) = kernel_range();
-    let heap = Region { base: align_up(kend, PAGE_SIZE), size: HEAP_SIZE };
-    unsafe { HEAP.0.lock().init(heap.base as *mut u8, heap.size) };
+    let heap = Region { base: align_up(virt_to_phys(kend), PAGE_SIZE), size: HEAP_SIZE };
+    unsafe { HEAP.0.lock().init(phys_to_virt(heap.base) as *mut u8, heap.size) };
 
     let mut free_start = heap.base + heap.size;
     // QEMU places the device tree near the top of RAM; keep it out of the pool.

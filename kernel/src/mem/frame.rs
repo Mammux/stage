@@ -30,7 +30,7 @@ pub fn init(r: Region) {
     *FRAMES.lock() = Some(Bitmap { base: r.base, frames, bits, hint: 0, used: 0 });
 }
 
-/// Allocate one zeroed physical frame.
+/// Allocate one zeroed physical frame; returns its physical address.
 pub fn alloc() -> Option<usize> {
     let mut g = FRAMES.lock();
     let bm = g.as_mut()?;
@@ -43,7 +43,7 @@ pub fn alloc() -> Option<usize> {
             bm.used += 1;
             let pa = bm.base + (w * 64 + bit) * PAGE_SIZE;
             drop(g);
-            unsafe { core::ptr::write_bytes(pa as *mut u8, 0, PAGE_SIZE) };
+            unsafe { core::ptr::write_bytes(super::phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE) };
             return Some(pa);
         }
     }
