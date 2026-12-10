@@ -19,7 +19,7 @@ use abi::{rights, syscall, window, window_index, BrokenReason, CapSlot, Delivery
 use spin::Once;
 
 use crate::actor::{self, ActorId, Ctx, Envelope};
-use crate::cap::{require, Cap, ReplyCap};
+use crate::cap::{require, ActorCap, Cap, ReplyCap};
 use crate::domain::Domain;
 use crate::sched::{self, Hart};
 use crate::{arch, kprintln, trap};
@@ -69,6 +69,8 @@ struct UserCtx {
     deadline: u64,
     /// Last value of CODE_GEN this hart synchronised its instruction cache for.
     code_gen: u64,
+    /// The handler ended with `syscall::EXIT`: the actor stops.
+    exit: bool,
 }
 
 /// Bumped whenever code may have been written into a domain; each hart
@@ -99,6 +101,7 @@ pub fn init(harts: usize) {
                     fault: (0, 0, 0),
                     code_gen: 0,
                     deadline: u64::MAX,
+                    exit: false,
                 }))
             })
             .collect()
@@ -114,9 +117,15 @@ pub fn spawn(dom: &Arc<Domain>, entry: usize, state: usize) -> ActorId {
     spawn_bounded(dom, entry, state, actor::MAILBOX_CAPACITY)
 }
 
-/// Spawn a user actor with a mailbox bound of its own.
+/// Spawn a user actor with a mailbox bound of its own. The kernel starts
+/// such actors itself (the root actor, demo actors) and may message them
+/// by id, so it keeps a reference to them for good: they never get
+/// `#unreferenced` (direction 12). Actors from the spawn actor's `#actor`
+/// have only the capabilities to them.
 pub fn spawn_bounded(dom: &Arc<Domain>, entry: usize, state: usize, bound: usize) -> ActorId {
-    try_spawn(dom, entry, state, bound).expect("out of actor slots")
+    let id = try_spawn(dom, entry, state, bound).expect("out of actor slots");
+    actor::ActorRef::new(id).forever();
+    id
 }
 
 /// Spawn a user actor; None if every actor slot is taken or the domain
@@ -183,6 +192,7 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         (*u).window = [c0, c1, reply.map(Cap::Reply)];
         (*u).domain = Arc::as_ptr(dom);
         (*u).me = cx.me;
+        (*u).exit = false;
         let f = &mut (*u).frame;
         f.regs = [0; 32];
         f.regs[SP] = Domain::stack_top(hart.id);
@@ -226,9 +236,15 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
                 r.break_with(BrokenReason::HolderDead);
             }
         }
+        return;
     }
     // On `done`, whatever is still in the window drops here: an unused
     // reply capability breaks with #broken(Dropped).
+    drop(window);
+    // `done` with EXIT: the actor ends itself (direction 12).
+    if unsafe { (*u).exit } {
+        actor::kill(cx.me, abi::down::STOPPED);
+    }
 }
 
 /// Called from user.S for every trap taken in U-mode.
@@ -268,11 +284,15 @@ extern "C" fn user_trap(frame: *mut UserFrame) -> usize {
         syscall::SEND | syscall::SEND_DONE => {
             let res = sys_send(u, hart, dom, &r);
             if nr == syscall::SEND_DONE && res.is_ok() {
+                u.exit = r[A7] & syscall::EXIT != 0;
                 return DONE;
             }
             res.map(|badge| (0, badge as usize))
         }
-        syscall::DONE => return DONE,
+        syscall::DONE => {
+            u.exit = r[A7] & syscall::EXIT != 0;
+            return DONE;
+        }
         syscall::KEEP => sys_keep(u, dom, CapSlot(r[A0] as u32)).map(|s| (s.0 as usize, 0)),
         syscall::MINT => sys_mint(u, dom, CapSlot(r[A0] as u32), r[A1] as u64, r[A2] as u8).map(|s| (s.0 as usize, 0)),
         syscall::DROP => u.take(dom, CapSlot(r[A0] as u32)).map(|_| (0, 0)).ok_or(Error::BadCap),
@@ -390,7 +410,7 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
 
     let dest = u
         .with(dom, target, |c| match *c {
-            Cap::Actor { id, rights: rt, badge } => require(rt, rights::SEND).map(|_| Dest::Actor(id, badge)),
+            Cap::Actor(ref a) => require(a.rights(), rights::SEND).map(|_| Dest::Actor(a.id(), a.badge())),
             Cap::Reply(_) => Ok(Dest::Reply),
             _ => Err(Error::BadCap),
         })
@@ -554,11 +574,12 @@ fn sys_keep(u: &mut UserCtx, dom: &Domain, s: CapSlot) -> Result<CapSlot, Error>
 fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> Result<CapSlot, Error> {
     let new = u
         .with(dom, s, |c| match *c {
-            Cap::Actor { id, rights: have, badge: old } => {
+            Cap::Actor(ref a) => {
+                let (have, old) = (a.rights(), a.badge());
                 if have & rights::GRANT == 0 || want & !have != 0 || (badge != 0 && old != 0) {
                     Err(Error::BadCap)
                 } else {
-                    Ok(Cap::Actor { id, rights: want, badge: if badge != 0 { badge } else { old } })
+                    Ok(Cap::Actor(ActorCap::new(a.id(), want, if badge != 0 { badge } else { old })))
                 }
             }
             ref c if badge == 0 && c.grant().is_some() => c.attenuate(want).ok_or(Error::BadCap),

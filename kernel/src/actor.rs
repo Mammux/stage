@@ -109,6 +109,14 @@ pub struct Actor {
     /// WANT_WRITABLE (review change E), each with its reserved envelope.
     writable: Mutex<Vec<(ReplyCap, u64)>>,
     has_writable: AtomicBool,
+    /// References that can still reach the actor (direction 12): actor
+    /// capabilities with SEND, reply capabilities, and what the kernel
+    /// keeps on behalf of one (a banker, an interrupt subscriber, a
+    /// pending `#alarm` or `#after`). See `ActorRef`.
+    refs: AtomicU32,
+    /// Set when `refs` drops to zero; delivered as `#unreferenced` once
+    /// the mailbox is empty (user actors only).
+    unref: AtomicBool,
     /// The domain of a user actor (None for kernel actors).
     pub domain: Option<Arc<Domain>>,
     /// Only touched by the hart that holds the actor in `Running`.
@@ -131,7 +139,7 @@ impl Actor {
 
     /// True if a message or a notification is waiting. Safe from any hart.
     pub fn has_work(&self) -> bool {
-        self.mailbox.len() > 0 || self.notify.load(SeqCst) != 0
+        self.mailbox.len() > 0 || self.notify.load(SeqCst) != 0 || self.unref.load(SeqCst)
     }
 
     /// Next thing to deliver: pending notification bits first, as one
@@ -151,6 +159,17 @@ impl Actor {
         let env = self.mailbox.pop(pools, hart.id);
         if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
             self.fire_writable();
+        }
+        if env.is_none() && self.mailbox.len() == 0 && self.unref.load(SeqCst) {
+            // Last of all, once everything sent before the last reference
+            // went has been delivered. A reference made since (the actor's
+            // own ask) cancels it; dropping that one raises it again.
+            if self.unref.swap(false, SeqCst) && self.refs.load(SeqCst) == 0 {
+                let seq = hart.next_seq();
+                let msg = Message::new(abi::tag!("unreferenced"));
+                crate::trace::notify(hart, seq, self.id, 0);
+                return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY, payer: None });
+            }
         }
         env
     }
@@ -277,6 +296,8 @@ pub fn try_spawn_in(
         death: AtomicU64::new(0),
         writable: Mutex::new(Vec::new()),
         has_writable: AtomicBool::new(false),
+        refs: AtomicU32::new(0),
+        unref: AtomicBool::new(false),
         domain,
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
@@ -322,6 +343,73 @@ pub fn kill(id: ActorId, reason: u64) {
         }
     }
 }
+
+/// A counted reference to an actor (direction 12). While one exists the
+/// actor can still be sent something; when the last one goes, a user
+/// actor gets `#unreferenced` (after everything already in its mailbox),
+/// so its runtime can end it. Capabilities hold one (`cap::ActorCap` when
+/// it has SEND, `cap::ReplyCap` always), and so does the kernel wherever it
+/// keeps an actor's id to message it later. References to a dead actor
+/// count nothing: its id is stale, and it cannot come back.
+pub struct ActorRef(ActorId);
+
+impl ActorRef {
+    pub fn new(id: ActorId) -> ActorRef {
+        add_ref(id);
+        ActorRef(id)
+    }
+
+    /// Take over a count already made for `id` (a continuation's).
+    pub fn adopt(id: ActorId) -> ActorRef {
+        ActorRef(id)
+    }
+
+    pub fn id(&self) -> ActorId {
+        self.0
+    }
+
+    /// Keep the reference for good (a standing subscription that is never
+    /// cancelled, such as an interrupt line's subscriber).
+    pub fn forever(self) -> ActorId {
+        let id = self.0;
+        core::mem::forget(self);
+        id
+    }
+}
+
+impl Clone for ActorRef {
+    fn clone(&self) -> ActorRef {
+        ActorRef::new(self.0)
+    }
+}
+
+impl Drop for ActorRef {
+    fn drop(&mut self) {
+        drop_ref(self.0);
+    }
+}
+
+/// Count one more reference to `id`.
+pub fn add_ref(id: ActorId) {
+    if let Ok(a) = get(id) {
+        a.refs.fetch_add(1, SeqCst);
+    }
+}
+
+/// Count one reference to `id` fewer. The last one raises `#unreferenced`.
+pub fn drop_ref(id: ActorId) {
+    let Ok(a) = get(id) else { return };
+    let before = a.refs.fetch_sub(1, SeqCst);
+    debug_assert!(before > 0, "actor reference count underflow");
+    if before == 1 && a.domain.is_some() && a.status() != Status::Dead {
+        UNREFERENCED.fetch_add(1, Relaxed);
+        a.unref.store(true, SeqCst);
+        wake(sched::current(), a, id);
+    }
+}
+
+/// `#unreferenced` notices raised so far (for the demo).
+pub static UNREFERENCED: AtomicU64 = AtomicU64::new(0);
 
 /// Register a one-time `#writable(slot)` waiter on `id` after a send to it
 /// failed with Full. If the mailbox has drained meanwhile, it fires at once.

@@ -153,6 +153,7 @@ macro_rules! caretaker_entry {
     ($name:ident) => {
         #[no_mangle]
         pub extern "C" fn $name(state: usize, d: &'static $crate::abi::Delivery) -> ! {
+            $crate::reclaim(d);
             // SAFETY: the creator passed the address of a `Caretaker` that
             // only this actor uses.
             let c = unsafe { &mut *(state as *mut $crate::caretaker::Caretaker) };

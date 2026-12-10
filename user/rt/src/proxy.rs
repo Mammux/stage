@@ -46,6 +46,7 @@ macro_rules! proxy_entry {
     ($name:ident, $ty:ty) => {
         #[no_mangle]
         pub extern "C" fn $name(state: usize, d: &'static $crate::abi::Delivery) -> ! {
+            $crate::reclaim(d);
             // SAFETY: the creator passed the address of a `$ty` that only
             // this actor uses.
             let p = unsafe { &mut *(state as *mut $ty) };

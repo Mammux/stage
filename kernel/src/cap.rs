@@ -28,7 +28,7 @@ use crate::sched;
 pub const MAX_SLOTS: usize = 4096;
 
 pub enum Cap {
-    Actor { id: ActorId, rights: u8, badge: u64 },
+    Actor(ActorCap),
     Reply(ReplyCap),
     /// A protection domain, with rights (`abi::rights` SPAWN, MAP, BANK and
     /// GRANT) that say what the holder may ask the spawn and memory actors
@@ -54,7 +54,7 @@ impl Cap {
     /// `moves`).
     pub fn grant(&self) -> Option<Cap> {
         match self {
-            &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
+            Cap::Actor(a) if a.rights() & rights::GRANT != 0 => Some(Cap::Actor(a.clone())),
             Cap::Domain(d, r) if r & rights::GRANT != 0 => Some(Cap::Domain(d.clone(), *r)),
             &Cap::Dma(r) if r & rights::GRANT != 0 => Some(Cap::Dma(r)),
             Cap::Buf(b) if b.rights & rights::GRANT != 0 => b.copy(b.rights).map(Cap::Buf),
@@ -83,7 +83,53 @@ impl Cap {
     }
 }
 
+/// A capability to an actor: the rights its holder has and the badge the
+/// receiver sees. One with SEND is a counted reference (direction 12):
+/// when the last goes, the actor hears `#unreferenced`. One without SEND
+/// (KILL only) cannot reach the actor and does not count.
+pub struct ActorCap {
+    id: ActorId,
+    rights: u8,
+    badge: u64,
+}
+
+impl ActorCap {
+    pub fn new(id: ActorId, rights: u8, badge: u64) -> ActorCap {
+        if rights & rights::SEND != 0 {
+            actor::add_ref(id);
+        }
+        ActorCap { id, rights, badge }
+    }
+
+    pub fn id(&self) -> ActorId {
+        self.id
+    }
+
+    pub fn rights(&self) -> u8 {
+        self.rights
+    }
+
+    pub fn badge(&self) -> u64 {
+        self.badge
+    }
+}
+
+impl Clone for ActorCap {
+    fn clone(&self) -> ActorCap {
+        ActorCap::new(self.id, self.rights, self.badge)
+    }
+}
+
+impl Drop for ActorCap {
+    fn drop(&mut self) {
+        if self.rights & rights::SEND != 0 {
+            actor::drop_ref(self.id);
+        }
+    }
+}
+
 /// A one-shot continuation to `target` with a reserved delivery node.
+/// It counts as a reference to `target` until it is used or broken.
 pub struct ReplyCap {
     target: ActorId,
     badge: u64,
@@ -107,6 +153,7 @@ impl ReplyCap {
         let hart = sched::current();
         // SAFETY: this hart owns its pool.
         let node = unsafe { sched::pools()[hart.id].alloc(Self::notice(hart, badge, None)) };
+        actor::add_ref(target);
         ReplyCap { target, badge, node, origin: 0, holder: None }
     }
 
@@ -117,6 +164,7 @@ impl ReplyCap {
         let hart = sched::current();
         // SAFETY: this hart owns its pool.
         let node = unsafe { sched::pools()[hart.id].try_alloc(Self::notice(hart, badge, payer)) }.ok()?;
+        actor::add_ref(target);
         Some(ReplyCap { target, badge, node, origin: 0, holder: None })
     }
 
@@ -182,6 +230,8 @@ impl ReplyCap {
         let notice = unsafe { Node::replace(me.node, env) };
         drop(notice);
         actor::deliver_reserved(hart, me.target, me.node);
+        // After the reply is in the mailbox, so `#unreferenced` comes later.
+        actor::drop_ref(me.target);
     }
 
     /// Deliver `#broken(reason)` to the asker.
@@ -198,23 +248,26 @@ impl ReplyCap {
             })
         };
         actor::deliver_reserved(sched::current(), me.target, me.node);
+        actor::drop_ref(me.target);
     }
 
     /// Give up the reserved node without notifying anyone and return the
-    /// target. Kernel services that keep a continuation as a standing
-    /// subscription (an interrupt line's subscriber, an alarm's owner) use
-    /// this: they address the actor directly from then on.
-    pub fn into_target(self) -> ActorId {
+    /// reference to the target. Kernel services that keep a continuation as
+    /// a standing subscription (an interrupt line's subscriber, an alarm's
+    /// owner) use this: they address the actor directly from then on, and
+    /// the reference keeps counting until they drop it.
+    pub fn into_target(self) -> actor::ActorRef {
         let me = ManuallyDrop::new(self);
         let hart = sched::current();
         // SAFETY: the node is ours and in no queue.
         unsafe { lockfree::pool::discard(me.node, sched::pools(), hart.id) };
-        me.target
+        // The count this continuation held moves to the reference.
+        actor::ActorRef::adopt(me.target)
     }
 
     /// Hand out the reserved node itself, already holding `env`, for a
     /// kernel service that delivers it later (the timer's `#after`).
-    pub fn into_reserved(self, msg: Message) -> (ActorId, *mut Node<Envelope>) {
+    pub fn into_reserved(self, msg: Message) -> (actor::ActorRef, *mut Node<Envelope>) {
         let me = ManuallyDrop::new(self);
         // The timeout keeps paying for the node until it is delivered.
         // SAFETY: the node is ours and in no queue.
@@ -222,7 +275,7 @@ impl ReplyCap {
         let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0, kind: abi::kind::REPLY, payer };
         // SAFETY: as above.
         unsafe { Node::replace(me.node, env) };
-        (me.target, me.node)
+        (actor::ActorRef::adopt(me.target), me.node)
     }
 }
 

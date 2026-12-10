@@ -78,6 +78,9 @@ pub mod syscall {
 
     /// Flag (bits 8-15 of a7): ask for one `#writable` if the send fails with Full.
     pub const WANT_WRITABLE: usize = 1 << 8;
+    /// Flag on `done` and `send_done`: end the actor with the handler, as
+    /// `#stop` would (direction 12: what a runtime does on `#unreferenced`).
+    pub const EXIT: usize = 1 << 9;
 }
 
 /// Capability rights.
@@ -318,9 +321,9 @@ pub const ARCHIVE_MAGIC: u64 = u64::from_le_bytes(*b"STAGEARC");
 pub struct ImageHeader {
     pub magic: u64,
     /// Handler entry points, by role (0 = unused).
-    pub entries: [u64; 16],
+    pub entries: [u64; 32],
     /// State pointers for those actors.
-    pub states: [u64; 16],
+    pub states: [u64; 32],
     /// End of the image's memory (bss included), as an address.
     pub end: u64,
 }
