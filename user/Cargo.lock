@@ -21,6 +21,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-echod"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-fs"
 version = "0.1.0"
 dependencies = [
@@ -29,6 +36,13 @@ dependencies = [
 
 [[package]]
 name = "stage-hello"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-net"
 version = "0.1.0"
 dependencies = [
  "stage-rt",
@@ -50,6 +64,13 @@ dependencies = [
 
 [[package]]
 name = "stage-shell"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-tcpip"
 version = "0.1.0"
 dependencies = [
  "stage-rt",

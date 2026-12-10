@@ -22,6 +22,10 @@ were adopted. This repository follows the milestones in order.
 | 7 | virtio-blk and a read-only file system: user-mode block driver with DMA via `#phys`, file system actor over a flat archive on disk, `ls` and `run` in the shell | done |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, per-hart trace rings, `cargo xtask trace` | done |
 
+Beyond the milestones, a rudimentary TCP/IP stack (direction 9, "Networking",
+in the design document's "Beyond milestone 8") is in place: see
+[Networking](#networking-rudimentary) below.
+
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
 | Demo | -smp 1 | -smp 4 |
@@ -37,6 +41,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
+| net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -105,6 +110,9 @@ user/       user-mode crates, a separate workspace built for riscv64imac
   blk/            user-mode virtio-blk driver (milestone 7)
   fs/             read-only file system actor over the disk archive
   hello/          a program that lives on the disk image
+  net/            user-mode virtio-net driver
+  tcpip/          the TCP/IP stack actor: ARP, IPv4, ICMP echo, UDP, minimal TCP
+  echod/          echo service on TCP and UDP port 7
   prog.ld         link script for programs the loader starts
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB, turn
             a trace dump into Graphviz and Perfetto files (trace.rs)
@@ -132,9 +140,16 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=echo`,
-a comma-separated list, or `demo=all` (the default; everything except `shell` and `echo`,
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
+(the same system; its test talks to it over the network), `demo=echo`,
+a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
+
+QEMU gets a virtio-net card on its user network, with host port 5555
+(`STAGE_NET_PORT` changes it) forwarded to the guest's echo service on TCP and
+UDP port 7. With `cargo xtask run --args demo=shell` running, `nc localhost 5555`
+in another terminal gets every line back, and `ping` and `netstat` work in the
+shell. `STAGE_PCAP=file.pcap` records the card's traffic.
 Try `cargo xtask run --args demo=echo` and type; `q` ends it.
 
 `cargo xtask test` types into the console for `demo=echo` once the kernel prints
@@ -253,6 +268,60 @@ it one at a time and are answered in order.
 * Not done: per-actor trace filters, a trace that survives ring wrap-around
   (the oldest events are overwritten), and an async `ask` helper for
   proxies that need to wait on answers.
+
+## Networking (rudimentary)
+
+The first step of direction 9 in the design document, after milestone 8.
+No kernel code beyond finding the card: the driver, the stack and the echo
+service are user actors, each in its own domain.
+
+```
+stage> ping
+ping: echo request to 10.0.2.2
+ping: reply from 10.0.2.2, seq 1, time 0.813 ms
+stage> netstat
+netstat: 92 frames in, 132 out; 0 pings answered; 2 udp datagrams
+netstat: 1 tcp connection(s) accepted, 1 closed, 6 retransmission(s)
+```
+
+* **Driver** (`user/net`): built like the block driver. It `#alloc`s nine
+  pages (both virtqueues, eight 2 KiB receive buffers and eight transmit
+  buffers), learns their physical addresses with `#phys`, negotiates
+  `VIRTIO_F_VERSION_1` and `VIRTIO_NET_F_MAC` (no offloads, no merged
+  buffers), posts every receive buffer and binds its IRQ line to bit 0.
+  Each received frame goes to the stack as `#frame` with the frame as
+  payload; `#tx` with a payload sends one. A frame nobody has room for is
+  dropped, as a card would.
+* **Stack** (`user/tcpip`): one static address on QEMU's user network
+  (10.0.2.15/24, gateway 10.0.2.2), no DHCP. ARP with an eight-entry cache
+  and one packet held while an address resolves; IPv4 without options or
+  fragments; ICMP echo both ways (`#ping` from the shell); UDP (`#bind`,
+  `#sendto`, `#datagram`); and a minimal TCP: passive open only, MSS 1460,
+  go-back-N retransmission on `#after` timeouts (200 ms, at most 8 tries,
+  then RST), no congestion control, no TIME-WAIT, out-of-order segments
+  dropped.
+* **Connections are capabilities**: `#listen(port)` with a listener cap. When
+  a handshake completes the stack mints a badged capability to itself and
+  hands it to the listener in `#accepted(conn, ip, port)`. Whatever comes
+  through it (`#write`, `#read`, `#close`) names the connection by its badge.
+  The listener gets `#data`, `#sent(n)` (bytes the peer acknowledged) and
+  `#closed`.
+* **Flow control by credit**: each connection starts with 4 KiB of credit,
+  which is the TCP window the stack offers. `#data` uses it up and
+  `#read(n)` gives it back. The echo service returns credit only when the
+  peer has acknowledged the echo, so the stack's 16 KiB send buffer never
+  overflows however slowly the peer reads, and a slow client slows the peer
+  down instead of losing data.
+* **Testing**: `netloss <n>` in the shell makes the stack throw away every
+  `n`th TCP data segment it sends. The `demo=net` test turns that on, then
+  sends a line and 64 KiB through the forwarded port and checks that every
+  byte comes back, sends a UDP datagram, pings the gateway from the shell
+  and checks that the connection was closed from both ends.
+* Not done: answering pings from the host (QEMU's user network does not
+  pass them in; the stack answers echo requests, but only the gateway could
+  send one), active open (`connect`), IP fragments and options,
+  retransmission backoff, DHCP, and charging the stack's buffers to its
+  clients' bankers.
 
 ## Disk and file system (milestone 7)
 

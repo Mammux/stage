@@ -22,7 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
@@ -64,9 +64,9 @@ fn main() {
     fs::write(disk, img).unwrap();
 }
 
-const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello"];
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod"];
 /// Programs packed into the initial archive.
-const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs"];
+const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod"];
 /// Programs on the disk image.
 const DISK_PROGRAMS: &[&str] = &["hello"];
 const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";

@@ -10,7 +10,7 @@ use crate::arch;
 use crate::kprintln;
 use crate::sched::{self, Hart};
 
-/// `echo` and `shell` are left out of `all` because they wait for keyboard input.
+/// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
 pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy"];
 
 /// Start the demos named in `names` (comma separated, or "all").
@@ -78,7 +78,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" => shell_demo(cx, done, tb),
+        "shell" | "net" => shell_demo(cx, done, tb),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -431,7 +431,7 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let ok = env.msg.data[0] == 1;
-            kprintln!("RESULT shell: user-mode shell ran {} command(s), crash isolated and reported: {}", env.msg.data[1], ok);
+            kprintln!("RESULT shell: user-mode shell ran {} command(s), its checks (crash isolated and reported, if run) passed: {}", env.msg.data[1], ok);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
         }
     });
@@ -447,14 +447,18 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         let _ = t.insert(Cap::Domain(dom.clone()));
         // Milestone 8: the trace service.
         let _ = t.insert(Cap::Actor { id: svc.trace.expect("trace service"), rights: abi::rights::ALL, badge: 0 });
-        if let Some((regs, line)) = svc.blk {
+        // A network card adds its registers and line after the disk's, and
+        // gets the same DMA right.
+        if svc.blk.is_some() || svc.net.is_some() {
             let _ = t.insert(Cap::Dma);
+        }
+        for (regs, line) in [svc.blk, svc.net].into_iter().flatten() {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
             let _ = t.insert(Cap::Actor { id: line, rights: abi::rights::ALL, badge: 0 });
         }
     }
-    let disk = svc.blk.is_some() as u64;
-    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, disk])).unwrap();
+    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
+    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices])).unwrap();
 }
 
 /// Milestone 8: monitor, intention and serializer proxies from `rt::proxy`

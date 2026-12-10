@@ -15,7 +15,15 @@
 //! domain, hands the driver the memory actor, its own domain, the DMA
 //! capability and the IRQ line, waits for `#init` to answer, starts the
 //! file system on top and `#alloc`s the buffer that programs from disk are
-//! read into (see `run.rs`). Only then does the shell get `#ready`.
+//! read into (see `run.rs`).
+//!
+//! With a network card it starts the virtio-net driver, the TCP/IP stack
+//! and the echo service the same way: map the card's registers into the
+//! driver's domain, hand it the memory actor, its domain, the DMA
+//! capability, its IRQ line and the stack, wait for `#init` to answer with
+//! the MAC address, then start the stack on top and the echo service on
+//! the stack. The shell gets the stack for `ping` and `netstat`. Only then
+//! does the shell get `#ready`.
 
 use rt::abi::layout::ARCHIVE_BASE;
 use rt::abi::{prot, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
@@ -32,19 +40,25 @@ pub const SELF: CapSlot = CapSlot(6);
 pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
 /// The kernel's trace service (milestone 8).
 const TRACER: CapSlot = CapSlot(8);
-// Only with a disk:
+// Only with a disk or a network card:
 const DMA: CapSlot = CapSlot(9);
+// Only with a disk:
 const BLK_MMIO: CapSlot = CapSlot(10);
 const BLK_LINE: CapSlot = CapSlot(11);
+// The network card's registers and line come after the disk's, if any.
 
-const PROGRAMS: [&str; 4] = ["console", "shell", "blk", "fs"];
+const PROGRAMS: [&str; 7] = ["console", "shell", "blk", "fs", "net", "tcpip", "echod"];
 const CONSOLE: usize = 0;
 const SHELL: usize = 1;
 const BLK: usize = 2;
 const FS: usize = 3;
-/// Where the console and block drivers see their device registers.
+const NET: usize = 4;
+const TCPIP: usize = 5;
+const ECHOD: usize = 6;
+/// Where the drivers see their device registers.
 const UART_VA: u64 = 0x1000_0000;
 const BLK_VA: u64 = 0x1000_0000;
+const NET_VA: u64 = 0x1000_0000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -57,6 +71,10 @@ enum Phase {
     BlkInit,
     FsStart,
     Buffer,
+    NetMmio,
+    NetInit,
+    StackUp,
+    EchoUp,
     Done,
 }
 
@@ -66,14 +84,46 @@ struct Boot {
     expect: u64,
     timebase: u64,
     archive_len: usize,
-    programs: usize,
-    domains: [CapSlot; 4],
-    actors: [CapSlot; 4],
+    disk: bool,
+    net: bool,
+    domains: [CapSlot; 7],
+    actors: [CapSlot; 7],
     entry: u64,
 }
 
-static mut B: Boot =
-    Boot { phase: Phase::Idle, prog: 0, expect: 0, timebase: 0, archive_len: 0, programs: 2, domains: [NO_CAP; 4], actors: [NO_CAP; 4], entry: 0 };
+static mut B: Boot = Boot {
+    phase: Phase::Idle,
+    prog: 0,
+    expect: 0,
+    timebase: 0,
+    archive_len: 0,
+    disk: false,
+    net: false,
+    domains: [NO_CAP; 7],
+    actors: [NO_CAP; 7],
+    entry: 0,
+};
+
+impl Boot {
+    fn wanted(&self, prog: usize) -> bool {
+        match prog {
+            CONSOLE | SHELL => true,
+            BLK | FS => self.disk,
+            _ => self.net,
+        }
+    }
+    /// The next program to load from `self.prog` on, if any is left.
+    fn next_program(&mut self) -> bool {
+        while self.prog < PROGRAMS.len() && !self.wanted(self.prog) {
+            self.prog += 1;
+        }
+        self.prog < PROGRAMS.len()
+    }
+    fn net_slots(&self) -> (CapSlot, CapSlot) {
+        let first = if self.disk { 12 } else { 10 };
+        (CapSlot(first), CapSlot(first + 1))
+    }
+}
 
 pub fn active() -> bool {
     unsafe { B.phase != Phase::Idle }
@@ -194,9 +244,23 @@ fn wire(b: &mut Boot) {
     grant(shell, tag!("grant"), 0, [b.domains[SHELL], NO_CAP]);
     // `ls` and `run` go to the root actor, `trace` to the trace service.
     grant(shell, tag!("grant"), 0, [SELF, TRACER]);
-    grant(shell, tag!("ready"), (b.programs > FS) as u64, [NO_CAP, NO_CAP]);
+    if b.net {
+        // `ping`, `netstat` and `netloss` go to the stack.
+        grant(shell, tag!("net"), 0, [b.actors[TCPIP], NO_CAP]);
+    }
+    grant(shell, tag!("ready"), b.disk as u64, [NO_CAP, NO_CAP]);
     println!("root: console driver and shell wired up");
     b.phase = Phase::Done;
+}
+
+/// With a network card, start its driver; otherwise wire up the shell.
+fn start_net(b: &mut Boot) {
+    if !b.net {
+        return wire(b);
+    }
+    let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
+    m.caps = [b.domains[NET], b.net_slots().0];
+    ask(b, MEMORY, &m, Phase::NetMmio);
 }
 
 pub fn handle(d: &Delivery) {
@@ -207,8 +271,14 @@ pub fn handle(d: &Delivery) {
     if d.tag == tag!("boot") && b.phase == Phase::Idle {
         b.archive_len = d.data[0] as usize;
         b.timebase = d.data[1];
-        b.programs = if d.data[2] != 0 { 4 } else { 2 };
-        println!("root: booting from a {} byte archive{}", b.archive_len, if d.data[2] != 0 { ", with a disk" } else { "" });
+        b.disk = d.data[2] & 1 != 0;
+        b.net = d.data[2] & 2 != 0;
+        println!(
+            "root: booting from a {} byte archive{}{}",
+            b.archive_len,
+            if b.disk { ", with a disk" } else { "" },
+            if b.net { ", with a network card" } else { "" }
+        );
         return start_program(b);
     }
     if d.badge != b.expect {
@@ -244,7 +314,7 @@ pub fn handle(d: &Delivery) {
             b.actors[b.prog] = a;
             println!("root: {} started at entry {:#x}", PROGRAMS[b.prog], b.entry);
             b.prog += 1;
-            if b.prog < b.programs {
+            if b.next_program() {
                 return start_program(b);
             }
             let mut m = Message::with(tag!("map_mmio"), [UART_VA]);
@@ -252,8 +322,8 @@ pub fn handle(d: &Delivery) {
             ask(b, MEMORY, &m, Phase::Mmio);
         }
         (Phase::Mmio, t) if t == tag!("ok") => {
-            if b.programs <= FS {
-                return wire(b);
+            if !b.disk {
+                return start_net(b);
             }
             let mut m = Message::with(tag!("map_mmio"), [BLK_VA]);
             m.caps = [b.domains[BLK], BLK_MMIO];
@@ -278,7 +348,36 @@ pub fn handle(d: &Delivery) {
             }
             ask(b, MEMORY, &Message::new(tag!("sync")), Phase::Buffer);
         }
-        (Phase::Buffer, t) if t == tag!("ok") => wire(b),
+        (Phase::Buffer, t) if t == tag!("ok") => start_net(b),
+        (Phase::NetMmio, t) if t == tag!("ok") => {
+            let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
+            grant(net, tag!("start"), NET_VA, [MEMORY, b.domains[NET]]);
+            grant(net, tag!("grant"), 0, [DMA, b.net_slots().1]);
+            grant(net, tag!("attach"), 0, [stack, NO_CAP]);
+            ask(b, net, &Message::new(tag!("init")), Phase::NetInit);
+        }
+        (Phase::NetInit, t) if t == tag!("ok") => {
+            let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
+            // Frames that arrived before the driver's interrupt was
+            // subscribed raised no interrupt: let it look once.
+            grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP]);
+            let mut m = Message::with(tag!("start"), [b.timebase, d.data[0]]);
+            m.caps = [net, TIMER];
+            if rt::send(stack, NO_CAP, &m).is_err() {
+                return fail("start stack");
+            }
+            let mut m = Message::new(tag!("grant"));
+            m.caps[0] = stack;
+            ask(b, stack, &m, Phase::StackUp);
+        }
+        (Phase::StackUp, t) if t == tag!("ok") => {
+            let mut m = Message::new(tag!("start"));
+            m.caps = [b.actors[TCPIP], b.actors[ECHOD]];
+            ask(b, b.actors[ECHOD], &m, Phase::EchoUp);
+        }
+        // Wait until the echo service listens, so nothing it prints mixes
+        // with the shell's first prompt.
+        (Phase::EchoUp, t) if t == tag!("ok") => wire(b),
         _ => {}
     }
 }
