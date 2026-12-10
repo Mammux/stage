@@ -2,7 +2,7 @@
 //!
 //! The root actor sends `#start(timebase_hz)`, then `#grant` messages that
 //! name the capabilities they carry (console, report, timer, spawn, domain,
-//! root, tracer and, with a network card, net), then `#ready(disk)`. The
+//! root, tracer, with a disk fs, and with a network card net), then `#ready(disk)`. The
 //! shell keeps them in an `rt::names` table, so the order of the grants
 //! does not matter. Input arrives as `#byte(b)` from the console driver;
 //! output goes to it as `#write` with a payload.
@@ -13,10 +13,13 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
-//! `run <program>`, `trace on|off|dump`, `ping [address]`, `netstat`,
-//! `netloss <n>`, `exit`. `ping`, `netstat` and `netloss` ask the TCP/IP
-//! stack. `ls` and `run` ask the root actor, which reads the disk through
-//! the file system actor; a program started by `run` answers the shell
+//! `run <program>`, `revoke`, `trace on|off|dump`, `ping [address]`,
+//! `netstat`, `netloss <n>`, `exit`. `ping`, `netstat` and `netloss` ask
+//! the TCP/IP stack. `ls` asks the file system actor through a caretaker
+//! (direction 10, revocation); `revoke` asks the root actor to revoke that
+//! capability, after which `ls` fails with `Dead`. `run` asks the root
+//! actor, which reads the disk through its own capability to the file
+//! system actor; a program started by `run` answers the shell
 //! itself with `#exited(code)`. `trace` drives the kernel event trace;
 //! `trace dump` waits until the console has written everything, so the
 //! dump does not mix with shell output. `crash` spawns a helper actor in
@@ -213,8 +216,13 @@ async fn trace_dump() {
     trace(tag!("dump")).await;
 }
 
+/// `ls` asks the file system through the caretaker root put in front of
+/// it (direction 10): after `revoke`, the send fails with `Dead`.
 async fn ls() {
-    let Some(d) = answer(cap(tag!("root")), Message::new(tag!("ls"))).await else { return };
+    let d = match ask(cap(tag!("fs")), &Message::new(tag!("list"))) {
+        Ok(a) => a.await,
+        Err(e) => return say!("ls: {:?}", e),
+    };
     if d.tag == tag!("files") {
         let list = d.payload();
         for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
@@ -225,6 +233,15 @@ async fn ls() {
         say!("{} file(s)", d.data[0]);
     } else {
         say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" });
+    }
+}
+
+async fn revoke() {
+    let Some(d) = answer(cap(tag!("root")), Message::new(tag!("revoke"))).await else { return };
+    match d.tag {
+        t if t == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
+        t if t == tag!("failed") => say!("revoke: {}", core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        t => say!("revoke: no answer (#{})", if t == tag!("error") { "error" } else { "broken" }),
     }
 }
 
@@ -328,8 +345,8 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
-        "ls" | "run" if !s.disk => say!("{}: no disk", word),
+        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, revoke, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
+        "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
             "off" => return start(trace(tag!("stop")), After::Prompt),
@@ -337,6 +354,7 @@ fn run(cmd: &str) {
             _ => say!("usage: trace on|off|dump"),
         },
         "ls" => return start(ls(), After::Prompt),
+        "revoke" => return start(revoke(), After::Prompt),
         "run" => {
             let name = rest.trim().as_bytes();
             let mut buf = [0u8; 128];
@@ -409,9 +427,11 @@ fn input(b: u8) {
 
 fn shell(state: usize, d: &'static Delivery) {
     handle(state, d);
-    // A task that just ended hands over to what comes after it.
-    let s = sh();
-    if s.busy && s.exec.idle() {
+    // A task that just ended hands over to what comes after it. That can
+    // start another task which ends at once (an `ls` whose send fails), so
+    // look again until one is still waiting.
+    while sh().busy && sh().exec.idle() {
+        let s = sh();
         s.busy = false;
         match core::mem::replace(&mut s.after, After::Nothing) {
             After::Prompt => prompt(),

@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "reclaim"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "revoke", "reclaim"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -82,6 +82,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
+        "revoke" => revoke_demo(cx, done),
         "reclaim" => reclaim_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
@@ -496,6 +497,38 @@ fn proxy_demo(cx: &mut Ctx, done: ActorId) {
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
 
+/// Direction 10: revocation through caretakers from `rt::caretaker` (see
+/// user/root/src/revoke.rs), in one user domain.
+fn revoke_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let dom = Domain::new().expect("out of memory");
+    let h = dom.load_image(USER_IMAGE).expect("bad user image");
+    let demo = user::spawn(&dom, h.entries[14] as usize, 0);
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("done") {
+            let d = env.msg.data;
+            let ok = d[0] == 1 && d[1] == 12;
+            kprintln!(
+                "RESULT revoke: {} of 12 checks ran, all passed: {}; the server answered {} request(s), none after its caretaker was revoked",
+                d[1], d[0] == 1, d[2]
+            );
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = dom.caps.lock();
+        for id in [svc.spawn, reporter, demo] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+    }
+    cx.send(demo, None, Message::new(tag!("start"))).unwrap();
+}
+
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each
 /// with user actors from the root image and a user-mode banker.
 ///
@@ -672,7 +705,9 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
 /// across two. A client in domain A asks a server `ROUNDS` times, one ask
 /// at a time (`send_done` with `REPLY_NEW`; the server answers with
 /// `send_done` to the reply capability): first a server in its own domain,
-/// then one in domain B. The kernel times each run.
+/// then one in domain B, then the one in domain B through a caretaker in
+/// its own domain (direction 10), to measure the extra hop. The kernel
+/// times each run.
 fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     use crate::cap::Cap;
     use crate::domain::Domain;
@@ -686,20 +721,33 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let client = user::spawn(&a, h.entries[3] as usize, 0);
     let local = user::spawn(&a, h.entries[4] as usize, 0);
     let remote = user::spawn(&b, h.entries[4] as usize, 0);
+    // Direction 10: a caretaker in the server's domain, in front of it.
+    let care = user::spawn(&b, h.entries[13] as usize, h.states[13] as usize);
+    let svc = crate::SERVICES.get().unwrap();
+    let take = {
+        let mut t = b.caps.lock();
+        let mut slot = |c: Cap| t.insert(c).map(|s| s.0 as u64).unwrap_or(u32::MAX as u64);
+        let target = slot(Cap::Actor { id: remote, rights: abi::rights::SEND, badge: 0 });
+        let me = slot(Cap::Actor { id: care, rights: abi::rights::SEND | abi::rights::KILL, badge: 0 });
+        let spawn = slot(Cap::Actor { id: svc.spawn, rights: abi::rights::SEND, badge: 0 });
+        Message::with(tag!("take"), [target, me, spawn])
+    };
+    actor::post(cx.hart, care, take).unwrap();
 
     let mut phase = 0;
     let mut t0 = 0;
-    let mut us = [0u64; 2];
+    let mut us = [0u64; 3];
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("start") || env.msg.tag == tag!("done") {
             let now = arch::time();
             if phase > 0 {
                 us[phase - 1] = (now - t0) * 1_000_000 / tb;
             }
-            if phase < 2 {
+            if phase < 3 {
                 phase += 1;
                 t0 = arch::time();
-                // Slot 1: the in-domain server; slot 2: the other domain's.
+                // Slot 1: the in-domain server; slot 2: the other domain's;
+                // slot 3: the same server through a caretaker.
                 cx.send(client, None, Message::with(tag!("start"), [ROUNDS, phase as u64])).unwrap();
             } else {
                 let per = |u: u64| u as f64 / ROUNDS as f64;
@@ -710,6 +758,11 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                     ROUNDS,
                     crate::mem::paging::asid_bits()
                 );
+                kprintln!(
+                    "RESULT bench: across domains through a caretaker {:.2} us, the extra hop costs {:.2} us",
+                    per(us[2]),
+                    per(us[2]) - per(us[1])
+                );
                 cx.send(done, None, Message::with(tag!("done"), [1])).unwrap();
             }
         }
@@ -719,6 +772,7 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         for id in [reporter, local, remote] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
+        let _ = t.insert(Cap::Actor { id: care, rights: abi::rights::SEND, badge: abi::caretaker::FORWARD });
     }
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }

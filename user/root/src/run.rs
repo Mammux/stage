@@ -88,6 +88,25 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             let _ = rt::send(fs, d.reply, &Message::new(tag!("list")));
             return;
         }
+        t if t == tag!("revoke") => {
+            // Direction 10: revoke the shell's file system capability. The
+            // asker's continuation goes along, so it hears `#ok` once the
+            // caretaker is dead.
+            let revoker = unsafe { (*core::ptr::addr_of_mut!(crate::boot::SHELL_FS)).take() }.map(|r| r.revoke);
+            match revoker {
+                Some(rv) => {
+                    println!("root: revoking the shell's file system capability");
+                    if rt::caretaker::revoke(rv, d.reply).is_err() {
+                        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"caretaker gone");
+                    }
+                    let _ = rt::drop_cap(rv);
+                }
+                None => {
+                    let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"nothing to revoke");
+                }
+            }
+            return;
+        }
         t if t == tag!("run") => {
             if r.phase != Phase::Idle {
                 let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"busy");

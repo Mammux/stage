@@ -71,6 +71,7 @@ enum Phase {
     BlkInit,
     FsStart,
     Buffer,
+    Caretaker,
     NetMmio,
     NetInit,
     StackUp,
@@ -222,6 +223,12 @@ pub fn load(elf: &[u8], dom: CapSlot) -> Result<u64, &'static str> {
     Ok(u64_at(elf, 0x18))
 }
 
+/// The caretaker in front of the shell's file system capability
+/// (direction 10), and the capabilities it gave out.
+static mut FS_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
+rt::caretaker_entry!(fs_caretaker_main);
+pub static mut SHELL_FS: Option<rt::caretaker::Revocable> = None;
+
 fn start_program(b: &mut Boot) {
     println!("root: loading {}", PROGRAMS[b.prog]);
     ask(b, SPAWN, &Message::new(tag!("domain")), Phase::Domain);
@@ -282,6 +289,11 @@ fn wire(b: &mut Boot) {
     named(shell, [(tag!("domain"), only(b.domains[SHELL], rights::SPAWN | rights::GRANT)), (0, NO_CAP)]);
     // `ls` and `run` go to the root actor, `trace` to the trace service.
     named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))]);
+    if let Some(r) = unsafe { SHELL_FS } {
+        // `ls` goes to the file system through the caretaker; root keeps
+        // the revoke capability.
+        named(shell, [(tag!("fs"), r.forward), (0, NO_CAP)]);
+    }
     if b.net {
         // `ping`, `netstat` and `netloss` go to the stack.
         named(shell, [(tag!("net"), client(b.actors[TCPIP], 5)), (0, NO_CAP)]);
@@ -386,7 +398,25 @@ pub fn handle(d: &Delivery) {
             }
             ask(b, MEMORY, &Message::new(tag!("sync")), Phase::Buffer);
         }
-        (Phase::Buffer, t) if t == tag!("ok") => start_net(b),
+        (Phase::Buffer, t) if t == tag!("ok") => {
+            // Direction 10: the shell gets the file system through a
+            // caretaker in this domain, so that it can be revoked.
+            let mut m = Message::with(tag!("actor"), [fs_caretaker_main as *const () as u64, core::ptr::addr_of!(FS_CARE) as u64]);
+            m.caps[0] = ROOT_DOMAIN;
+            ask(b, SPAWN, &m, Phase::Caretaker);
+        }
+        (Phase::Caretaker, t) if t == tag!("actor") => {
+            let Ok(actor) = rt::keep(d.caps[0]) else {
+                return fail("keep caretaker");
+            };
+            // The caretaker owns a badged SEND-only capability to the file
+            // system of its own; root keeps the real one for `run`.
+            match rt::caretaker::take(actor, client(b.actors[FS], 10), SPAWN) {
+                Ok(r) => unsafe { SHELL_FS = Some(r) },
+                Err(_) => return fail("caretaker"),
+            }
+            start_net(b)
+        }
         (Phase::NetMmio, t) if t == tag!("ok") => {
             let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
             grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(b.domains[NET], rights::MAP | rights::GRANT)]);

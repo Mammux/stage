@@ -11,6 +11,7 @@ use rt::println;
 
 mod boot;
 mod proxies;
+mod revoke;
 mod run;
 
 // The image header the kernel reads: handler entries by role, then state
@@ -22,8 +23,8 @@ core::arch::global_asm!(
     .ascii "STAGEIMG"
     .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
     .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, flooder_main
-    .dword bufpeer_main, 0, 0, 0
-    .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .dword bufpeer_main, bench_caretaker_main, revoke_demo_main, 0
+    .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, BENCH_CARE, 0, 0
     .dword __image_end
 "#
 );
@@ -311,6 +312,12 @@ fn bench(_state: usize, d: &Delivery) {
         }
     }
 }
+
+/// Direction 10: a caretaker in front of a benchmark server, to measure
+/// the extra hop. The kernel spawns it with this state and sends `#take`.
+#[no_mangle]
+static mut BENCH_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
+rt::caretaker_entry!(bench_caretaker_main);
 
 /// Benchmark server: answers `#ping` through the reply capability with a
 /// tail send.
