@@ -29,6 +29,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
+| 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -44,6 +45,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains, ~5–6 µs more through a caretaker | same |
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash blk`, `ls`, `run hello`, `crash fs`, `ls`, `run hello`, `names`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `crash blk` and `crash fs` the supervisor restarts the service in a fresh domain and `ls` and `run hello` work without a reboot; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
 | revoke, caretakers in front of two servers in one domain | 12 of 12 checks: forwarding, clients cannot revoke, `#ok` once the caretaker is dead, `#down(stopped)`, nothing reaches the server afterwards, `Dead` after, the other caretaker unaffected, a request in flight still answered | same |
+| unref, workers whose last capability goes, then 100,000 workers spawned, asked once and dropped (the table has 4,096 slots) | 7 of 7 checks: queued requests are handled before the end, a copy or a capability kept by another actor keeps a worker alive, a KILL-only one does not, a worker's own pending ask keeps it alive until the answer, destroying the domain holding the last capability ends it; all 100,000 reclaimed with actor slots, frames and kernel heap flat | same |
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
@@ -265,7 +267,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=shell` (with `ls`, `run hello`, `revoke` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `revoke` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -298,7 +300,8 @@ that it is ready, and every run fails if the trap handler ever allocated.
   banker in milestone 6).
 * The **seven system calls** use the register map in `abi::syscall`: `send`
   and `send_done` (message in `a2`–`a6`, `t0`, caps in `t1`), `done`, `keep`,
-  `mint`, `drop`, and `debug`. Every slot is checked before anything moves,
+  `mint`, `drop`, and `debug`. `done` and `send_done` with the `EXIT` flag
+  also end the actor (direction 12). Every slot is checked before anything moves,
   so a failed send leaves the caller's caps as they were. Forged slots give
   `BadCap`; pointers outside the domain give `BadAddr` (the kernel reads user
   memory only through the domain's page table, never by dereferencing).
@@ -500,6 +503,50 @@ into a restarted driver's new domain. The console driver, the shell and
 the network services are not supervised yet: their peers hold their
 capabilities from boot, and restarting one of the network trio needs
 rest-for-one restarts.
+
+## Reclaiming unreferenced actors (direction 12)
+
+An actor that nothing can reach any more ends by itself. Hardening step 5
+already frees dead actors; this is the part that notices an actor is
+unreachable. It is the one direction that adds kernel code (about 170
+lines in `actor.rs`, `cap.rs` and `user.rs`).
+
+**What counts.** Each actor has a reference count. It counts actor
+capabilities with SEND (`cap::ActorCap` adds one when made or copied and
+takes it back when dropped, wherever it is: a domain's table, a receive
+window, an envelope in flight), reply capabilities (`ReplyCap`, from
+`REPLY_NEW` until used or broken), and what the kernel keeps to message
+an actor later (`actor::ActorRef`): a domain's banker, an interrupt
+line's or the console's subscriber, a pending `#alarm` or `#after`, a
+`#writable` waiter. A KILL-only capability cannot reach the actor and
+does not count. Domain destruction drops a whole table, and with it its
+counts. Actors the kernel starts itself (the root actor, demo actors) get
+a reference that is never dropped, since the kernel may message them by
+id.
+
+**The notice.** When a user actor's count drops to zero, the kernel sets
+a flag and wakes it. Once its mailbox is empty, so after everything sent
+through the last capability, the actor gets `#unreferenced` (kind
+`NOTIFY`), unless a reference has been made since. Like notification
+bits it never allocates and is never `Full`. Since every reply, alarm
+and timeout the actor could still be waiting for holds a reference, an
+actor that gets the notice can never receive anything again.
+
+**In `rt`.** `rt::entry!` (and the caretaker, proxy and name server
+entries) ends the actor on `#unreferenced` with `rt::exit()`, which is
+`done` with the `EXIT` flag: the kernel stops the actor as `#stop`
+would, monitors get `#down(stopped)`, and the reclaimer frees it. An
+actor that wants to clean up first writes its own entry, checks
+`rt::unreferenced(d)` and calls `rt::exit()` when done. Cycles are not
+collected: an actor that holds a capability to itself, or two that hold
+each other's, live until stopped (supervisors and `#stop` cover them).
+
+`demo=unref` checks the rules with workers in one domain and a second
+domain the demo destroys, then spawns 100,000 workers one after another,
+asks each once and drops it: actor slots, frames and kernel heap are the
+same before and after, and 100,000 notices were raised. The ask round
+trip in `demo=bench` costs the same as before within the noise of a
+cloud container (two more atomic operations per ask).
 
 ## Networking (rudimentary)
 

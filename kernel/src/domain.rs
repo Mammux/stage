@@ -36,7 +36,7 @@ pub struct Domain {
 
     // The banker's view (milestone 6).
     /// Actor told about `#exhausted` and `#fault`; none means unlimited.
-    pub banker: Mutex<Option<ActorId>>,
+    pub banker: Mutex<Option<actor::ActorRef>>,
     /// CPU time left in timer ticks (`i64::MAX`: unlimited) and used so far.
     pub cpu_left: AtomicI64,
     pub cpu_used: AtomicU64,
@@ -308,7 +308,7 @@ impl Domain {
     }
 
     fn tell_banker(self: &Arc<Self>, tag: u64, data: [u64; 3], with_domain: bool) {
-        let Some(b) = *self.banker.lock() else { return };
+        let Some(b) = self.banker.lock().as_ref().map(|b| b.id()) else { return };
         let hart = sched::current();
         let mut env = actor::envelope(hart, abi::Message::with(tag, data), None);
         if with_domain {

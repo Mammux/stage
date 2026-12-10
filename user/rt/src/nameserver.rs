@@ -210,6 +210,7 @@ macro_rules! nameserver_entry {
     ($name:ident) => {
         #[no_mangle]
         pub extern "C" fn $name(state: usize, d: &'static $crate::abi::Delivery) -> ! {
+            $crate::reclaim(d);
             // SAFETY: the creator passed the address of a `NameServer`
             // that only this actor uses.
             let s = unsafe { &mut *(state as *mut $crate::nameserver::NameServer) };

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use abi::{tag, Message};
 
-use crate::actor::{ActorId, Ctx, Envelope};
+use crate::actor::{ActorId, ActorRef, Ctx, Envelope};
 use crate::arch;
 
 const RBR: usize = 0; // receive buffer (read)
@@ -43,7 +43,7 @@ const BIT_RETRY: u64 = 1 << 1;
 pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
     let mut line: Option<ActorId> = None;
     let mut timer: Option<ActorId> = None;
-    let mut subscribers: Vec<ActorId> = Vec::new();
+    let mut subscribers: Vec<ActorRef> = Vec::new();
     // A byte that some subscriber could not take yet, and the index of the
     // first subscriber still owed it.
     let mut held: Option<(u8, usize)> = None;
@@ -51,9 +51,9 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
 
     // Deliver `b` to subscribers from index `from`. On Full, remember where
     // we stopped.
-    fn offer(cx: &mut Ctx, subs: &[ActorId], b: u8, from: usize) -> Option<usize> {
-        for (i, &s) in subs.iter().enumerate().skip(from) {
-            if cx.send(s, None, Message::with(tag!("byte"), [b as u64])) == Err(abi::Error::Full) {
+    fn offer(cx: &mut Ctx, subs: &[ActorRef], b: u8, from: usize) -> Option<usize> {
+        for (i, s) in subs.iter().enumerate().skip(from) {
+            if cx.send(s.id(), None, Message::with(tag!("byte"), [b as u64])) == Err(abi::Error::Full) {
                 return Some(i);
             }
         }
@@ -74,8 +74,8 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
         }
         t if t == tag!("subscribe") => {
             if let Some(s) = env.reply.take().map(|r| r.into_target()) {
+                let _ = cx.send(s.id(), None, Message::new(tag!("subscribed")));
                 subscribers.push(s);
-                let _ = cx.send(s, None, Message::new(tag!("subscribed")));
             }
         }
         // Interrupt (bit 0), retry alarm (bit 1), or "more" after a full round.
@@ -99,7 +99,7 @@ pub fn behaviour(base: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
             // With an echo subscriber that bounds both queues well below
             // their capacity.
             let limit = crate::actor::MAILBOX_CAPACITY / 4;
-            let mut stalled = cx.mailbox_len() > limit || subscribers.iter().any(|&s| crate::actor::mailbox_len(s) > limit);
+            let mut stalled = cx.mailbox_len() > limit || subscribers.iter().any(|s| crate::actor::mailbox_len(s.id()) > limit);
             if let Some((b, from)) = if stalled { None } else { held.take() } {
                 if let Some(i) = offer(cx, &subscribers, b, from) {
                     held = Some((b, i));

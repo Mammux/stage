@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicU64, Ordering::*};
 use abi::{tag, Message};
 use lockfree::mailbox::Node;
 
-use crate::actor::{self, ActorId, Ctx, Envelope};
+use crate::actor::{self, ActorRef, Ctx, Envelope};
 use crate::sched::Hart;
 use crate::{arch, sbi};
 
@@ -57,8 +57,10 @@ unsafe impl Send for NodePtr {}
 
 enum Entry {
     Tick,
-    Alarm { actor: ActorId, bit: u64 },
-    After { target: ActorId, node: NodePtr },
+    // Each holds a counted reference (direction 12): an actor waiting for
+    // its alarm or timeout is still reachable.
+    Alarm { actor: ActorRef, bit: u64 },
+    After { target: ActorRef, node: NodePtr },
 }
 
 struct Timer {
@@ -131,9 +133,9 @@ pub fn on_interrupt(hart: &Hart) {
                 q.insert(next, Entry::Tick);
             }
             Entry::Alarm { actor, bit } => {
-                let _ = actor::notify(hart, actor, bit);
+                let _ = actor::notify(hart, actor.id(), bit);
             }
-            Entry::After { target, node } => actor::deliver_reserved(hart, target, node.0),
+            Entry::After { target, node } => actor::deliver_reserved(hart, target.id(), node.0),
         }
     }
     // Also clears the pending timer interrupt.

@@ -110,7 +110,9 @@ pub fn line(irq: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
     assert!(irq > 0 && irq < MAX_IRQ);
     move |_cx: &mut Ctx, mut env: Envelope| match env.msg.tag {
         t if t == tag!("subscribe") => {
-            if let Some(sub) = env.reply.take().map(|r| r.into_target()) {
+            // A subscription is never cancelled, so its reference is kept
+            // for good: a driver subscribed to a line stays reachable.
+            if let Some(sub) = env.reply.take().map(|r| r.into_target().forever()) {
                 BIT[irq].store(1 << env.msg.data[0], Relaxed);
                 SUBSCRIBER[irq].store(sub.pack() + 1, Release);
                 arch::write32(priority(irq), 1);

@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "revoke", "supervise", "reclaim"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "revoke", "supervise", "reclaim", "unref"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -85,6 +85,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "revoke" => revoke_demo(cx, done),
         "supervise" => supervise_demo(cx, done, tb),
         "reclaim" => reclaim_demo(cx, done),
+        "unref" => unref_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -443,15 +444,15 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.timer, reporter, svc.spawn, svc.memory, line] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
         let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
         // Milestone 7: the root actor itself and its domain, then, with a
         // disk, the DMA right and the block device's registers and line.
-        let _ = t.insert(Cap::Actor { id: root, rights: abi::rights::ALL, badge: 0 });
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(root, abi::rights::ALL, 0)));
         let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
         // Milestone 8: the trace service.
-        let _ = t.insert(Cap::Actor { id: svc.trace.expect("trace service"), rights: abi::rights::ALL, badge: 0 });
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.trace.expect("trace service"), abi::rights::ALL, 0)));
         // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
         if svc.blk.is_some() || svc.net.is_some() {
@@ -459,7 +460,7 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         }
         for (regs, line) in [svc.blk, svc.net].into_iter().flatten() {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
-            let _ = t.insert(Cap::Actor { id: line, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
         }
     }
     let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
@@ -491,7 +492,7 @@ fn proxy_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
         let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
     }
@@ -523,7 +524,7 @@ fn revoke_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
         let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
     }
@@ -557,12 +558,92 @@ fn supervise_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
         let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
-        let _ = t.insert(Cap::Actor { id: svc.timer, rights: abi::rights::SEND, badge: 0 });
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.timer, abi::rights::SEND, 0)));
     }
     cx.send(demo, None, Message::with(tag!("start"), [tb])).unwrap();
+}
+
+/// Direction 12: reclamation through reference counts and `#unreferenced`
+/// (see user/root/src/unref.rs). The kernel side answers `#measure` once
+/// what died has been freed, and reports.
+fn unref_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::{ActorCap, Cap, ReplyCap};
+    use crate::domain::Domain;
+    use crate::mem::{frame, heap_used};
+    use crate::user;
+
+    const CHECKS: u64 = 7;
+    const CHURN: u64 = 100_000;
+    let svc = crate::SERVICES.get().unwrap();
+    let dom = Domain::new().expect("out of memory");
+    let h = dom.load_image(USER_IMAGE).expect("bad user image");
+    let other = Domain::new().expect("out of memory");
+    other.load_image(USER_IMAGE).expect("bad user image");
+    let demo = user::spawn(&dom, h.entries[16] as usize, 0);
+    let notices = || actor::UNREFERENCED.load(core::sync::atomic::Ordering::SeqCst);
+    let start = notices();
+    // `#measure`: wait until nothing retired is left to free and the
+    // number of actor slots in use has held still for a while (workers
+    // dropped last may still be ending), then answer.
+    let mut waiting: Option<ReplyCap> = None;
+    // The last two measurements: before and after the churn.
+    let mut seen = [[0u64; 5]; 2];
+    let (mut last, mut still, mut turns) = (0usize, 0u32, 0u32);
+    let reporter = cx.spawn(move |cx, mut env| {
+        let me = cx.me;
+        let t = env.msg.tag;
+        if t == tag!("measure") {
+            waiting = env.reply.take();
+            (last, still, turns) = (actor::live(), 0, 0);
+            cx.send(me, None, Message::new(tag!("settle"))).unwrap();
+        } else if t == tag!("settle") {
+            turns += 1;
+            let live = actor::live();
+            if crate::reclaim::pending() > 0 || live != last {
+                (last, still) = (live, 0);
+            } else {
+                still += 1;
+            }
+            if still < 50 && turns < 200_000 {
+                cx.send(me, None, Message::new(tag!("settle"))).unwrap();
+            } else if let Some(k) = waiting.take() {
+                let m = Message::with(tag!("measure"), [heap_used() as u64, live as u64, frame::stats().0 as u64, notices() - start]);
+                seen = [seen[1], m.data];
+                k.send(m, [None, None]);
+            }
+        } else if t == tag!("down") {
+            // The demo actor ended before reporting: say why rather than
+            // leave the test to time out.
+            kprintln!("RESULT unref: the demo actor went down ({}) before it finished", abi::down::name(env.msg.data[0]));
+            cx.send(done, None, Message::with(tag!("done"), [0])).unwrap();
+        } else if t == tag!("done") {
+            let d = env.msg.data;
+            let ok = d[0] == 1 && d[1] == CHECKS && d[2] == CHURN;
+            let [a, b] = seen;
+            kprintln!(
+                "RESULT unref: {} of {CHECKS} checks ran, all passed: {}; {} actors reclaimed after their last capability went ({} #unreferenced in all): {ok}",
+                d[1], d[0] == 1, d[2], notices() - start
+            );
+            kprintln!(
+                "RESULT unref: across the churn actor slots in use {} -> {}, frames {} -> {}, kernel heap {} -> {} bytes",
+                a[1], b[1], a[2], b[2], a[0], b[0]
+            );
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = dom.caps.lock();
+        for id in [svc.spawn, reporter, demo] {
+            let _ = t.insert(Cap::Actor(ActorCap::new(id, abi::rights::ALL, 0)));
+        }
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Domain(other, abi::rights::DOMAIN_ALL));
+    }
+    actor::monitor(demo, ReplyCap::new(reporter, 0));
+    cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each
@@ -588,7 +669,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
 
     let svc = crate::SERVICES.get().unwrap();
     let image = |d: &alloc::sync::Arc<Domain>| d.load_image(USER_IMAGE).expect("bad user image");
-    let actor_cap = |id| Cap::Actor { id, rights: abi::rights::ALL, badge: 0 };
+    let actor_cap = |id| Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0));
     let new_domain = || Domain::new().expect("out of memory");
 
     // The banker, in a domain of its own.
@@ -669,7 +750,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 ok &= good;
                 kprintln!("banker: part 4, {FLOOD} messages of {} bytes from a domain with {} KiB of kernel memory", abi::PAYLOAD_MAX, QUOTA / 1024);
                 z.suspended.store(true, core::sync::atomic::Ordering::SeqCst);
-                *f.banker.lock() = Some(me);
+                *f.banker.lock() = Some(actor::ActorRef::new(me));
                 let m = Message::with(tag!("flood"), [FLOOD]);
                 // The answer comes through a continuation: replies never
                 // fail, even from a domain whose quota is used up.
@@ -763,9 +844,9 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let take = {
         let mut t = b.caps.lock();
         let mut slot = |c: Cap| t.insert(c).map(|s| s.0 as u64).unwrap_or(u32::MAX as u64);
-        let target = slot(Cap::Actor { id: remote, rights: abi::rights::SEND, badge: 0 });
-        let me = slot(Cap::Actor { id: care, rights: abi::rights::SEND | abi::rights::KILL, badge: 0 });
-        let spawn = slot(Cap::Actor { id: svc.spawn, rights: abi::rights::SEND, badge: 0 });
+        let target = slot(Cap::Actor(crate::cap::ActorCap::new(remote, abi::rights::SEND, 0)));
+        let me = slot(Cap::Actor(crate::cap::ActorCap::new(care, abi::rights::SEND | abi::rights::KILL, 0)));
+        let spawn = slot(Cap::Actor(crate::cap::ActorCap::new(svc.spawn, abi::rights::SEND, 0)));
         Message::with(tag!("take"), [target, me, spawn])
     };
     actor::post(cx.hart, care, take).unwrap();
@@ -806,9 +887,9 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     {
         let mut t = a.caps.lock();
         for id in [reporter, local, remote] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
-        let _ = t.insert(Cap::Actor { id: care, rights: abi::rights::SEND, badge: abi::caretaker::FORWARD });
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(care, abi::rights::SEND, abi::caretaker::FORWARD)));
     }
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
@@ -982,13 +1063,13 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = root_dom.caps.lock();
         for id in [svc.timer, reporter, blackhole, victim, echo, root, holder, svc.memory] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
         // Slot 8: MAP only, so it moves when sent and the root domain does
         // not keep a capability to itself.
         let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP));
         for id in [peer, map_probe] {
-            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
         }
     }
     kprintln!("user: root domain {} and victim domain {} loaded ({} byte image)", root_dom.id, victim_dom.id, USER_IMAGE.len());

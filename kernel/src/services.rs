@@ -29,7 +29,7 @@
 use abi::{prot, rights, tag, Error, Message};
 
 use crate::actor::{self, Ctx, Envelope};
-use crate::cap::{Cap, ReplyCap};
+use crate::cap::{ActorCap, Cap, ReplyCap};
 use crate::domain::Domain;
 use crate::mem::paging::{PTE_R, PTE_W, PTE_X};
 use crate::mem::PAGE_SIZE;
@@ -79,21 +79,21 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                     let Some(id) = user::try_spawn(&dom, d[0] as usize, d[1] as usize, bound) else {
                         return answer(reply, Err(if dom.dead.load(core::sync::atomic::Ordering::SeqCst) { Error::Dead } else { Error::Full }));
                     };
-                    let cap = Cap::Actor { id, rights: rights::SEND | rights::GRANT | rights::KILL, badge: 0 };
+                    let cap = Cap::Actor(ActorCap::new(id, rights::SEND | rights::GRANT | rights::KILL, 0));
                     Ok((Message::new(tag!("actor")), Some(cap)))
                 }
                 _ => Err(Error::BadCap),
             },
-            t if t == tag!("stop") => match env.caps[0] {
-                Some(Cap::Actor { id, rights: r, .. }) if r & rights::KILL != 0 => {
-                    actor::kill(id, abi::down::STOPPED);
+            t if t == tag!("stop") => match &env.caps[0] {
+                Some(Cap::Actor(a)) if a.rights() & rights::KILL != 0 => {
+                    actor::kill(a.id(), abi::down::STOPPED);
                     ok()
                 }
                 _ => Err(Error::BadCap),
             },
             t if t == tag!("monitor") => match (&env.caps[0], reply) {
-                (Some(Cap::Actor { id, .. }), Some(k)) => {
-                    actor::monitor(*id, k);
+                (Some(Cap::Actor(a)), Some(k)) => {
+                    actor::monitor(a.id(), k);
                     return;
                 }
                 (_, k) => return answer(k, Err(Error::BadCap)),
@@ -112,8 +112,8 @@ pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, banker: &Option<
     if kmem != 0 {
         dom.kmem_left.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
     }
-    if let Some(Cap::Actor { id, .. }) = banker {
-        *dom.banker.lock() = Some(*id);
+    if let Some(Cap::Actor(a)) = banker {
+        *dom.banker.lock() = Some(actor::ActorRef::new(a.id()));
     }
     if cpu_ms != 0 {
         dom.cpu_left.store(crate::timer::ms_to_ticks(cpu_ms) as i64, core::sync::atomic::Ordering::SeqCst);

@@ -107,6 +107,31 @@ pub fn done() -> ! {
     unsafe { asm!("ecall", in("a7") syscall::DONE, options(noreturn, nostack)) }
 }
 
+/// End the handler and the actor with it, as `#stop` would: monitors get
+/// `#down(stopped)`, and the kernel frees the actor once no hart can still
+/// be using it.
+pub fn exit() -> ! {
+    unsafe { asm!("ecall", in("a7") syscall::DONE | syscall::EXIT, options(noreturn, nostack)) }
+}
+
+/// The kernel's `#unreferenced` notice (direction 12): the last capability
+/// that could reach this actor is gone, everything sent through it has
+/// been delivered, and no ask, alarm or timeout of the actor's own is
+/// pending. Nothing can ever arrive again, so the actor may as well end.
+pub fn unreferenced(d: &abi::Delivery) -> bool {
+    d.kind == abi::kind::NOTIFY && d.tag == abi::tag!("unreferenced")
+}
+
+/// What every entry macro does first: end the actor on `#unreferenced`.
+/// An actor that wants to clean up first writes its own entry, checks
+/// [`unreferenced`] and calls [`exit`] when done.
+#[inline(always)]
+pub fn reclaim(d: &abi::Delivery) {
+    if unreferenced(d) {
+        exit()
+    }
+}
+
 #[inline(always)]
 fn call3(nr: usize, x: u64, y: u64, z: u64) -> i64 {
     let a0: i64;
@@ -178,6 +203,7 @@ macro_rules! entry {
     ($name:ident, $f:path) => {
         #[no_mangle]
         pub extern "C" fn $name(state: usize, d: &'static $crate::abi::Delivery) -> ! {
+            $crate::reclaim(d);
             $f(state, d);
             $crate::done()
         }
