@@ -30,10 +30,12 @@ const UART_LINE: CapSlot = CapSlot(4);
 const UART_MMIO: CapSlot = CapSlot(5);
 pub const SELF: CapSlot = CapSlot(6);
 pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
+/// The kernel's trace service (milestone 8).
+const TRACER: CapSlot = CapSlot(8);
 // Only with a disk:
-const DMA: CapSlot = CapSlot(8);
-const BLK_MMIO: CapSlot = CapSlot(9);
-const BLK_LINE: CapSlot = CapSlot(10);
+const DMA: CapSlot = CapSlot(9);
+const BLK_MMIO: CapSlot = CapSlot(10);
+const BLK_LINE: CapSlot = CapSlot(11);
 
 const PROGRAMS: [&str; 4] = ["console", "shell", "blk", "fs"];
 const CONSOLE: usize = 0;
@@ -190,11 +192,9 @@ fn wire(b: &mut Boot) {
     grant(shell, tag!("start"), b.timebase, [console, REPORT]);
     grant(shell, tag!("grant"), 0, [TIMER, SPAWN]);
     grant(shell, tag!("grant"), 0, [b.domains[SHELL], NO_CAP]);
-    if b.programs > FS {
-        // `ls` and `run` go to the root actor.
-        grant(shell, tag!("grant"), 0, [SELF, NO_CAP]);
-    }
-    grant(shell, tag!("ready"), 0, [NO_CAP, NO_CAP]);
+    // `ls` and `run` go to the root actor, `trace` to the trace service.
+    grant(shell, tag!("grant"), 0, [SELF, TRACER]);
+    grant(shell, tag!("ready"), (b.programs > FS) as u64, [NO_CAP, NO_CAP]);
     println!("root: console driver and shell wired up");
     b.phase = Phase::Done;
 }

@@ -45,6 +45,8 @@ pub struct Domain {
     parked: Mutex<Vec<ActorId>>,
     /// Actors created in the domain (for `#kill`).
     pub actors: Mutex<Vec<ActorId>>,
+    /// Whether the event trace records this domain's sends (milestone 8).
+    pub traced: AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -68,6 +70,7 @@ impl Domain {
             suspended: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             actors: Mutex::new(Vec::new()),
+            traced: AtomicBool::new(true),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {

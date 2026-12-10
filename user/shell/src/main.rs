@@ -2,13 +2,16 @@
 //!
 //! The root actor sends `#start(timebase_hz)` and `#grant` messages whose
 //! capabilities the shell keeps in arrival order (console, reporter, timer,
-//! spawn, its own domain and, with a disk, the root actor), then `#ready`. Input arrives as `#byte(b)` from
-//! the console driver; output goes to it as `#write` with a payload.
+//! spawn, its own domain, the root actor and the trace service), then
+//! `#ready(disk)`. Input arrives as `#byte(b)` from the console driver;
+//! output goes to it as `#write` with a payload.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
-//! `run <program>`, `exit`. `ls` and `run` ask the root actor, which reads
+//! `run <program>`, `trace on|off|dump`, `exit`. `ls` and `run` ask the root actor, which reads
 //! the disk through the file system actor; a program started by `run`
-//! answers the shell itself with `#exited(code)`. `crash` spawns
+//! answers the shell itself with `#exited(code)`. `trace` drives the
+//! kernel event trace; `trace dump` waits until the console has written
+//! everything, so the dump does not mix with shell output. `crash` spawns
 //! a helper actor in the shell's own domain, monitors it and asks it to
 //! fault: the shell gets `#broken(HolderDead)` and `#down(faulted)` and
 //! keeps running.
@@ -25,6 +28,7 @@ const TIMER: CapSlot = CapSlot(2);
 const SPAWN: CapSlot = CapSlot(3);
 const DOMAIN: CapSlot = CapSlot(4);
 const ROOT: CapSlot = CapSlot(5);
+const TRACER: CapSlot = CapSlot(6);
 
 struct Shell {
     line: [u8; 128],
@@ -41,7 +45,9 @@ struct Shell {
     exit_pending: bool,
     spin_badge: u64,
     spin_monitor: u64,
-    caps: u32,
+    disk: bool,
+    trace_badge: u64,
+    dump_flush: u64,
     ls_badge: u64,
     run_badge: u64,
     flush_badge: u64,
@@ -71,7 +77,9 @@ static mut SH: Shell = Shell {
     exit_pending: false,
     spin_badge: 0,
     spin_monitor: 0,
-    caps: 0,
+    disk: false,
+    trace_badge: 0,
+    dump_flush: 0,
     ls_badge: 0,
     run_badge: 0,
     flush_badge: 0,
@@ -186,8 +194,21 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
     }
     sh.commands += 1;
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, exit"),
-        "ls" | "run" if sh.caps <= ROOT.0 => say!("{}: no disk", word),
+        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, trace on|off|dump, exit"),
+        "ls" | "run" if !sh.disk => say!("{}: no disk", word),
+        "trace" => match rest.trim() {
+            "on" | "off" => {
+                let t = if rest.trim() == "on" { tag!("start") } else { tag!("stop") };
+                sh.trace_badge = ask(TRACER, &Message::new(t));
+                return false;
+            }
+            "" | "dump" => {
+                // Let the console catch up first.
+                sh.dump_flush = ask(CONSOLE, &Message::new(tag!("flush")));
+                return false;
+            }
+            _ => say!("usage: trace on|off|dump"),
+        },
         "ls" => {
             sh.ls_badge = ask(ROOT, &Message::new(tag!("ls")));
             return false;
@@ -287,16 +308,24 @@ fn handle(_state: usize, d: &Delivery) {
     match d.tag {
         t if t == tag!("start") || t == tag!("grant") => {
             if t == tag!("start") {
+                rt::println!("shell: started");
                 sh.timebase = d.data[0];
             }
             for c in d.caps {
                 if c != NO_CAP {
                     rt::keep(c).expect("keep");
-                    sh.caps += 1;
                 }
             }
         }
+        t if t == tag!("ok") && d.badge == sh.dump_flush => {
+            sh.trace_badge = ask(TRACER, &Message::new(tag!("dump")));
+        }
+        t if t == tag!("ok") && d.badge == sh.trace_badge => {
+            say!("trace: done ({} events dumped)", d.data[0]);
+            prompt(sh);
+        }
         t if t == tag!("ready") => {
+            sh.disk = d.data[0] != 0;
             say!("Stage shell, running in its own domain. Type help.");
             prompt(sh);
         }
