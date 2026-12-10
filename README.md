@@ -22,9 +22,12 @@ were adopted. This repository follows the milestones in order.
 | 7 | virtio-blk and a read-only file system: user-mode block driver with DMA via `#phys`, file system actor over a flat archive on disk, `ls` and `run` in the shell | done |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, per-hart trace rings, `cargo xtask trace` | done |
 
-Beyond the milestones, a rudimentary TCP/IP stack (direction 9, "Networking",
-in the design document's "Beyond milestone 8") is in place: see
-[Networking](#networking-rudimentary) below.
+Beyond the milestones, from the design document's "Beyond milestone 8":
+
+| # | Direction | State |
+|---|-----------|-------|
+| 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
+| 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -37,8 +40,9 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
 | banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
-| bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
-| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
+| bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains, ~5–6 µs more through a caretaker | same |
+| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
+| revoke, caretakers in front of two servers in one domain | 12 of 12 checks: forwarding, clients cannot revoke, `#ok` once the caretaker is dead, `#down(stopped)`, nothing reaches the server afterwards, `Dead` after, the other caretaker unaffected, a request in flight still answered | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
@@ -218,8 +222,10 @@ kernel/     the S-mode kernel binary
 user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!, proxy.rs (monitor,
                   intention and scheduler proxies), exec.rs (tasks, ask,
-                  send_when_ready), names.rs (capabilities by name)
-  root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
+                  send_when_ready), names.rs (capabilities by name),
+                  caretaker.rs (revocable capabilities)
+  root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim,
+                  proxies.rs and revoke.rs (the proxy and revoke demos)
   console/        user-mode NS16550A console driver
   shell/          the shell
   blk/            user-mode virtio-blk driver (milestone 7)
@@ -255,7 +261,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=reclaim`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=shell` (with `ls`, `run hello`, `revoke` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -383,6 +389,51 @@ it one at a time and are answered in order.
 * Not done: per-actor trace filters, a trace that survives ring wrap-around
   (the oldest events are overwritten), and an async `ask` helper for
   proxies that need to wait on answers.
+
+## Revocation through caretakers (direction 10)
+
+Revoking one capability without killing what it points to, with no kernel
+code: a caretaker (`rt::caretaker`) is a forwarding actor in front of a
+capability. The grantor creates it in its own domain, hands clients the
+caretaker's forward capability (badge `abi::caretaker::FORWARD`, SEND
+only) and keeps its revoke capability (badge `REVOKE`, SEND and GRANT,
+so it can go to a supervisor). The caretaker forwards every request with
+one `send_done`, passing the receive window along, so transferred
+capabilities and the client's continuation reach the target and the
+target answers the client directly.
+
+`#revoke` through the revoke capability makes the caretaker drop the real
+capability and send `#stop` with its own KILL capability to the spawn
+actor, passing the revoker's continuation on. The revoker hears `#ok` once
+the caretaker is dead. From then on every copy of the forward capability
+fails with `Dead`, wherever it went, because the caretaker's slot
+generation moved on; nothing has to find them. A request that arrives
+between the `#revoke` and the kill is refused with `#error(Dead)` or
+breaks with `#broken(Undeliverable)`; it never reaches the target. A
+request forwarded before the revocation is the target's and is answered
+as usual. The dead caretaker is reclaimed like any other actor.
+
+A client cannot revoke: it cannot re-badge its forward capability, and a
+`#revoke` sent through it is forwarded to the target. Not transitive yet:
+capabilities that come back through a caretaker are not wrapped (a
+membrane can come later).
+
+```rust
+// In the grantor, on an rt::exec task:
+let r = rt::caretaker::caretaker(SPAWN, MY_DOMAIN, care_main as u64, &raw mut CARE, real).await?;
+give(client, r.forward);
+// later:
+rt::caretaker::revoke(r.revoke, REPLY_NEW)?;   // answered #ok once it is dead
+```
+
+In `demo=shell` the root actor puts a caretaker in front of the file
+system and gives the shell only its forward capability; `ls` goes through
+it. `revoke` asks the root actor to revoke it; the next `ls` fails with
+`Dead`, while `run hello`, which reads the disk through the root actor's
+own capability, still works. `demo=revoke` checks the edge cases (see the
+table above), and `demo=bench` measures the extra hop: about 5–6 µs on top
+of a 23 µs cross-domain round trip, one more delivery and handler, in the
+server's domain, so no extra `satp` switch.
 
 ## Networking (rudimentary)
 
@@ -530,7 +581,8 @@ run: the program exited with code 0
 sends `#ping` with `REPLY_NEW` in a `send_done`, and the server answers with
 `send_done` on the reply capability. That is two user handlers, two
 syscalls and two deliveries per round trip. On QEMU (TCG) the results are
-about 6–9 µs within one domain and 18–27 µs across two. For comparison,
+about 6–9 µs within one domain and 18–27 µs across two, and about 5–6 µs
+more through a caretaker (direction 10) in the server's domain. For comparison,
 kernel actors in `pingpong` take about 2–4 µs.
 
 The design review asked for direct handoff on `send_done` only if a

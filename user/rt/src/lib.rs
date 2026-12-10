@@ -9,6 +9,7 @@
 
 pub use abi;
 
+pub mod caretaker;
 pub mod exec;
 pub mod names;
 pub mod proxy;
@@ -89,6 +90,12 @@ pub fn send_buf(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Res
 /// the handler then continues.
 pub fn send_done(target: CapSlot, reply: CapSlot, m: &Message) -> Error {
     let (a0, _) = send_call(syscall::SEND_DONE, target, reply, m, &[]);
+    Error::from_code(a0).unwrap_or(Error::BadCap)
+}
+
+/// `send_done` with a payload.
+pub fn send_buf_done(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Error {
+    let (a0, _) = send_call(syscall::SEND_DONE, target, reply, m, buf);
     Error::from_code(a0).unwrap_or(Error::BadCap)
 }
 

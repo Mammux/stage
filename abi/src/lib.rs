@@ -152,6 +152,16 @@ impl BrokenReason {
 }
 
 /// Why a monitored actor went down (`#down(reason)`, badge of the monitor).
+/// Badges of the capabilities to a caretaker (`rt::caretaker`, design
+/// direction 10). Bit 63, so they can never be mistaken for a reply badge,
+/// which carries the hart id in bits 56 up.
+pub mod caretaker {
+    /// The forward capability, for clients (SEND only).
+    pub const FORWARD: u64 = 1 << 63 | 0xca7e_f0;
+    /// The revoke capability, for the grantor or a supervisor.
+    pub const REVOKE: u64 = 1 << 63 | 0xca7e_70;
+}
+
 pub mod down {
     /// Stopped with `#stop`, or by the kernel.
     pub const STOPPED: u64 = 1;

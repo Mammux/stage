@@ -127,7 +127,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\recho still responsive\rcrash\rexit\r"
+    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
         .to_vec()
 }
 
@@ -137,6 +137,25 @@ fn check_trace(out: &str) -> Result<String, String> {
     let t = trace::parse(out, &root());
     let chain = trace::check_run_chain(&t)?;
     Ok(format!("trace: {} events; `run hello` chain from UART interrupt to disk read to reply has {} steps", t.events.len(), chain.lines().count()))
+}
+
+/// Direction 10: `ls` works through the caretaker before `revoke` and
+/// fails with `Dead` after it, while `run hello`, which reads the disk
+/// through the root actor's own capability, still works.
+fn check_revoke(out: &str) -> Result<String, String> {
+    let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
+    let listed = at("file(s)", 0)?;
+    let revoked = at("revoke: the root actor revoked our file system capability", listed)?;
+    let dead = at("ls: Dead", revoked)?;
+    at("exited with code 0", dead)?;
+    if out[listed..revoked].contains("ls: Dead") {
+        return Err("ls failed before the revocation".into());
+    }
+    Ok("revoke: ls listed files, then failed with Dead after the revocation; run hello still worked".into())
+}
+
+fn check_shell(out: &str) -> Result<String, String> {
+    Ok(format!("{}\n       {}", check_trace(out)?, check_revoke(out)?))
 }
 
 fn net_input() -> Vec<u8> {
@@ -153,6 +172,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "", check: None, net: None },
     Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", check: None, net: None },
     Test { args: "demo=proxy", secs: 30, input: no_input, expect: "RESULT proxy", ready: "", check: None, net: None },
+    Test { args: "demo=revoke", secs: 30, input: no_input, expect: "RESULT revoke", ready: "", check: None, net: None },
     Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all four parts pass: true", ready: "", check: None, net: None },
     Test {
@@ -161,7 +181,7 @@ const TESTS: &[Test] = &[
         input: shell_input,
         expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
         ready: "stage> ",
-        check: Some(check_trace),
+        check: Some(check_shell),
         net: None,
     },
     Test {
