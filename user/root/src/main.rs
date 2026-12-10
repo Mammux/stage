@@ -18,7 +18,7 @@ core::arch::global_asm!(
     .section .header, "a"
     .balign 8
     .ascii "STAGEIMG"
-    .dword root_main, victim_main, echo_main, 0, 0, 0
+    .dword root_main, victim_main, echo_main, bench_main, pong_main, 0
     .dword 0, 0, 0, 0, 0, 0
     .dword __image_end
 "#
@@ -156,6 +156,41 @@ fn victim(_state: usize, d: &Delivery) {
     }
 }
 
+/// Round-trip benchmark client (milestone 5d). `#start(n, slot)`: ask the
+/// server in `slot` `n` times, one at a time, then report `#done(n)` to the
+/// reporter in slot 0. The kernel times the whole run.
+static mut BENCH_LEFT: u64 = 0;
+static mut BENCH_TARGET: CapSlot = NO_CAP;
+
+fn bench(_state: usize, d: &Delivery) {
+    const REPORTER: CapSlot = CapSlot(0);
+    unsafe {
+        if d.tag == tag!("start") {
+            BENCH_LEFT = d.data[0];
+            BENCH_TARGET = CapSlot(d.data[1] as u32);
+        } else if d.tag == tag!("pong") {
+            BENCH_LEFT -= 1;
+        } else {
+            return;
+        }
+        if BENCH_LEFT == 0 {
+            let _ = rt::send_done(REPORTER, NO_CAP, &Message::with(tag!("done"), [1]));
+        } else {
+            let _ = rt::send_done(BENCH_TARGET, REPLY_NEW, &Message::new(tag!("ping")));
+        }
+    }
+}
+
+/// Benchmark server: answers `#ping` through the reply capability with a
+/// tail send.
+fn pong(_state: usize, d: &Delivery) {
+    if d.tag == tag!("ping") {
+        let _ = rt::send_done(d.reply, NO_CAP, &Message::new(tag!("pong")));
+    }
+}
+
 rt::entry!(root_main, root);
+rt::entry!(bench_main, bench);
+rt::entry!(pong_main, pong);
 rt::entry!(echo_main, echo);
 rt::entry!(victim_main, victim);
