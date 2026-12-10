@@ -8,12 +8,15 @@
 //!   event trace on, types the input (default `run hello`), dumps the trace
 //!   and writes `target/trace.dot` and `target/trace-chain.dot` (Graphviz)
 //!   and `target/trace.json` (Perfetto), and prints the causal chain that ends at the last reply.
+//! * `load [--conns N] [--requests M] [--size B] [--http PATH] ...` drives a
+//!   running guest's network services with many connections at once (`load.rs`).
 
 use std::env;
 use std::path::PathBuf;
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod load;
 mod trace;
 
 const TARGET: &str = "riscv64gc-unknown-none-elf";
@@ -108,8 +111,10 @@ struct Test {
     /// Output that means the kernel is ready for `input`.
     ready: &'static str,
     /// Before typing `input`, type the first string, wait for the second
-    /// in the output, then talk to the guest's echo service over TCP and UDP.
-    net: Option<(&'static str, &'static str)>,
+    /// in the output, then talk to the guest over the network with the
+    /// function (given the forwarded host port), adding what it returns to
+    /// the output.
+    net: Option<(&'static str, &'static str, fn(u16) -> String)>,
     /// A further check of the output.
     check: Option<fn(&str) -> Result<String, String>>,
 }
@@ -174,6 +179,22 @@ fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
 }
 
+fn exit_input() -> Vec<u8> {
+    b"netstat\rexit\r".to_vec()
+}
+
+/// The stack's connection limit as it stands: 8 connections at once each
+/// echo 20 exchanges, and of 9 at once one is never answered.
+fn load_baseline(port: u16) -> String {
+    let mut out = String::from("\n");
+    out.push_str(&load::run(&load::Spec::echo(port, 8, 20, 64)).lines());
+    std::thread::sleep(Duration::from_secs(1));
+    let mut nine = load::Spec::echo(port, 9, 2, 64);
+    nine.stall = Duration::from_secs(5);
+    out.push_str(&load::run(&nine).lines());
+    out
+}
+
 fn net_input() -> Vec<u8> {
     b"ping\rping 10.0.2.2\rnetstat\rexit\r".to_vec()
 }
@@ -209,7 +230,16 @@ const TESTS: &[Test] = &[
         expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed",
         ready: "stage> ",
         check: None,
-        net: Some(("netloss 10\r", "netloss: dropping")),
+        net: Some(("netloss 10\r", "netloss: dropping", net_check)),
+    },
+    Test {
+        args: "demo=net load=baseline",
+        secs: 120,
+        input: exit_input,
+        expect: "host: load 8 connection(s): 8 answered, 8 completed|host: load 9 connection(s): 8 answered, 8 completed|host: load 1 failed: never answered",
+        ready: "stage> ",
+        check: None,
+        net: Some(("netstat\r", "netstat:", load_baseline)),
     },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
@@ -217,7 +247,9 @@ const TESTS: &[Test] = &[
 fn main() {
     let mut argv = env::args().skip(1);
     let cmd = argv.next().unwrap_or_else(|| "help".into());
+    load::raise_fd_limit();
     match cmd.as_str() {
+        "load" => exit(load::main(argv)),
         "run" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
@@ -251,7 +283,7 @@ fn main() {
                     let args = t.args;
                     let t0 = Instant::now();
                     let port = free_port();
-                    let net = t.net.map(|(pre, marker)| (port, pre, marker));
+                    let net = t.net.map(|(pre, marker, f)| (port, pre, marker, f));
                     let (ok, out) = run_with_timeout(qemu(&k, smp, args, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
                     let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
                     let checked = t.check.map(|c| c(&out));
@@ -300,7 +332,7 @@ fn main() {
             println!("wrote target/trace.dot (everything), target/trace-chain.dot (just the chain; dot -Tsvg ... > chain.svg) and target/trace.json (ui.perfetto.dev)");
         }
         _ => {
-            eprintln!("usage: cargo xtask run|test|gdb|trace [--smp N] [--release] [--args \"demo=...\"]");
+            eprintln!("usage: cargo xtask run|test|gdb|trace|load [--smp N] [--release] [--args \"demo=...\"]");
             exit(2);
         }
     }
@@ -371,7 +403,7 @@ fn net_check(port: u16) -> String {
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str)>) -> (bool, String) {
+fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, fn(u16) -> String)>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -407,14 +439,14 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            if let Some((port, pre, marker)) = net {
+            if let Some((port, pre, marker, talk)) = net {
                 let _ = stdin.write_all(pre.as_bytes());
                 let _ = stdin.flush();
                 let start = Instant::now();
                 while !String::from_utf8_lossy(&out.lock().unwrap()).contains(marker) && start.elapsed() < Duration::from_secs(30) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let report = net_check(port);
+                let report = talk(port);
                 out.lock().unwrap().extend_from_slice(report.as_bytes());
             }
             let _ = stdin.write_all(&input);

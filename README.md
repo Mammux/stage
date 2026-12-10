@@ -27,6 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 1 of 6 |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -601,6 +602,46 @@ netstat: 1 tcp connection(s) accepted, 1 closed, 6 retransmission(s)
   send one), active open (`connect`), IP fragments and options,
   retransmission backoff, DHCP, and charging the stack's buffers to its
   clients' bankers.
+
+## Scaling the network (direction 9b)
+
+The design document "Stage web server for thousands of connections"
+(adopted 2026-12-10) takes the network from 8 connections to 2,000 active
+and 10,000 idle ones under QEMU: a sharded stack with one shard per hart,
+shared-memory socket rings on buffer capabilities, and an HTTP server on
+port 80 next to `echod` on port 7. It is built in six steps:
+
+| Step | What | State |
+|------|------|-------|
+| 1 | Host load generator (`cargo xtask load`) and a baseline test | done |
+| 2 | Stack internals on one shard: hash table, SYN cookies, timer wheel, RTO estimation, fast retransmit | |
+| 3 | Socket rings and `httpd`: 2,000 active connections | |
+| 4 | Shards, flow steering, push endpoint: 10,000 idle connections, 2.5x at `-smp 4` | |
+| 5 | Faults under load: supervision, revocation, reclamation | |
+| 6 | Raw-frame load generator and zero-copy files | |
+
+**Step 1.** `cargo xtask load` opens many connections at once through the
+forwarded port, with one `epoll` loop on the host, and runs request/answer
+exchanges on each: echo (`--size B`, every connection and exchange with
+different bytes) or HTTP (`--http PATH`). By default every connection
+finishes its first exchange before any goes on, so they are all open at the
+same moment; a connection with no progress for 10 s fails, with the reason.
+It raises its open-file limit (QEMU inherits it), because every forwarded
+connection is a socket in both. Through slirp a host `connect` succeeds
+before the guest has seen anything, so a connection counts only once its
+first answer has arrived.
+
+```sh
+cargo xtask run --release --args demo=net      # in one terminal
+cargo xtask load --conns 8 --requests 100      # in another
+```
+
+The test `demo=net load=baseline` records the limit as it stands: 8
+connections each echo 20 exchanges, and of 9 opened at once, 8 are answered
+and the 9th never is (`CONNS = 8`). Measured before the work started
+(release, `-smp 4`): a 64-byte round trip takes about 0.6 ms, one connection
+echoes about 3.4 MiB/s, and 288 connections a second can be opened, used and
+closed one after another.
 
 ## Disk and file system (milestone 7)
 
