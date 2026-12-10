@@ -266,14 +266,11 @@ fn consumer(_state: usize, d: &Delivery) {
 /// no retry loop. Then `#fin` collects the consumer's count, and
 /// `#done(sent, fulls, writables, consumed)` goes to the reporter (slot 1).
 struct Producer {
-    left: u64,
-    ticks: u64,
     sent: u64,
-    fulls: u64,
-    writables: u64,
-    fin_sent: bool,
+    /// Times a send waited for `#writable` after `Full`.
+    waits: u64,
 }
-static mut PROD: Producer = Producer { left: 0, ticks: 0, sent: 0, fulls: 0, writables: 0, fin_sent: false };
+static mut PROD: Producer = Producer { sent: 0, waits: 0 };
 
 /// Design review 2, change G: `#flood(n)` with caps [sink] sends `n`
 /// messages with 2 KiB payloads to a sink that is not running, then answers
@@ -297,43 +294,49 @@ fn flooder(_state: usize, d: &Delivery) {
     let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("flooded"), [ok, full]));
 }
 
-fn producer(_state: usize, d: &Delivery) {
-    const CONSUMER: CapSlot = CapSlot(0);
-    const REPORTER: CapSlot = CapSlot(1);
+/// The producer runs as a task on an `rt::exec` executor (design review 2,
+/// change J): `send_when_ready` sends, and on `Full` waits for the
+/// kernel's one-time `#writable` before sending again, with no retry loop
+/// and no state machine.
+static mut PEXEC: rt::exec::Executor<1, 16> = rt::exec::Executor::new();
+
+const CONSUMER: CapSlot = CapSlot(0);
+
+async fn produce(n: u64, ticks: u64) {
     let p = unsafe { &mut *core::ptr::addr_of_mut!(PROD) };
-    match d.tag {
-        t if t == tag!("start") => {
-            p.left = d.data[0];
-            p.ticks = d.data[1];
-        }
-        t if t == tag!("writable") => p.writables += 1,
-        t if t == tag!("count") => {
-            let m = Message::with(tag!("done"), [p.sent, p.fulls, p.writables, d.data[0]]);
-            let _ = rt::send_done(REPORTER, NO_CAP, &m);
-            return;
-        }
-        _ => return,
-    }
-    while p.left > 0 {
-        match rt::send_or_wait(CONSUMER, NO_CAP, &Message::with(tag!("work"), [p.ticks])) {
-            Ok(_) => {
-                p.left -= 1;
+    let work = Message::with(tag!("work"), [ticks]);
+    for _ in 0..n {
+        match rt::exec::send_when_ready(CONSUMER, NO_CAP, &work, &[]).await {
+            Ok(waits) => {
                 p.sent += 1;
-            }
-            Err(Error::Full) => {
-                p.fulls += 1;
-                return; // wait for #writable
+                p.waits += waits as u64;
             }
             Err(_) => return,
         }
     }
-    // The consumer's mailbox may be full here too: wait the same way.
-    if !p.fin_sent {
-        match rt::send_or_wait(CONSUMER, REPLY_NEW, &Message::new(tag!("fin"))) {
-            Ok(_) => p.fin_sent = true,
-            Err(Error::Full) => p.fulls += 1,
-            Err(_) => {}
+    // The consumer answers `#fin` with `#count(consumed)`.
+    if let Ok(waits) = rt::exec::send_when_ready(CONSUMER, REPLY_NEW, &Message::new(tag!("fin")), &[]).await {
+        p.waits += waits as u64;
+    }
+}
+
+fn producer(_state: usize, d: &'static Delivery) {
+    const REPORTER: CapSlot = CapSlot(1);
+    let ex = unsafe { &mut *core::ptr::addr_of_mut!(PEXEC) };
+    if ex.deliver(d) {
+        return;
+    }
+    let p = unsafe { &*core::ptr::addr_of!(PROD) };
+    match d.tag {
+        t if t == tag!("start") => {
+            let _ = ex.spawn(produce(d.data[0], d.data[1]));
         }
+        t if t == tag!("count") => {
+            // Every wait was one Full answered by one #writable.
+            let m = Message::with(tag!("done"), [p.sent, p.waits, p.waits, d.data[0]]);
+            let _ = rt::send_done(REPORTER, NO_CAP, &m);
+        }
+        _ => {}
     }
 }
 

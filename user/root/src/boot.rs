@@ -250,6 +250,13 @@ fn only(slot: CapSlot, r: u8) -> CapSlot {
     })
 }
 
+/// `#grant` with named capabilities (`rt::names`).
+fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) {
+    if rt::names::grant(to, caps).is_err() {
+        fail("grant");
+    }
+}
+
 fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) {
     let mut m = Message::with(tag, [data]);
     m.caps = caps;
@@ -267,14 +274,17 @@ fn wire(b: &mut Boot) {
     // The shell holds its own domain for spawning only, so it can neither
     // map memory nor raise its own budget.
     grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), client(shell, 1)]);
-    grant(shell, tag!("start"), b.timebase, [client(console, 3), only(REPORT, rights::SEND)]);
-    grant(shell, tag!("grant"), 0, [only(TIMER, rights::SEND), only(SPAWN, rights::SEND)]);
-    grant(shell, tag!("grant"), 0, [only(b.domains[SHELL], rights::SPAWN | rights::GRANT), NO_CAP]);
+    // The shell finds its capabilities by name (rt::names), so the order
+    // of these grants does not matter.
+    grant(shell, tag!("start"), b.timebase, [NO_CAP, NO_CAP]);
+    named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))]);
+    named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))]);
+    named(shell, [(tag!("domain"), only(b.domains[SHELL], rights::SPAWN | rights::GRANT)), (0, NO_CAP)]);
     // `ls` and `run` go to the root actor, `trace` to the trace service.
-    grant(shell, tag!("grant"), 0, [client(SELF, 4), only(TRACER, rights::SEND)]);
+    named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))]);
     if b.net {
         // `ping`, `netstat` and `netloss` go to the stack.
-        grant(shell, tag!("net"), 0, [client(b.actors[TCPIP], 5), NO_CAP]);
+        named(shell, [(tag!("net"), client(b.actors[TCPIP], 5)), (0, NO_CAP)]);
     }
     grant(shell, tag!("ready"), b.disk as u64, [NO_CAP, NO_CAP]);
     println!("root: console driver and shell wired up");

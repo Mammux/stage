@@ -82,8 +82,8 @@ built one pull request at a time, in this order:
 | 1 | I: replies marked by the kernel, rights on every capability kind, attenuated boot capabilities | done |
 | 2 | H part 1: kept reply capabilities break when their holder dies | done |
 | 3 | G: kernel-memory quota per domain | done |
-| 4 | J: `rt` executor, `ask`, named capabilities | next |
-| 5 | H parts 2–3: domain teardown and actor reclamation | |
+| 4 | J: `rt` executor, `ask`, named capabilities | done |
+| 5 | H parts 2–3: domain teardown and actor reclamation | next |
 | 6 | K: buffer capabilities for bulk data | |
 
 **Step 1 (change I).**
@@ -131,6 +131,21 @@ with 2 KiB payloads from a domain with 64 KiB: 28 sends succeed, the rest
 get `Full`, the banker hears once, and when the sink drains all 65,536
 bytes come back.
 
+**Step 4 (change J).** `rt::exec` is a per-actor executor with no heap:
+up to N tasks of a fixed size, stored type-erased in slots. An actor hands
+each delivery to `Executor::deliver` first. `ask(target, msg)` sends with
+`REPLY_NEW` at once and returns a future that completes with the `Reply`
+(only a delivery the kernel marks as a reply or `#broken` completes it);
+`join` waits for two at once; `send_when_ready` sends and, on `Full`,
+waits for the one-time `#writable`; `notified(bits)` waits for
+notification bits (it has no user yet). The waker carries a pointer to the
+task's own wait record, so futures need no globals. `rt::names` keeps
+capabilities from `#grant(name0, name1)` messages under their names. The
+shell runs every waiting command as a task and finds its capabilities by
+name: its 12 badge fields and `crash_seen` bookkeeping are gone (55 uses of
+a badge down to 0), and its code is 410 lines instead of 431. The banker
+demo's producer is a 15-line task on `send_when_ready`.
+
 ## Layout
 
 ```
@@ -163,7 +178,8 @@ kernel/     the S-mode kernel binary
                   as ELF files in the initial archive, and target/disk.img
 user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!, proxy.rs (monitor,
-                  intention and scheduler proxies)
+                  intention and scheduler proxies), exec.rs (tasks, ask,
+                  send_when_ready), names.rs (capabilities by name)
   root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
   console/        user-mode NS16550A console driver
   shell/          the shell

@@ -600,7 +600,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 kprintln!("banker: part 4, {FLOOD} messages of {} bytes from a domain with {} KiB of kernel memory", abi::PAYLOAD_MAX, QUOTA / 1024);
                 z.suspended.store(true, core::sync::atomic::Ordering::SeqCst);
                 *f.banker.lock() = Some(me);
-                let mut m = Message::with(tag!("flood"), [FLOOD]);
+                let m = Message::with(tag!("flood"), [FLOOD]);
                 // The answer comes through a continuation: replies never
                 // fail, even from a domain whose quota is used up.
                 let mut env = actor::envelope(cx.hart, m, Some(me));
