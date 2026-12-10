@@ -38,11 +38,13 @@ const UART_LINE: CapSlot = CapSlot(4);
 const UART_MMIO: CapSlot = CapSlot(5);
 pub const SELF: CapSlot = CapSlot(6);
 pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
+/// The kernel's trace service (milestone 8).
+const TRACER: CapSlot = CapSlot(8);
 // Only with a disk or a network card:
-const DMA: CapSlot = CapSlot(8);
+const DMA: CapSlot = CapSlot(9);
 // Only with a disk:
-const BLK_MMIO: CapSlot = CapSlot(9);
-const BLK_LINE: CapSlot = CapSlot(10);
+const BLK_MMIO: CapSlot = CapSlot(10);
+const BLK_LINE: CapSlot = CapSlot(11);
 // The network card's registers and line come after the disk's, if any.
 
 const PROGRAMS: [&str; 7] = ["console", "shell", "blk", "fs", "net", "tcpip", "echod"];
@@ -118,7 +120,7 @@ impl Boot {
         self.prog < PROGRAMS.len()
     }
     fn net_slots(&self) -> (CapSlot, CapSlot) {
-        let first = if self.disk { 11 } else { 9 };
+        let first = if self.disk { 12 } else { 10 };
         (CapSlot(first), CapSlot(first + 1))
     }
 }
@@ -240,15 +242,13 @@ fn wire(b: &mut Boot) {
     grant(shell, tag!("start"), b.timebase, [console, REPORT]);
     grant(shell, tag!("grant"), 0, [TIMER, SPAWN]);
     grant(shell, tag!("grant"), 0, [b.domains[SHELL], NO_CAP]);
-    if b.disk {
-        // `ls` and `run` go to the root actor.
-        grant(shell, tag!("grant"), 0, [SELF, NO_CAP]);
-    }
+    // `ls` and `run` go to the root actor, `trace` to the trace service.
+    grant(shell, tag!("grant"), 0, [SELF, TRACER]);
     if b.net {
-        // `ping` and `netstat` go to the stack.
+        // `ping`, `netstat` and `netloss` go to the stack.
         grant(shell, tag!("net"), 0, [b.actors[TCPIP], NO_CAP]);
     }
-    grant(shell, tag!("ready"), 0, [NO_CAP, NO_CAP]);
+    grant(shell, tag!("ready"), b.disk as u64, [NO_CAP, NO_CAP]);
     println!("root: console driver and shell wired up");
     b.phase = Phase::Done;
 }

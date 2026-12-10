@@ -19,6 +19,7 @@ mod sbi;
 mod sched;
 mod services;
 mod timer;
+mod trace;
 mod trap;
 mod uart;
 mod user;
@@ -49,6 +50,8 @@ pub struct Services {
     pub blk: Option<(dtb::Region, actor::ActorId)>,
     /// The first virtio network device, the same way.
     pub net: Option<(dtb::Region, actor::ActorId)>,
+    /// The trace service (milestone 8).
+    pub trace: Option<actor::ActorId>,
 }
 
 /// Find the first virtio-mmio slot with device `id` behind it (magic
@@ -89,6 +92,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     }
     let (heap, frames) = mem::init(info.ram, dtb_addr);
     sched::init(info.harts);
+    trace::init(sched::harts().len(), info.arg("trace") == Some("on"));
     user::init(info.harts);
     actor::init();
     timer::set_timebase(info.timebase_hz);
@@ -146,9 +150,10 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         kprintln!("virtio: network device @ {:#x}, irq {irq}", r.base);
         net = Some((r, actor::spawn(irq::line(irq))));
     }
+    let tracer = actor::spawn(trace::behaviour());
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, trace: Some(tracer) });
 
     demos::start(hart, demo, info.timebase_hz);
 
@@ -178,5 +183,11 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     use core::fmt::Write;
     let h = sched::try_hart_id().map_or(-1, |h| h as isize);
     let _ = writeln!(console::Raw, "\n[h{h}] kernel panic: {info}");
+    // The event trace shows what led here (once: a panic inside the dump
+    // must not recurse).
+    static DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if trace::ENABLED.load(Ordering::Relaxed) && !DUMPED.swap(true, Ordering::SeqCst) {
+        trace::dump();
+    }
     sbi::shutdown(false)
 }

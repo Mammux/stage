@@ -20,9 +20,9 @@ were adopted. This repository follows the milestones in order.
 | 5 | User mode and capabilities (5a paging, 5b user mode and capabilities, 5c spawn/memory actors, ELF loader and shell, 5d round-trip benchmark): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | done |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | done |
 | 7 | virtio-blk and a read-only file system: user-mode block driver with DMA via `#phys`, file system actor over a flat archive on disk, `ls` and `run` in the shell | done |
-| 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
+| 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, per-hart trace rings, `cargo xtask trace` | done |
 
-Ahead of the milestones, a rudimentary TCP/IP stack (direction 9, "Networking",
+Beyond the milestones, a rudimentary TCP/IP stack (direction 9, "Networking",
 in the design document's "Beyond milestone 8") is in place: see
 [Networking](#networking-rudimentary) below.
 
@@ -38,7 +38,8 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
 | banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
-| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `crash`, `exit` into a user-mode shell behind a user-mode console driver | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; crash isolated, `#broken` and `#down` reported | same |
+| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
+| proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
 
@@ -95,12 +96,14 @@ kernel/     the S-mode kernel binary
   src/trap.rs     trap dispatch: IPI, timer, external interrupt
   src/timer.rs    per-hart timer queues, kernel tick, timer actor (#alarm, #after, #now)
   src/irq.rs      PLIC claim/complete/disable, IRQ line actors (#subscribe, #ack, #mask, #unmask)
+  src/trace.rs    the event trace: per-hart rings, the trace service (#start, #stop, #dump)
   src/uart.rs     console driver actor for the NS16550A
   src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, paging, user, echo)
   build.rs        builds ../user: the root actor as a flat image, the other programs
                   as ELF files in the initial archive, and target/disk.img
 user/       user-mode crates, a separate workspace built for riscv64imac
-  rt/             system calls, handler entry!, println!
+  rt/             system calls, handler entry!, println!, proxy.rs (monitor,
+                  intention and scheduler proxies)
   root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
   console/        user-mode NS16550A console driver
   shell/          the shell
@@ -111,7 +114,8 @@ user/       user-mode crates, a separate workspace built for riscv64imac
   tcpip/          the TCP/IP stack actor: ARP, IPv4, ICMP echo, UDP, minimal TCP
   echod/          echo service on TCP and UDP port 7
   prog.ld         link script for programs the loader starts
-xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
+xtask/      host helper: build, run QEMU, run demos as tests, attach GDB, turn
+            a trace dump into Graphviz and Perfetto files (trace.rs)
 ```
 
 The mailbox, pools and run queue live in their own crate (rather than
@@ -130,12 +134,13 @@ cargo xtask run --smp 2 --args "demo=fanout"
 cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code
 cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
+cargo xtask trace                 # trace `run hello` in the shell: target/trace*.dot, target/trace.json
 cargo test-host                   # host unit tests for abi and lockfree
 RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release   # loom
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=shell` (with `ls` and `run hello`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -186,9 +191,87 @@ that it is ready, and every run fails if the trap handler ever allocated.
   request was still queued when the receiver died). A fault kills only the
   faulting actor; its queued requests break, its domain stays.
 
+## Interposition and tracing (milestone 8)
+
+**Event trace.** Every send is recorded as the paper's event
+`[seq, cause, sender, target, reply, tag]`, plus the request a reply
+answers and the first data word, in a ring of 4,096 events per hart that
+only that hart writes. `seq` is the envelope's `(hart << 56) | counter`, so
+there is no global clock. `cause` is the message whose handler made the
+send, which gives the paper's "precedes" relation. A continuation remembers
+the last send it travelled with, so a reply (or `#broken`) names the request
+it answers, even when it comes back after a device interrupt. Interrupts
+and alarms show up as `#notify` events from "interrupt", which start new
+chains.
+
+Recording is off until the trace service's `#start` or the boot argument
+`trace=on`, and then covers domains whose `traced` flag is set (all, by
+default). When off, a send pays one branch: the round-trip benchmark is
+within noise of milestone 7. `#dump` prints the rings over the UART, and a
+kernel panic does too. In the shell, `trace on`, `trace off` and `trace dump`
+drive it; `dump` waits until the console has written everything first.
+
+`cargo xtask trace` boots the shell with tracing on, types `run hello` (or
+`--input "..."`), dumps the trace and writes `target/trace.dot` (Graphviz,
+with a cluster per hart, `cause` edges solid, `answers` edges dashed and the
+chain in red), `target/trace-chain.dot` (just that chain) and
+`target/trace.json` (Perfetto). It names user actors from
+their `[dD.aI] name:` log lines and recovers tag names by hashing every
+`tag!("...")` in the sources. It prints the chain that ends at the last
+reply:
+
+```
+interrupt -> console (d2.a9) #notify(bits 0x1)
+console (d2.a9) -> shell (d3.a10) #byte('\r')
+shell (d3.a10) -> root (d1.a7) #run(0), reply to shell (d3.a10)
+root (d1.a7) -> fs (d5.a12) #open(0), reply to root (d1.a7)
+fs (d5.a12) -> root (d1.a7) #file(0)
+root (d1.a7) -> fs (d5.a12) #read(0), reply to root (d1.a7)
+fs (d5.a12) -> blk (d4.a11) #read(1), reply to root (d1.a7)
+blk (d4.a11) -> root (d1.a7) #done(0)
+...                                 (six more 2 KiB reads)
+root (d1.a7) -> spawn #domain(0), reply to root (d1.a7)
+spawn -> root (d1.a7) #domain(0)
+root (d1.a7) -> memory #sync(0), reply to root (d1.a7)
+memory -> root (d1.a7) #ok(0)
+root (d1.a7) -> spawn #actor(1048576), reply to root (d1.a7)
+spawn -> root (d1.a7) #actor(0)
+root (d1.a7) -> hello (d6.a13) #start(0), reply to shell (d3.a10)
+hello (d6.a13) -> shell (d3.a10) #exited(0)
+```
+
+`cargo xtask test` checks this chain in the shell demo: it must start at the
+UART interrupt delivered to the console driver, pass through a `#read` to
+the block driver and end at the shell.
+
+**Proxies** (`rt::proxy`). A proxy stands between clients and a target;
+clients hold a capability to the proxy and cannot tell. Forwarding passes
+the receive-window slots straight into the proxy's own send, so transferred
+capabilities and the client's continuation go along and the target answers
+the client directly. `rt::proxy_entry!` makes a handler that runs a proxy
+struct whose address is the actor's state.
+
+* `Monitor` forwards everything and sends its observer
+  `#observed(badge, tag, data0, data1)`, without the capabilities.
+* `Intention` checks a precondition (`fn(&Delivery) -> bool`) and forwards,
+  or answers the client with `#violation(tag, data0)` and logs it.
+* `Scheduler<N>` lets at most `limit` requests be open at the target, with
+  its own continuations, and holds the rest (capabilities kept, payloads up
+  to 256 bytes copied) in arrival order. Answers go back to each client's
+  continuation. `limit = 1` is a serializer.
+
+`demo=proxy` puts each in front of a server in one domain: the observer sees
+all three requests, `#add(500, 1)` is rejected, and five requests sent at
+once to a slow server (it keeps each continuation and answers later) reach
+it one at a time and are answered in order.
+
+* Not done: per-actor trace filters, a trace that survives ring wrap-around
+  (the oldest events are overwritten), and an async `ask` helper for
+  proxies that need to wait on answers.
+
 ## Networking (rudimentary)
 
-The first step of direction 9 in the design document, ahead of milestone 8.
+The first step of direction 9 in the design document, after milestone 8.
 No kernel code beyond finding the card: the driver, the stack and the echo
 service are user actors, each in its own domain.
 

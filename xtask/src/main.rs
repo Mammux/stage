@@ -4,11 +4,17 @@
 //! * `test [--release]` boots every kernel demo at -smp 1 and -smp 4 and checks
 //!   each one exits through SBI system reset with success and prints `PASS`.
 //! * `gdb [--smp N]` starts QEMU halted with a GDB stub and attaches GDB.
+//! * `trace [--smp N] [--release] [--input "..."]` boots the shell with the
+//!   event trace on, types the input (default `run hello`), dumps the trace
+//!   and writes `target/trace.dot` and `target/trace-chain.dot` (Graphviz)
+//!   and `target/trace.json` (Perfetto), and prints the causal chain that ends at the last reply.
 
 use std::env;
 use std::path::PathBuf;
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
+
+mod trace;
 
 const TARGET: &str = "riscv64gc-unknown-none-elf";
 
@@ -16,15 +22,17 @@ struct Opts {
     smp: u32,
     release: bool,
     args: String,
+    input: Option<String>,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {
-    let mut o = Opts { smp: 4, release: false, args: String::new() };
+    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--smp" => o.smp = it.next().and_then(|s| s.parse().ok()).expect("--smp N"),
             "--release" => o.release = true,
             "--args" => o.args = it.next().expect("--args \"...\""),
+            "--input" => o.input = Some(it.next().expect("--input \"...\"")),
             other => {
                 eprintln!("unknown option {other}");
                 exit(2)
@@ -102,6 +110,8 @@ struct Test {
     /// Before typing `input`, type the first string, wait for the second
     /// in the output, then talk to the guest's echo service over TCP and UDP.
     net: Option<(&'static str, &'static str)>,
+    /// A further check of the output.
+    check: Option<fn(&str) -> Result<String, String>>,
 }
 
 fn no_input() -> Vec<u8> {
@@ -117,7 +127,16 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\recho still responsive\rcrash\rexit\r".to_vec()
+    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\recho still responsive\rcrash\rexit\r"
+        .to_vec()
+}
+
+/// Milestone 8: the trace of `run hello` shows the causal chain from the
+/// UART interrupt to the disk read to the reply.
+fn check_trace(out: &str) -> Result<String, String> {
+    let t = trace::parse(out, &root());
+    let chain = trace::check_run_chain(&t)?;
+    Ok(format!("trace: {} events; `run hello` chain from UART interrupt to disk read to reply has {} steps", t.events.len(), chain.lines().count()))
 }
 
 fn net_input() -> Vec<u8> {
@@ -125,21 +144,23 @@ fn net_input() -> Vec<u8> {
 }
 
 const TESTS: &[Test] = &[
-    Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=fanout", secs: 300, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=notify", secs: 120, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "", net: None },
-    Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "", net: None },
-    Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", net: None },
-    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "", net: None },
+    Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=fanout", secs: 300, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=notify", secs: 120, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "", check: None, net: None },
+    Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "", check: None, net: None },
+    Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", check: None, net: None },
+    Test { args: "demo=proxy", secs: 30, input: no_input, expect: "RESULT proxy", ready: "", check: None, net: None },
+    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "", check: None, net: None },
     Test {
-        args: "demo=shell",
+        args: "demo=shell trace=on",
         secs: 60,
         input: shell_input,
         expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
         ready: "stage> ",
+        check: Some(check_trace),
         net: None,
     },
     Test {
@@ -148,9 +169,10 @@ const TESTS: &[Test] = &[
         input: net_input,
         expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed",
         ready: "stage> ",
+        check: None,
         net: Some(("netloss 10\r", "netloss: dropping")),
     },
-    Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", net: None },
+    Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
 fn main() {
@@ -186,16 +208,23 @@ fn main() {
             let mut failed = 0;
             for smp in [1, 4] {
                 // `--args demo=X` runs only that test.
-                for t in TESTS.iter().filter(|t| o.args.is_empty() || t.args == o.args) {
+                for t in TESTS.iter().filter(|t| o.args.is_empty() || t.args.starts_with(o.args.as_str())) {
                     let args = t.args;
                     let t0 = Instant::now();
                     let port = free_port();
                     let net = t.net.map(|(pre, marker)| (port, pre, marker));
                     let (ok, out) = run_with_timeout(qemu(&k, smp, args, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
-                    let pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
+                    let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
+                    let checked = t.check.map(|c| c(&out));
+                    pass &= !matches!(checked, Some(Err(_)));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
                     for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
                         println!("       {line}");
+                    }
+                    match checked {
+                        Some(Ok(m)) => println!("       {m}"),
+                        Some(Err(e)) => println!("       check failed: {e}"),
+                        None => {}
                     }
                     if !pass {
                         failed += 1;
@@ -209,8 +238,30 @@ fn main() {
             }
             println!("all tests passed");
         }
+        "trace" => {
+            let o = parse(argv);
+            let k = build_kernel(o.release);
+            let input = o.input.unwrap_or_else(|| "run hello".into());
+            let typed = format!("{}\rtrace dump\rexit\r", input.replace('\n', "\r").trim_end_matches('\r'));
+            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port()), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
+            let t = trace::parse(&out, &root());
+            if t.events.is_empty() {
+                println!("{out}\nno trace in the output");
+                exit(1);
+            }
+            let dir = root().join("target");
+            let chain = t.last("exited").or(t.events.len().checked_sub(1)).map(|end| t.chain(end)).unwrap_or_default();
+            std::fs::write(dir.join("trace.dot"), t.dot(&chain)).expect("write trace.dot");
+            std::fs::write(dir.join("trace-chain.dot"), t.chain_dot(&chain)).expect("write trace-chain.dot");
+            std::fs::write(dir.join("trace.json"), t.perfetto()).expect("write trace.json");
+            println!("{} events. Causal chain of the last reply:", t.events.len());
+            for &i in &chain {
+                println!("  {}", t.describe(&t.events[i]));
+            }
+            println!("wrote target/trace.dot (everything), target/trace-chain.dot (just the chain; dot -Tsvg ... > chain.svg) and target/trace.json (ui.perfetto.dev)");
+        }
         _ => {
-            eprintln!("usage: cargo xtask run|test|gdb [--smp N] [--release] [--args \"demo=...\"]");
+            eprintln!("usage: cargo xtask run|test|gdb|trace [--smp N] [--release] [--args \"demo=...\"]");
             exit(2);
         }
     }

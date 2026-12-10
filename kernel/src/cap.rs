@@ -63,6 +63,9 @@ pub struct ReplyCap {
     target: ActorId,
     badge: u64,
     node: *mut Node<Envelope>,
+    /// Trace seq of the last send this continuation travelled with: the
+    /// request a reply through it answers.
+    origin: u64,
 }
 
 // SAFETY: the node is owned exclusively by this capability until delivery.
@@ -83,7 +86,17 @@ impl ReplyCap {
         };
         // SAFETY: this hart owns its pool.
         let node = unsafe { sched::pools()[hart.id].alloc(notice) };
-        ReplyCap { target, badge, node }
+        ReplyCap { target, badge, node, origin: 0 }
+    }
+
+    /// Where the continuation leads.
+    pub fn target(&self) -> ActorId {
+        self.target
+    }
+
+    /// The continuation now travels with the send `seq`.
+    pub fn set_origin(&mut self, seq: u64) {
+        self.origin = seq;
     }
 
     /// Deliver the reply. Never allocates and never fails: if the asker has
@@ -96,7 +109,14 @@ impl ReplyCap {
     pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>, payload: Option<Box<[u8]>>) {
         let me = ManuallyDrop::new(self);
         let hart = sched::current();
-        let env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq() };
+        let mut env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq() };
+        if crate::trace::on(hart) {
+            let r = env.reply.as_ref().map(|r| r.target);
+            crate::trace::send(hart, env.trace_seq, me.target, r, env.msg.tag, env.msg.data[0], me.origin);
+        }
+        if let Some(r) = env.reply.as_mut() {
+            r.origin = env.trace_seq;
+        }
         // SAFETY: the node is ours and in no queue.
         unsafe { Node::replace(me.node, env) };
         actor::deliver_reserved(hart, me.target, me.node);
@@ -105,11 +125,13 @@ impl ReplyCap {
     /// Deliver `#broken(reason)` to the asker.
     pub fn break_with(self, reason: BrokenReason) {
         let me = ManuallyDrop::new(self);
+        let hart = sched::current();
         // SAFETY: the node is ours and holds the pre-filled notice.
         unsafe {
             Node::with_value(me.node, |v| {
                 if let Some(e) = v {
                     e.msg.data[0] = reason as u64;
+                    crate::trace::send(hart, e.trace_seq, me.target, None, e.msg.tag, reason as u64, me.origin);
                 }
             })
         };
@@ -141,7 +163,7 @@ impl ReplyCap {
 
 impl Drop for ReplyCap {
     fn drop(&mut self) {
-        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node };
+        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node, origin: self.origin };
         r.break_with(BrokenReason::Dropped);
     }
 }

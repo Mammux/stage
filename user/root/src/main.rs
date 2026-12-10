@@ -10,6 +10,7 @@ use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Messa
 use rt::println;
 
 mod boot;
+mod proxies;
 mod run;
 
 // The image header the kernel reads: handler entries by role, then state
@@ -20,7 +21,7 @@ core::arch::global_asm!(
     .balign 8
     .ascii "STAGEIMG"
     .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
-    .dword burner_main, producer_main, consumer_main, banker_main, 0, 0
+    .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, 0
     .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     .dword __image_end
 "#

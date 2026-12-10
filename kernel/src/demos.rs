@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -81,6 +81,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "shell" | "net" => shell_demo(cx, done, tb),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
+        "proxy" => proxy_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -444,7 +445,9 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         // disk, the DMA right and the block device's registers and line.
         let _ = t.insert(Cap::Actor { id: root, rights: abi::rights::ALL, badge: 0 });
         let _ = t.insert(Cap::Domain(dom.clone()));
-        // A network card adds its registers and line after those, and
+        // Milestone 8: the trace service.
+        let _ = t.insert(Cap::Actor { id: svc.trace.expect("trace service"), rights: abi::rights::ALL, badge: 0 });
+        // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
         if svc.blk.is_some() || svc.net.is_some() {
             let _ = t.insert(Cap::Dma);
@@ -456,6 +459,38 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     }
     let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices])).unwrap();
+}
+
+/// Milestone 8: monitor, intention and serializer proxies from `rt::proxy`
+/// (see user/root/src/proxies.rs), all in one user domain.
+fn proxy_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let dom = Domain::new().expect("out of memory");
+    let h = dom.load_image(USER_IMAGE).expect("bad user image");
+    let demo = user::spawn(&dom, h.entries[10] as usize, 0);
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("done") {
+            let d = env.msg.data;
+            let ok = d[0] == 1 && d[1] == 3 && d[2] == 1;
+            kprintln!(
+                "RESULT proxy: monitor observed {} of 3, intention rejected {}, serializer kept {} request(s) at the server at a time and answered in order: {}",
+                d[1], d[2], d[3], ok
+            );
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = dom.caps.lock();
+        for id in [svc.spawn, reporter, demo] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        let _ = t.insert(Cap::Domain(dom.clone()));
+    }
+    cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each

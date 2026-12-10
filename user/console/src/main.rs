@@ -40,6 +40,7 @@ fn console(_state: usize, d: &Delivery) {
         match d.tag {
             t if t == tag!("start") => {
                 UART = d.data[0] as usize;
+                rt::println!("console: driver started");
                 LINE = rt::keep(d.caps[0]).expect("line cap");
                 SUB = rt::keep(d.caps[1]).expect("subscriber cap");
                 rt::send(LINE, REPLY_NEW, &Message::with(tag!("subscribe"), [0])).expect("subscribe");

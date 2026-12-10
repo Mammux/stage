@@ -28,6 +28,7 @@ fn hello(_state: usize, d: &Delivery) {
     if d.tag != tag!("start") {
         return;
     }
+    rt::println!("hello: started");
     let console = d.caps[0];
     let mut o = Out { buf: [0; 256], len: 0 };
     let _ = write!(o, "hello: I was loaded from the disk image. The first primes:");

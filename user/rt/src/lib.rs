@@ -9,6 +9,8 @@
 
 pub use abi;
 
+pub mod proxy;
+
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;
 use core::fmt::{self, Write};
