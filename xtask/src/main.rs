@@ -10,6 +10,9 @@
 //!   and `target/trace.json` (Perfetto), and prints the causal chain that ends at the last reply.
 //! * `load [--conns N] [--requests M] [--size B] [--http PATH] ...` drives a
 //!   running guest's network services with many connections at once (`load.rs`).
+//! * `run --raw` puts the network card on a Unix socket instead of slirp,
+//!   and `rawload [--conns N] [--requests M] ...` speaks Ethernet frames to
+//!   it (`raw.rs`).
 
 use std::env;
 use std::path::PathBuf;
@@ -17,6 +20,7 @@ use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod load;
+mod raw;
 mod trace;
 
 const TARGET: &str = "riscv64gc-unknown-none-elf";
@@ -26,16 +30,18 @@ struct Opts {
     release: bool,
     args: String,
     input: Option<String>,
+    raw: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {
-    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None };
+    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--smp" => o.smp = it.next().and_then(|s| s.parse().ok()).expect("--smp N"),
             "--release" => o.release = true,
             "--args" => o.args = it.next().expect("--args \"...\""),
             "--input" => o.input = Some(it.next().expect("--input \"...\"")),
+            "--raw" => o.raw = true,
             other => {
                 eprintln!("unknown option {other}");
                 exit(2)
@@ -74,6 +80,12 @@ fn http_port(port: u16) -> u16 {
     port + 1
 }
 
+/// The Unix socket of the network card in raw-frame mode:
+/// `STAGE_RAW_SOCKET`, or `target/net.sock`.
+fn raw_socket() -> PathBuf {
+    env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
+}
+
 /// A port no one on the host is listening on, with the one after it free
 /// too (for the web server), for a test run.
 fn free_port() -> u16 {
@@ -86,7 +98,10 @@ fn free_port() -> u16 {
     5555
 }
 
-fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
+/// QEMU for `kernel`. The network card is on slirp with ports forwarded
+/// from `port`, or with `raw`, on that Unix socket (QEMU listens; frames
+/// go with a 4-byte length in front).
+fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
     c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
@@ -102,8 +117,14 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
         // guest's echo service on TCP and UDP port 7, and the next one to
         // the web server on TCP port 80.
         .args(["-netdev"])
-        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)))
+        .arg(match raw {
+            Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)),
+        })
         .args(["-device", "virtio-net-device,netdev=net0"]);
+    if let Some(p) = raw {
+        let _ = std::fs::remove_file(p);
+    }
     // STAGE_PCAP=file records the card's traffic for Wireshark or tcpdump.
     if let Ok(pcap) = env::var("STAGE_PCAP") {
         c.arg("-object").arg(format!("filter-dump,id=dump0,netdev=net0,file={pcap}"));
@@ -232,6 +253,31 @@ fn load_http(port: u16) -> String {
     out
 }
 
+/// The Unix socket of a raw-frame test run.
+fn raw_test_socket(port: u16) -> PathBuf {
+    root().join(format!("target/net-{port}.sock"))
+}
+
+/// Requests a second through raw frames at `-smp 1`, kept for the
+/// `-smp 4` run to compare with.
+static RAW_RATE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
+/// The web server through raw frames: 2,000 connections at once, 20
+/// requests each. The second run (`-smp 4`) reports its speed-up over the
+/// first (`-smp 1`).
+fn load_raw(port: u16) -> String {
+    let index = std::fs::read(root().join("www/index.html")).expect("www/index.html");
+    let r = raw::run(&raw::Spec::http(raw_test_socket(port), 2000, 20, "/", Some(index)));
+    let mut out = format!("\n{}", r.lines());
+    let rate = r.exchanges as f64 / r.elapsed.as_secs_f64().max(1e-6);
+    let mut first = RAW_RATE.lock().unwrap();
+    match *first {
+        Some(one) => out.push_str(&format!("host: raw scaling {:.2}x over the first run ({:.0}/s, now {:.0}/s)\n", rate / one, one, rate)),
+        None => *first = Some(rate),
+    }
+    out
+}
+
 fn http_input() -> Vec<u8> {
     b"netstat\rmem\rexit\r".to_vec()
 }
@@ -306,6 +352,15 @@ const TESTS: &[Test] = &[
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_http)),
     },
+    Test {
+        args: "demo=net load=raw",
+        secs: 300,
+        input: http_input,
+        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_raw)),
+    },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
@@ -315,17 +370,22 @@ fn main() {
     load::raise_fd_limit();
     match cmd.as_str() {
         "load" => exit(load::main(argv)),
+        "rawload" => exit(raw::main(argv)),
         "run" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port()));
-            let st = qemu(&k, o.smp, &o.args, net_port()).status().expect("run qemu");
+            let raw = o.raw.then(raw_socket);
+            match &raw {
+                Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
+                None => println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port())),
+            }
+            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref()).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let mut q = qemu(&k, o.smp, &o.args, net_port());
+            let mut q = qemu(&k, o.smp, &o.args, net_port(), None);
             q.args(["-s", "-S"]).stdin(Stdio::null());
             let mut child = q.spawn().expect("run qemu");
             let gdb = ["riscv64-unknown-elf-gdb", "gdb-multiarch"]
@@ -354,7 +414,13 @@ fn main() {
                     let t0 = Instant::now();
                     let port = free_port();
                     let net = t.net.map(|(pre, marker, f)| (port, pre, marker, f));
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    // A test whose arguments say `load=raw` gets the card on
+                    // a socket of its own (named after the port).
+                    let raw = args.contains("load=raw").then(|| raw_test_socket(port));
+                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref()), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    if let Some(p) = raw {
+                        let _ = std::fs::remove_file(p);
+                    }
                     let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
@@ -384,7 +450,7 @@ fn main() {
             let k = build_kernel(o.release);
             let input = o.input.unwrap_or_else(|| "run hello".into());
             let typed = format!("{}\rtrace dump\rexit\r", input.replace('\n', "\r").trim_end_matches('\r'));
-            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port()), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
+            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
             let t = trace::parse(&out, &root());
             if t.events.is_empty() {
                 println!("{out}\nno trace in the output");
