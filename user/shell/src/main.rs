@@ -35,6 +35,8 @@ struct Shell {
     crash_seen: u8,
     crash_ok: bool,
     exit_pending: bool,
+    spin_badge: u64,
+    spin_monitor: u64,
 }
 
 static mut SH: Shell = Shell {
@@ -49,6 +51,8 @@ static mut SH: Shell = Shell {
     crash_seen: 0,
     crash_ok: true,
     exit_pending: false,
+    spin_badge: 0,
+    spin_monitor: 0,
 };
 
 fn write(bytes: &[u8]) {
@@ -99,7 +103,13 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
     }
     sh.commands += 1;
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash, spin, exit"),
+        "spin" => {
+            let mut m = Message::with(tag!("actor"), [spinner_main as *const () as usize as u64, 0]);
+            m.caps[0] = DOMAIN;
+            sh.spin_badge = ask(SPAWN, &m);
+            say!("spin: starting a helper that never returns from its handler");
+        }
         "echo" => say!("{}", rest),
         "time" => {
             sh.time_badge = ask(TIMER, &Message::new(tag!("now")));
@@ -201,6 +211,18 @@ fn shell(_state: usize, d: &Delivery) {
             sh.crash_badge = ask(helper, &Message::new(tag!("crash")));
             let _ = rt::drop_cap(helper);
         }
+        t if t == tag!("actor") && d.badge == sh.spin_badge => {
+            let helper = rt::keep(d.caps[0]).expect("helper cap");
+            let mut m = Message::new(tag!("monitor"));
+            m.caps[0] = helper;
+            sh.spin_monitor = ask(SPAWN, &m);
+            let _ = rt::send(helper, NO_CAP, &Message::new(tag!("spin")));
+            let _ = rt::drop_cap(helper);
+        }
+        t if t == tag!("down") && d.badge == sh.spin_monitor => {
+            let overrun = d.data[0] == down::OVERRUN;
+            say!("spin: the kernel ended the helper after its time slice: #down({})", if overrun { "overrun" } else { "?" });
+        }
         t if t == tag!("broken") && d.badge == sh.crash_badge => {
             let holder_dead = d.data[0] == BrokenReason::HolderDead as u64;
             sh.crash_ok &= holder_dead;
@@ -226,3 +248,14 @@ fn helper(_state: usize, d: &Delivery) {
 
 rt::entry!(_start, shell);
 rt::entry!(helper_main, helper);
+
+/// The helper spawned by `spin`: never returns.
+fn spinner(_state: usize, d: &Delivery) {
+    if d.tag == tag!("spin") {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+rt::entry!(spinner_main, spinner);

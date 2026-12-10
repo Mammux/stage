@@ -17,8 +17,8 @@ were adopted. This repository follows the milestones in order.
 | 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
 | 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
 | 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
-| 5 | User mode and capabilities (5a paging, 5b user mode and capabilities, 5c spawn/memory actors, ELF loader and shell, 5d round-trip benchmark): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
-| 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
+| 5 | User mode and capabilities (5a paging, 5b user mode and capabilities, 5c spawn/memory actors, ELF loader and shell, 5d round-trip benchmark): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | done |
+| 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | done |
 | 7 | virtio-blk and a read-only file system | |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
 
@@ -32,6 +32,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
+| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
 | shell, typed `help`, `echo`, `time`, `crash`, `exit` into a user-mode shell behind a user-mode console driver | crash isolated, `#broken` and `#down` reported | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
@@ -122,7 +123,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=shell`, `demo=echo`,
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=shell`, `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
 Try `cargo xtask run --args demo=echo` and type; `q` ends it.
@@ -165,6 +166,37 @@ that it is ready, and every run fails if the trap handler ever allocated.
   `HolderDead` (the holder faulted while holding it), `Undeliverable` (the
   request was still queued when the receiver died). A fault kills only the
   faulting actor; its queued requests break, its domain stays.
+
+## Banker, overrun and flow control (milestone 6)
+
+* **Exact CPU charging**: each user handler is charged the `time` CSR
+  difference between its start and its end. Syscalls and the interrupts
+  taken while it ran are included, so finishing just before a tick avoids
+  nothing.
+* **Overrun**: a handler has a 20 ms slice (`abi::bank::SLICE_MS`). The
+  10 ms kernel tick traps into the kernel even while a handler runs in
+  U-mode. If the deadline has passed, the handler is ended and the actor
+  killed. Monitors get `#down(overrun)`, the banker gets `#fault(overrun)`,
+  and reply capabilities the actor held break. An endless loop costs its
+  hart 20–30 ms, no more.
+* **Budgets and the banker**: a domain can have a CPU budget, a page
+  budget (charged by the memory actor's `#alloc`) and a banker actor,
+  through spawn `#domain(cpu_ms, pages)` with the banker cap. When the CPU
+  budget runs out, the domain is suspended: the scheduler parks its actors
+  (they stay `Queued`, so no sender requeues them). The banker gets
+  `#exhausted(kind, used)` with the domain cap and answers through the
+  spawn actor with `#grant(ms)`, which resumes the parked actors, or
+  `#kill`, which kills every actor in the domain with `#down(killed)`.
+  Faults go to the banker as `#fault(kind, actor, addr)`. The banker in the
+  demo is a user actor, so policy lives in user space.
+* **`#writable`** (review E): a send with `WANT_WRITABLE` that fails with
+  `Full` registers a one-time waiter on the target, with a reserved
+  envelope. When the target's mailbox drops to half its bound, the waiter
+  gets `#writable(slot)`. `rt::send_or_wait` sets the flag. Spawn
+  `#actor(entry, state, bound)` gives an actor a smaller mailbox bound.
+* Not done: charging envelopes in flight and cap-table growth to the
+  sender's domain (only CPU and pages are budgeted), `#suspend` from the
+  banker, and resumable preemption.
 
 ## Round trips and direct handoff (milestone 5d)
 
@@ -210,7 +242,7 @@ the hart already runs that table with a current ASID.
   console driver's domain and wires driver and shell together. The kernel
   console actor is not started in this mode.
 * **The shell** reads `#byte`s from the user-mode console driver and writes
-  through it. `crash` spawns a helper in the shell's domain, monitors it and
+  through it. `spin` starts a helper that never returns; the kernel ends it after its slice and the shell keeps answering. `crash` spawns a helper in the shell's domain, monitors it and
   asks it to fault: the shell gets `#broken(HolderDead)` and
   `#down(faulted)` and keeps running.
 

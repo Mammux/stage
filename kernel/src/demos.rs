@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo` and `shell` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -80,6 +80,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "user" => user_demo(cx, done),
         "shell" => shell_demo(cx, done, tb),
         "bench" => bench_demo(cx, done, tb),
+        "banker" => banker_demo(cx, done, tb),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -441,6 +442,135 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
     }
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb])).unwrap();
+}
+
+/// Milestone 6: the banker, overrun and `#writable`, in three parts, each
+/// with user actors from the root image and a user-mode banker.
+///
+/// 1. Overrun: a spinner loops forever in its handler. The kernel ends it
+///    after its 20 ms slice: `#down(overrun)` to a monitor, `#fault` to the
+///    banker. A ping sent to a server in another domain right after the
+///    spin still gets answered, and quickly.
+/// 2. Budget: a burner in a domain with 30 ms of CPU keeps itself busy with
+///    short handlers. Each time the budget runs out the domain is suspended
+///    and the banker gets `#exhausted`; it grants 30 ms twice, then kills
+///    the domain.
+/// 3. Flow control: a producer sends 2000 messages to a slow consumer with
+///    a mailbox bound of 16, using WANT_WRITABLE. Every Full is followed by
+///    exactly one `#writable` and no retries; the consumer gets all 2000.
+fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::{Cap, ReplyCap};
+    use crate::domain::Domain;
+    use crate::services::budget;
+    use crate::user;
+    const STORM: u64 = 2000;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let image = |d: &alloc::sync::Arc<Domain>| d.load_image(USER_IMAGE).expect("bad user image");
+    let actor_cap = |id| Cap::Actor { id, rights: abi::rights::ALL, badge: 0 };
+    let new_domain = || Domain::new().expect("out of memory");
+
+    // The banker, in a domain of its own.
+    let k = new_domain();
+    let h = image(&k);
+    let e = |i: usize| h.entries[i] as usize;
+    let banker = user::spawn(&k, e(9), 0);
+    // Part 1: spinner in S, a pong server in Q.
+    let s = new_domain();
+    image(&s);
+    budget(&s, 0, 0, &Some(actor_cap(banker)));
+    let spinner = user::spawn(&s, e(5), 0);
+    let q = new_domain();
+    image(&q);
+    let pong = user::spawn(&q, e(4), 0);
+    // Part 2: burner in B with 30 ms of CPU.
+    let b = new_domain();
+    image(&b);
+    budget(&b, 30, 0, &Some(actor_cap(banker)));
+    let burner = user::spawn(&b, e(6), 0);
+    let _ = b.caps.lock().insert(actor_cap(burner));
+    // Part 3: consumer (bound 16) in C, producer in P.
+    let c = new_domain();
+    image(&c);
+    let consumer = user::spawn_bounded(&c, e(8), 0, 16);
+    let p = new_domain();
+    image(&p);
+    let producer = user::spawn(&p, e(7), 0);
+
+    let mut phase = 0u32;
+    let mut t_spin = 0u64;
+    let mut pong_ms = None;
+    let mut down = [0u64; 2];
+    let mut saw = [0u64; 5]; // by event: exhausted, fault, granted, killed
+    let mut fault_kind = 0;
+    let mut ok = true;
+    let ms = move |ticks: u64| ticks * 1000 / tb;
+    let reporter = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        let d = env.msg.data;
+        match env.msg.tag {
+            t if t == tag!("start") => {
+                kprintln!("banker: part 1, an actor that never returns from its handler");
+                actor::monitor(spinner, ReplyCap::new(me, 1));
+                cx.send(spinner, None, Message::new(tag!("spin"))).unwrap();
+                t_spin = arch::time();
+                cx.send(pong, Some(me), Message::new(tag!("ping"))).unwrap();
+                phase = 1;
+            }
+            t if t == tag!("pong") => pong_ms = Some(ms(arch::time() - t_spin)),
+            t if t == tag!("down") => down[(env.badge - 1) as usize] = d[0],
+            t if t == tag!("saw") => {
+                saw[d[0] as usize] += 1;
+                if d[0] == 2 {
+                    fault_kind = d[1];
+                }
+            }
+            t if t == tag!("done") && phase == 3 => {
+                let (sent, fulls, writables, consumed) = (d[0], d[1], d[2], d[3]);
+                let good = sent == STORM && consumed == STORM && fulls > 0 && fulls == writables;
+                kprintln!(
+                    "RESULT banker: flow control: {sent} sent, {consumed} consumed, {fulls} Full -> {writables} #writable, no retries: {good}"
+                );
+                ok &= good;
+                kprintln!("RESULT banker: all three parts pass: {ok}");
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                phase = 4;
+                return;
+            }
+            _ => {}
+        }
+        if phase == 1 && down[0] != 0 && pong_ms.is_some() && saw[2] > 0 {
+            let good = down[0] == abi::down::OVERRUN && fault_kind == abi::bank::OVERRUN && pong_ms.unwrap() < 200;
+            kprintln!(
+                "RESULT banker: overrun: spinner ended with #down({}), banker got #fault({}), another domain answered a ping after {} ms: {good}",
+                if down[0] == abi::down::OVERRUN { "overrun" } else { "?" },
+                if fault_kind == abi::bank::OVERRUN { "overrun" } else { "?" },
+                pong_ms.unwrap()
+            );
+            ok &= good;
+            kprintln!("banker: part 2, a domain with 30 ms of CPU and a banker that grants twice");
+            actor::monitor(burner, ReplyCap::new(me, 2));
+            cx.send(burner, None, Message::with(tag!("burn"), [tb / 1000])).unwrap();
+            phase = 2;
+        } else if phase == 2 && down[1] != 0 {
+            let used = ms(b.cpu_used.load(core::sync::atomic::Ordering::Relaxed));
+            let good = down[1] == abi::down::KILLED && saw[1] == 3 && saw[3] == 2 && saw[4] == 1 && used >= 90;
+            kprintln!(
+                "RESULT banker: budget: {} #exhausted, {} grants, {} kill; burner used {used} ms of CPU and ended with #down(killed): {good}",
+                saw[1], saw[3], saw[4]
+            );
+            ok &= good;
+            kprintln!("banker: part 3, {STORM} messages to a consumer with a mailbox bound of 16");
+            cx.send(producer, None, Message::with(tag!("start"), [STORM, tb / 10_000])).unwrap();
+            phase = 3;
+        }
+    });
+    let _ = k.caps.lock().insert(actor_cap(reporter));
+    let _ = k.caps.lock().insert(actor_cap(svc.spawn));
+    let _ = p.caps.lock().insert(actor_cap(consumer));
+    let _ = p.caps.lock().insert(actor_cap(reporter));
+    cx.send(banker, None, Message::with(tag!("config"), [30, 2])).unwrap();
+    cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 5d: ask round trips between user actors, in one domain and

@@ -12,6 +12,10 @@
 //! range of the MMIO cap in caps[1]; `#sync` just replies, to tell a sender
 //! that everything it sent before has been done.
 //!
+//! Banker (milestone 6): `#domain(cpu_ms, pages)` may carry a banker actor
+//! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
+//! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
+//!
 //! Every request with a continuation gets `#ok`, the requested reply, or
 //! `#error(code)`.
 
@@ -42,12 +46,30 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let d = env.msg.data;
         let res = match env.msg.tag {
             t if t == tag!("domain") => match Domain::new() {
-                Ok(dom) => Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom)))),
+                Ok(dom) => {
+                    budget(&dom, d[0], d[1], &env.caps[0]);
+                    Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom))))
+                }
                 Err(_) => Err(Error::Full),
+            },
+            t if t == tag!("grant") => match &env.caps[0] {
+                Some(Cap::Domain(dom)) => {
+                    dom.grant(crate::timer::ms_to_ticks(d[0]));
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("kill") => match &env.caps[0] {
+                Some(Cap::Domain(dom)) => {
+                    dom.kill_all();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
             },
             t if t == tag!("actor") => match env.caps[0].take() {
                 Some(Cap::Domain(dom)) => {
-                    let id = user::spawn(&dom, d[0] as usize, d[1] as usize);
+                    let bound = if d[2] == 0 { actor::MAILBOX_CAPACITY } else { d[2] as usize };
+                    let id = user::spawn_bounded(&dom, d[0] as usize, d[1] as usize, bound);
                     let cap = Cap::Actor { id, rights: rights::SEND | rights::GRANT | rights::KILL, badge: 0 };
                     Ok((Message::new(tag!("actor")), Some(cap)))
                 }
@@ -70,6 +92,21 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             _ => Err(Error::BadCap),
         };
         answer(reply, res);
+    }
+}
+
+/// Set a new domain's budgets: `cpu_ms` of CPU time and `pages` pages (0
+/// means unlimited), with `banker` (an actor capability) told when either
+/// runs out.
+pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, banker: &Option<Cap>) {
+    if let Some(Cap::Actor { id, .. }) = banker {
+        *dom.banker.lock() = Some(*id);
+    }
+    if cpu_ms != 0 {
+        dom.cpu_left.store(crate::timer::ms_to_ticks(cpu_ms) as i64, core::sync::atomic::Ordering::SeqCst);
+    }
+    if pages != 0 {
+        dom.pages_left.store(pages as i64, core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -102,6 +139,8 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let flags = page_flags(d[2]);
                 if va % PAGE_SIZE != 0 || flags == 0 {
                     Err(Error::BadAddr)
+                } else if !dom.charge_pages(d[1]) {
+                    Err(Error::Full)
                 } else {
                     (0..d[1] as usize)
                         .try_for_each(|i| dom.alloc_page(va + i * PAGE_SIZE, flags))

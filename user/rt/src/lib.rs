@@ -47,6 +47,27 @@ pub fn send(target: CapSlot, reply: CapSlot, m: &Message) -> Result<u64, Error> 
     result(a0).map(|_| a1)
 }
 
+/// `send` asking for a one-time `#writable(target slot)` if it fails with
+/// `Full`. The notice arrives when the receiver's mailbox is half empty
+/// again, so the sender waits for it instead of retrying.
+pub fn send_or_wait(target: CapSlot, reply: CapSlot, m: &Message) -> Result<u64, Error> {
+    let (a0, a1) = send_call(syscall::SEND | syscall::WANT_WRITABLE, target, reply, m, &[]);
+    result(a0).map(|_| a1)
+}
+
+/// The `time` CSR (timer ticks since boot).
+pub fn time() -> u64 {
+    let t: u64;
+    unsafe { asm!("rdtime {}", out(reg) t, options(nomem, nostack)) };
+    t
+}
+
+/// Busy-wait for `ticks` timer ticks.
+pub fn spin(ticks: u64) {
+    let end = time() + ticks;
+    while time() < end {}
+}
+
 /// `send` with a payload of up to `abi::PAYLOAD_MAX` bytes, copied by the
 /// kernel and handed to the receiver in its receive page.
 pub fn send_buf(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Result<u64, Error> {

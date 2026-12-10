@@ -10,7 +10,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 
 use abi::layout::{IMAGE_BASE, RECV_BASE, STACK_BASE, STACK_SIZE, STACK_STRIDE};
 use abi::{Delivery, ImageHeader, IMAGE_MAGIC};
@@ -19,6 +19,8 @@ use spin::Mutex;
 use crate::cap::CapTable;
 use crate::mem::paging::{AddressSpace, MapError, PTE_R, PTE_U, PTE_V, PTE_W, PTE_X, USER_BOTTOM, USER_TOP};
 use crate::mem::{frame, phys_to_virt, PAGE_SIZE};
+use crate::actor::{self, ActorId};
+use crate::cap::Cap;
 use crate::sched;
 
 pub struct Domain {
@@ -29,6 +31,20 @@ pub struct Domain {
     recv: Vec<usize>,
     /// Every frame mapped into the domain; freed with it.
     frames: Mutex<Vec<usize>>,
+
+    // The banker's view (milestone 6).
+    /// Actor told about `#exhausted` and `#fault`; none means unlimited.
+    pub banker: Mutex<Option<ActorId>>,
+    /// CPU time left in timer ticks (`i64::MAX`: unlimited) and used so far.
+    pub cpu_left: AtomicI64,
+    pub cpu_used: AtomicU64,
+    /// Pages the memory actor may still map (`i64::MAX`: unlimited).
+    pub pages_left: AtomicI64,
+    /// Out of CPU: the domain's actors are parked instead of run.
+    pub suspended: AtomicBool,
+    parked: Mutex<Vec<ActorId>>,
+    /// Actors created in the domain (for `#kill`).
+    pub actors: Mutex<Vec<ActorId>>,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -45,6 +61,13 @@ impl Domain {
             caps: Mutex::new(CapTable::new()),
             recv: Vec::new(),
             frames: Mutex::new(Vec::new()),
+            banker: Mutex::new(None),
+            cpu_left: AtomicI64::new(i64::MAX),
+            cpu_used: AtomicU64::new(0),
+            pages_left: AtomicI64::new(i64::MAX),
+            suspended: AtomicBool::new(false),
+            parked: Mutex::new(Vec::new()),
+            actors: Mutex::new(Vec::new()),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -191,6 +214,98 @@ impl Domain {
             done += n;
         }
         Ok(())
+    }
+}
+
+/// The banker side of a domain (milestone 6).
+impl Domain {
+    /// Debit `ticks` of CPU time. When the budget runs out, the domain is
+    /// suspended and its banker gets `#exhausted(CPU, used_ticks)`.
+    pub fn charge_cpu(self: &Arc<Self>, ticks: u64) {
+        let used = self.cpu_used.fetch_add(ticks, Relaxed) + ticks;
+        if self.cpu_left.load(Relaxed) == i64::MAX {
+            return;
+        }
+        let left = self.cpu_left.fetch_sub(ticks as i64, SeqCst) - ticks as i64;
+        if left <= 0 && !self.suspended.swap(true, SeqCst) {
+            self.tell_banker(abi::tag!("exhausted"), [abi::bank::CPU, used, 0], true);
+        }
+    }
+
+    /// Take `n` pages from the page budget; false (and `#exhausted(PAGES)`)
+    /// if there are not enough.
+    pub fn charge_pages(self: &Arc<Self>, n: u64) -> bool {
+        if self.pages_left.load(Relaxed) == i64::MAX {
+            return true;
+        }
+        if self.pages_left.fetch_sub(n as i64, SeqCst) - (n as i64) < 0 {
+            self.pages_left.fetch_add(n as i64, SeqCst);
+            self.tell_banker(abi::tag!("exhausted"), [abi::bank::PAGES, n, 0], true);
+            return false;
+        }
+        true
+    }
+
+    /// An actor of this domain was ended: `#fault(kind, actor, addr)`.
+    pub fn fault(self: &Arc<Self>, kind: u64, actor: ActorId, addr: u64) {
+        self.tell_banker(abi::tag!("fault"), [kind, actor.index as u64, addr], false);
+    }
+
+    fn tell_banker(self: &Arc<Self>, tag: u64, data: [u64; 3], with_domain: bool) {
+        let Some(b) = *self.banker.lock() else { return };
+        let hart = sched::current();
+        let mut env = actor::envelope(hart, abi::Message::with(tag, data), None);
+        if with_domain {
+            env.caps[0] = Some(Cap::Domain(self.clone()));
+        }
+        // A banker whose mailbox is full misses the notice; the domain stays
+        // suspended until it acts.
+        let _ = actor::send(hart, b, env);
+    }
+
+    /// `#grant(ticks)` from the banker: add CPU time; if the budget is
+    /// positive again, resume the parked actors.
+    pub fn grant(&self, ticks: u64) {
+        if self.cpu_left.load(Relaxed) != i64::MAX {
+            self.cpu_left.fetch_add(ticks as i64, SeqCst);
+        }
+        if self.cpu_left.load(SeqCst) > 0 {
+            let parked = {
+                let mut p = self.parked.lock();
+                self.suspended.store(false, SeqCst);
+                core::mem::take(&mut *p)
+            };
+            let hart = sched::current();
+            for id in parked {
+                sched::enqueue(hart, id, sched::Place::Back);
+            }
+        }
+    }
+
+    /// Called by the scheduler for an actor of this domain that it holds in
+    /// Running. If the domain is suspended, the actor is parked (it stays
+    /// Queued, so senders do not queue it again) and true is returned.
+    pub fn park(&self, a: &actor::Actor) -> bool {
+        if !self.suspended.load(SeqCst) {
+            return false;
+        }
+        let mut p = self.parked.lock();
+        if !self.suspended.load(SeqCst) {
+            return false;
+        }
+        a.status.store(actor::Status::Queued as u8, SeqCst);
+        p.push(a.id);
+        true
+    }
+
+    /// `#kill` from the banker: end every actor of the domain.
+    pub fn kill_all(&self) {
+        let ids = core::mem::take(&mut *self.actors.lock());
+        for id in ids {
+            actor::kill(id, abi::down::KILLED);
+        }
+        // Parked actors are dead now; drop them from the list.
+        self.parked.lock().clear();
     }
 }
 

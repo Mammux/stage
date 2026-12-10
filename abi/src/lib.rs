@@ -130,6 +130,27 @@ pub mod down {
     pub const STOPPED: u64 = 1;
     /// Faulted (bad address, illegal instruction, ...).
     pub const FAULTED: u64 = 2;
+    /// Its handler ran past the time slice and was ended.
+    pub const OVERRUN: u64 = 3;
+    /// Its domain was killed by its banker.
+    pub const KILLED: u64 = 4;
+}
+
+/// What a domain's banker hears about (milestone 6).
+///
+/// `#exhausted(kind, used)` with the domain capability in the receive
+/// window: the domain's actors are not scheduled until the banker sends the
+/// spawn actor `#grant(amount)` or `#kill` with that capability.
+/// `#fault(kind, actor, addr)`: an actor of the domain was ended.
+pub mod bank {
+    /// `#exhausted` kinds.
+    pub const CPU: u64 = 1;
+    pub const PAGES: u64 = 2;
+    /// `#fault` kinds.
+    pub const FAULT: u64 = 1;
+    pub const OVERRUN: u64 = 2;
+    /// The time slice of one handler.
+    pub const SLICE_MS: u64 = 20;
 }
 
 /// Page rights for the memory actor's `#alloc` (data word 2).
@@ -212,9 +233,9 @@ pub const ARCHIVE_MAGIC: u64 = u64::from_le_bytes(*b"STAGEARC");
 pub struct ImageHeader {
     pub magic: u64,
     /// Handler entry points, by role (0 = unused).
-    pub entries: [u64; 6],
+    pub entries: [u64; 12],
     /// State pointers for those actors.
-    pub states: [u64; 6],
+    pub states: [u64; 12],
     /// End of the image's memory (bss included), as an address.
     pub end: u64,
 }
