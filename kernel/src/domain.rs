@@ -301,6 +301,18 @@ impl Domain {
         true
     }
 
+    /// Break the reply capabilities that the dead actor `a` kept in this
+    /// domain's table: their askers get `#broken(HolderDead)` instead of
+    /// waiting forever (design review 2, change H).
+    pub fn break_kept(&self, a: ActorId) {
+        let kept = self.caps.lock().take_where(|c| matches!(c, Cap::Reply(r) if r.holder() == Some(a)));
+        for c in kept {
+            if let Cap::Reply(r) = c {
+                r.break_with(abi::BrokenReason::HolderDead);
+            }
+        }
+    }
+
     /// `#kill` from the banker: end every actor of the domain.
     pub fn kill_all(&self) {
         let ids = core::mem::take(&mut *self.actors.lock());

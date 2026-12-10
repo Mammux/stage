@@ -35,6 +35,8 @@ const VICTIM: CapSlot = CapSlot(3);
 const ECHO: CapSlot = CapSlot(4);
 /// The root actor itself (to try forging a reply to its own ask).
 const SELF: CapSlot = CapSlot(5);
+/// A second victim: it keeps a reply capability, then faults.
+const HOLDER: CapSlot = CapSlot(6);
 
 static mut STEP: u64 = 0;
 static mut EXPECT: u64 = 0;
@@ -127,6 +129,14 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
             let dead = rt::send(VICTIM, NO_CAP, &Message::new(tag!("crash"))) == Err(Error::Dead);
             check(dead, "the faulted actor is Dead")?;
             check(unsafe { FORGED_SEEN }, "a message with a pending ask's badge arrives as a request, not as the reply")?;
+            // The holder keeps our reply capability in its table, then
+            // faults in a later handler.
+            ask(HOLDER, &Message::new(tag!("hold")))?;
+            rt::send(HOLDER, NO_CAP, &Message::new(tag!("crash"))).map_err(|_| ())?;
+            Ok(())
+        }
+        6 if matches(tag!("broken")) => {
+            check(d.data[0] == BrokenReason::HolderDead as u64, "a kept reply cap breaks with #broken(HolderDead) when its holder dies")?;
             report(true, step);
             Ok(())
         }
@@ -171,7 +181,10 @@ fn echo(_state: usize, d: &Delivery) {
 
 /// Loaded into a separate domain. `#crash` touches an unmapped address.
 fn victim(_state: usize, d: &Delivery) {
-    if d.tag == tag!("crash") {
+    if d.tag == tag!("hold") {
+        // Keep the continuation in the domain's table and never answer.
+        let _ = rt::keep(d.reply);
+    } else if d.tag == tag!("crash") {
         println!("victim: touching an unmapped address");
         rt::crash();
     }

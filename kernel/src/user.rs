@@ -445,7 +445,10 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
 /// `keep(window slot)`: move a received capability into the cap table.
 fn sys_keep(u: &mut UserCtx, dom: &Domain, s: CapSlot) -> Result<CapSlot, Error> {
     window_index(s).ok_or(Error::BadCap)?;
-    let cap = u.take(dom, s).ok_or(Error::BadCap)?;
+    let mut cap = u.take(dom, s).ok_or(Error::BadCap)?;
+    if let Cap::Reply(r) = &mut cap {
+        r.set_holder(u.me);
+    }
     let res = dom.caps.lock().insert(cap);
     res.map_err(|cap| {
         u.restore(dom, s, cap);

@@ -87,6 +87,10 @@ pub struct ReplyCap {
     /// Trace seq of the last send this continuation travelled with: the
     /// request a reply through it answers.
     origin: u64,
+    /// The actor that moved it into its domain's table with `keep`. When
+    /// that actor dies, the kernel breaks it with `HolderDead` (design
+    /// review 2, change H), even though the domain lives on.
+    holder: Option<ActorId>,
 }
 
 // SAFETY: the node is owned exclusively by this capability until delivery.
@@ -108,7 +112,16 @@ impl ReplyCap {
         };
         // SAFETY: this hart owns its pool.
         let node = unsafe { sched::pools()[hart.id].alloc(notice) };
-        ReplyCap { target, badge, node, origin: 0 }
+        ReplyCap { target, badge, node, origin: 0, holder: None }
+    }
+
+    /// Record the actor that keeps this continuation in its table.
+    pub fn set_holder(&mut self, a: ActorId) {
+        self.holder = Some(a);
+    }
+
+    pub fn holder(&self) -> Option<ActorId> {
+        self.holder
     }
 
     /// Where the continuation leads.
@@ -185,7 +198,7 @@ impl ReplyCap {
 
 impl Drop for ReplyCap {
     fn drop(&mut self) {
-        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node, origin: self.origin };
+        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node, origin: self.origin, holder: None };
         r.break_with(BrokenReason::Dropped);
     }
 }
@@ -221,6 +234,18 @@ impl CapTable {
         let c = self.slots.get_mut(s.0 as usize)?.take()?;
         self.free.push(s.0);
         Some(c)
+    }
+
+    /// Take out every capability for which `f` is true.
+    pub fn take_where(&mut self, mut f: impl FnMut(&Cap) -> bool) -> Vec<Cap> {
+        let mut out = Vec::new();
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if s.as_ref().is_some_and(&mut f) {
+                out.push(s.take().unwrap());
+                self.free.push(i as u32);
+            }
+        }
+        out
     }
 
     /// Put a capability back into the slot it was just taken from.

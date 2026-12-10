@@ -276,6 +276,10 @@ pub fn kill(id: ActorId, reason: u64) {
             for m in monitors {
                 m.send(Message::with(abi::tag!("down"), [reason]), [None, None]);
             }
+            // Continuations it kept in its domain's table break now.
+            if let Some(d) = &a.domain {
+                d.break_kept(id);
+            }
             if s != Status::Running as u8 {
                 drain(sched::current(), a);
             }

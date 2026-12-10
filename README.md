@@ -35,7 +35,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
-| user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
+| user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
 | banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
@@ -80,8 +80,8 @@ built one pull request at a time, in this order:
 | Step | Change | State |
 |------|--------|-------|
 | 1 | I: replies marked by the kernel, rights on every capability kind, attenuated boot capabilities | done |
-| 2 | H part 1: kept reply capabilities break when their holder dies | next |
-| 3 | G: kernel-memory quota per domain | |
+| 2 | H part 1: kept reply capabilities break when their holder dies | done |
+| 3 | G: kernel-memory quota per domain | next |
 | 4 | J: `rt` executor, `ask`, named capabilities | |
 | 5 | H parts 2–3: domain teardown and actor reclamation | |
 | 6 | K: buffer capabilities for bulk data | |
@@ -105,6 +105,15 @@ built one pull request at a time, in this order:
   client needs (`only`). The shell holds its own domain with SPAWN only, so
   it cannot map memory or raise its budget, and checks that it cannot mint a
   TCP connection's badge from its capability to the stack.
+
+**Step 2 (change H, part 1).** A reply capability moved into a domain's
+table with `keep` remembers the actor that kept it. When that actor dies
+(fault, overrun, `#stop` or `#kill`), the kernel takes every such
+capability out of the table and breaks it with `#broken(HolderDead)`, even
+though the domain lives on. Before this, a driver that crashed with
+requests in flight (blk keeps one continuation per read) left its callers
+waiting forever. The user demo checks it with a second victim that keeps
+the root actor's continuation and then faults.
 
 ## Layout
 

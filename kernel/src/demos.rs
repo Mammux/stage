@@ -696,11 +696,14 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     let root = user::spawn(&root_dom, h.entries[0] as usize, h.states[0] as usize);
     let victim = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
     let echo = user::spawn(&root_dom, h.entries[2] as usize, h.states[2] as usize);
+    // A second victim that keeps a reply capability, then faults (design
+    // review 2, change H): the kept capability must break.
+    let holder = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
     let blackhole = cx.spawn(|_, _| {});
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let ok = env.msg.data[0] == 1;
-            let victim_dead = actor::get(victim).is_err();
+            let victim_dead = actor::get(victim).is_err() && actor::get(holder).is_err();
             let root_alive = actor::get(root).is_ok() && actor::get(echo).is_ok();
             kprintln!(
                 "RESULT user: root actor passed all {} steps in U-mode: {}; faulting victim killed: {}, root domain unharmed: {}",
@@ -711,7 +714,7 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     });
     {
         let mut t = root_dom.caps.lock();
-        for id in [svc.timer, reporter, blackhole, victim, echo, root] {
+        for id in [svc.timer, reporter, blackhole, victim, echo, root, holder] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
     }
