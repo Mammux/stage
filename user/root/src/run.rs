@@ -106,7 +106,7 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
         }
         _ => {}
     }
-    if r.phase == Phase::Idle || d.badge != r.expect {
+    if r.phase == Phase::Idle || !d.is_reply(r.expect) {
         return;
     }
     if d.tag == tag!("error") {
@@ -165,7 +165,8 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             };
             println!("root: run {}: {} bytes from disk, started at entry {:#x}", name(r), r.size, r.entry);
             let mut m = Message::new(tag!("start"));
-            m.caps[0] = console;
+            // A SEND-only console capability of its own (it moves).
+            m.caps[0] = crate::boot::client(console, 10);
             // The shell's continuation goes to the program.
             if rt::send(actor, r.cont, &m).is_err() {
                 fail(r, "start");

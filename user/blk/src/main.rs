@@ -249,7 +249,7 @@ fn blk(_state: usize, d: &Delivery) {
             }
         }
         t if t == tag!("phys") => {
-            let Some(i) = b.phys_badges.iter().position(|&x| x == d.badge && x != 0) else {
+            let Some(i) = b.phys_badges.iter().position(|&x| d.is_reply(x) && x != 0) else {
                 return;
             };
             b.phys[i] = d.data[0];
@@ -270,7 +270,7 @@ fn blk(_state: usize, d: &Delivery) {
             };
             let _ = rt::send(b.init, NO_CAP, &reply);
         }
-        t if t == tag!("error") && b.phys_badges.contains(&d.badge) => {
+        t if t == tag!("error") && b.phys_badges.iter().any(|&x| d.is_reply(x)) => {
             rt::println!("blk: #phys failed");
             let _ = rt::send(b.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }

@@ -33,9 +33,13 @@ const REPORT: CapSlot = CapSlot(1);
 const BLACKHOLE: CapSlot = CapSlot(2);
 const VICTIM: CapSlot = CapSlot(3);
 const ECHO: CapSlot = CapSlot(4);
+/// The root actor itself (to try forging a reply to its own ask).
+const SELF: CapSlot = CapSlot(5);
 
 static mut STEP: u64 = 0;
 static mut EXPECT: u64 = 0;
+/// Set when the forged `#now` arrives marked as a request.
+static mut FORGED_SEEN: bool = false;
 
 fn report(ok: bool, step: u64) {
     let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, step]));
@@ -81,15 +85,23 @@ fn start() -> Result<(), ()> {
     check(rt::mint(m, 0, rights::SEND | rights::GRANT) == Err(Error::BadCap), "minting more rights gives BadCap")?;
     let mut g = Message::new(tag!("x"));
     g.caps[0] = m;
-    check(rt::send(REPORT, NO_CAP, &g) == Err(Error::BadCap), "transfer without GRANT gives BadCap")?;
+    check(rt::send(REPORT, NO_CAP, &g).is_ok(), "a cap without GRANT can be handed over")?;
+    check(rt::drop_cap(m) == Err(Error::BadCap), "handing over a cap without GRANT moves it: the slot is empty")?;
+    let m = rt::mint(REPORT, 9, rights::SEND).map_err(|_| ())?;
     check(rt::drop_cap(m).is_ok() && rt::drop_cap(m) == Err(Error::BadCap), "drop, then the slot is empty")?;
 
-    ask(TIMER, &Message::new(tag!("now")))
+    ask(TIMER, &Message::new(tag!("now")))?;
+    // Try to forge the timer's answer: a capability to ourselves minted
+    // with the pending ask's badge. The kernel marks it as a request, so
+    // it can never be taken for the reply (design review 2, change I).
+    let forged = rt::mint(SELF, unsafe { EXPECT }, rights::SEND).map_err(|_| ())?;
+    rt::send(forged, NO_CAP, &Message::with(tag!("now"), [0xbad])).map_err(|_| ())?;
+    Ok(())
 }
 
 fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
     let expect = unsafe { EXPECT };
-    let matches = |t: u64| d.tag == t && d.badge == expect;
+    let matches = |t: u64| d.tag == t && d.is_reply(expect);
     match step {
         0 if d.tag == tag!("start") => start(),
         1 if matches(tag!("now")) => {
@@ -114,6 +126,7 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
             check(d.data[0] == BrokenReason::HolderDead as u64, "server fault gives #broken(HolderDead)")?;
             let dead = rt::send(VICTIM, NO_CAP, &Message::new(tag!("crash"))) == Err(Error::Dead);
             check(dead, "the faulted actor is Dead")?;
+            check(unsafe { FORGED_SEEN }, "a message with a pending ask's badge arrives as a request, not as the reply")?;
             report(true, step);
             Ok(())
         }
@@ -127,6 +140,11 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
 fn root(_state: usize, d: &Delivery) {
     if d.tag == tag!("boot") || boot::active() {
         return boot::handle(d);
+    }
+    if d.tag == tag!("now") && d.data[0] == 0xbad {
+        // The forgery: same tag and badge as the reply we wait for.
+        unsafe { FORGED_SEEN = d.is_request() && d.badge != 0 };
+        return;
     }
     let step = unsafe { STEP };
     match advance(step, d) {

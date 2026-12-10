@@ -30,9 +30,10 @@ pub const MAX_SLOTS: usize = 4096;
 pub enum Cap {
     Actor { id: ActorId, rights: u8, badge: u64 },
     Reply(ReplyCap),
-    /// A protection domain: lets the spawn and memory actors create actors
-    /// in it and map memory into it.
-    Domain(Arc<Domain>),
+    /// A protection domain, with rights (`abi::rights` SPAWN, MAP, BANK and
+    /// GRANT) that say what the holder may ask the spawn and memory actors
+    /// to do with it.
+    Domain(Arc<Domain>, u8),
     /// One device's register range (physical base and length).
     Mmio {
         base: usize,
@@ -40,19 +41,39 @@ pub enum Cap {
     },
     /// The right to learn physical addresses for DMA (memory `#phys`).
     /// QEMU's virt machine has no IOMMU, so a holder can reach any memory
-    /// through its device: only trusted driver domains get it.
-    Dma,
+    /// through its device: only trusted driver domains get it. Its rights
+    /// word holds GRANT or nothing: drivers get it without GRANT.
+    Dma(u8),
 }
 
 impl Cap {
-    /// A copy of the capability, if it may be transferred. Reply
-    /// capabilities are never copied (they move).
+    /// A copy of the capability, if it may be passed on by copying: actor,
+    /// domain and DMA capabilities with GRANT. Everything else moves (see
+    /// `moves`).
     pub fn grant(&self) -> Option<Cap> {
         match self {
             &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
-            Cap::Domain(d) => Some(Cap::Domain(d.clone())),
-            &Cap::Mmio { base, len } => Some(Cap::Mmio { base, len }),
-            Cap::Dma => Some(Cap::Dma),
+            Cap::Domain(d, r) if r & rights::GRANT != 0 => Some(Cap::Domain(d.clone(), *r)),
+            &Cap::Dma(r) if r & rights::GRANT != 0 => Some(Cap::Dma(r)),
+            _ => None,
+        }
+    }
+
+    /// Capabilities that leave the sender's table when sent: one-shot
+    /// continuations, device registers (one device, one driver), and any
+    /// capability without GRANT. GRANT is the right to copy; without it a
+    /// capability can still be handed over, but never duplicated, so a
+    /// creator can give a client a SEND-only capability.
+    pub fn moves(&self) -> bool {
+        self.grant().is_none()
+    }
+
+    /// A copy with fewer rights (`mint` on a capability that is not an
+    /// actor capability; these carry no badge).
+    pub fn attenuate(&self, want: u8) -> Option<Cap> {
+        match self {
+            Cap::Domain(d, have) if want & !have == 0 => Some(Cap::Domain(d.clone(), want)),
+            &Cap::Dma(have) if want & !have == 0 => Some(Cap::Dma(want)),
             _ => None,
         }
     }
@@ -83,6 +104,7 @@ impl ReplyCap {
             reply: None,
             payload: None,
             trace_seq: hart.next_seq(),
+            kind: abi::kind::BROKEN,
         };
         // SAFETY: this hart owns its pool.
         let node = unsafe { sched::pools()[hart.id].alloc(notice) };
@@ -109,7 +131,7 @@ impl ReplyCap {
     pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>, payload: Option<Box<[u8]>>) {
         let me = ManuallyDrop::new(self);
         let hart = sched::current();
-        let mut env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq() };
+        let mut env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REPLY };
         if crate::trace::on(hart) {
             let r = env.reply.as_ref().map(|r| r.target);
             crate::trace::send(hart, env.trace_seq, me.target, r, env.msg.tag, env.msg.data[0], me.origin);
@@ -154,7 +176,7 @@ impl ReplyCap {
     /// kernel service that delivers it later (the timer's `#after`).
     pub fn into_reserved(self, msg: Message) -> (ActorId, *mut Node<Envelope>) {
         let me = ManuallyDrop::new(self);
-        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0 };
+        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0, kind: abi::kind::REPLY };
         // SAFETY: the node is ours and in no queue.
         unsafe { Node::replace(me.node, env) };
         (me.target, me.node)

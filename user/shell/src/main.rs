@@ -350,26 +350,36 @@ fn handle(_state: usize, d: &Delivery) {
                 }
             }
         }
-        t if t == tag!("net") => sh.net = rt::keep(d.caps[0]).unwrap_or(NO_CAP),
-        t if t == tag!("pong") && d.badge == sh.ping_badge => {
+        t if t == tag!("net") => {
+            sh.net = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+            // Our capability to the stack is badged and SEND-only: we
+            // cannot mint a connection's badge (bit 63) from it, so we
+            // cannot write to or close anyone else's connection.
+            let forged = rt::mint(sh.net, 1 << 63, rt::abi::rights::SEND);
+            sh.crash_ok &= forged.is_err();
+            if forged.is_ok() {
+                say!("shell: FAIL minted a connection badge from the stack capability");
+            }
+        }
+        t if t == tag!("pong") && d.is_reply(sh.ping_badge) => {
             let us = d.data[1];
             say!("ping: reply from {}, seq {}, time {}.{:03} ms", Ip(d.data[2] as u32), d.data[0], us / 1000, us % 1000);
             prompt(sh);
         }
-        t if (t == tag!("timeout") || t == tag!("error") || t == tag!("broken")) && d.badge == sh.ping_badge => {
+        t if (t == tag!("timeout") || t == tag!("error") || t == tag!("broken")) && d.is_reply(sh.ping_badge) => {
             say!("ping: no reply");
             prompt(sh);
         }
-        t if t == tag!("netstats") && d.badge == sh.stats_badge => {
+        t if t == tag!("netstats") && d.is_reply(sh.stats_badge) => {
             let x = d.data;
             say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
             say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
             prompt(sh);
         }
-        t if t == tag!("ok") && d.badge == sh.dump_flush => {
+        t if t == tag!("ok") && d.is_reply(sh.dump_flush) => {
             sh.trace_badge = ask(TRACER, &Message::new(tag!("dump")));
         }
-        t if t == tag!("ok") && d.badge == sh.trace_badge => {
+        t if t == tag!("ok") && d.is_reply(sh.trace_badge) => {
             say!("trace: done ({} events dumped)", d.data[0]);
             prompt(sh);
         }
@@ -389,11 +399,11 @@ fn handle(_state: usize, d: &Delivery) {
                 input(sh, d.data[0] as u8);
             }
         }
-        t if t == tag!("now") && d.badge == sh.time_badge => {
+        t if t == tag!("now") && d.is_reply(sh.time_badge) => {
             say!("time: {} ms since boot", d.data[0] * 1000 / sh.timebase.max(1));
             prompt(sh);
         }
-        t if t == tag!("actor") && d.badge == sh.spawn_badge => {
+        t if t == tag!("actor") && d.is_reply(sh.spawn_badge) => {
             let helper = rt::keep(d.caps[0]).expect("helper cap");
             let mut m = Message::new(tag!("monitor"));
             m.caps[0] = helper;
@@ -401,7 +411,7 @@ fn handle(_state: usize, d: &Delivery) {
             sh.crash_badge = ask(helper, &Message::new(tag!("crash")));
             let _ = rt::drop_cap(helper);
         }
-        t if t == tag!("actor") && d.badge == sh.spin_badge => {
+        t if t == tag!("actor") && d.is_reply(sh.spin_badge) => {
             let helper = rt::keep(d.caps[0]).expect("helper cap");
             let mut m = Message::new(tag!("monitor"));
             m.caps[0] = helper;
@@ -410,13 +420,13 @@ fn handle(_state: usize, d: &Delivery) {
             let _ = rt::drop_cap(helper);
         }
         t if t == tag!("writable") => unsafe { OUT_BLOCKED = false },
-        t if t == tag!("ok") && d.badge == sh.flush_badge => {
+        t if t == tag!("ok") && d.is_reply(sh.flush_badge) => {
             // `crash`, if it ran, must have been isolated and reported.
             let ok = sh.crash_ok && (sh.spawn_badge == 0 || sh.crash_seen == 3);
             let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, sh.commands]));
         }
-        t if t == tag!("ok") && d.badge == sh.prompt_badge => replay(sh),
-        t if t == tag!("files") && d.badge == sh.ls_badge => {
+        t if t == tag!("ok") && d.is_reply(sh.prompt_badge) => replay(sh),
+        t if t == tag!("files") && d.is_reply(sh.ls_badge) => {
             let list = unsafe { d.payload() };
             for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
                 write(b"  ");
@@ -426,30 +436,30 @@ fn handle(_state: usize, d: &Delivery) {
             say!("{} file(s)", d.data[0]);
             prompt(sh);
         }
-        t if t == tag!("exited") && d.badge == sh.run_badge => {
+        t if t == tag!("exited") && d.is_reply(sh.run_badge) => {
             say!("run: the program exited with code {}", d.data[0]);
             prompt(sh);
         }
-        t if t == tag!("failed") && d.badge == sh.run_badge => {
+        t if t == tag!("failed") && d.is_reply(sh.run_badge) => {
             say!("run: {}", core::str::from_utf8(unsafe { d.payload() }).unwrap_or("failed"));
             prompt(sh);
         }
-        t if (t == tag!("broken") || t == tag!("error")) && (d.badge == sh.run_badge || d.badge == sh.ls_badge) => {
-            say!("{}: no answer (#{})", if d.badge == sh.ls_badge { "ls" } else { "run" }, if t == tag!("error") { "error" } else { "broken" });
+        t if (t == tag!("broken") || t == tag!("error")) && (d.is_reply(sh.run_badge) || d.is_reply(sh.ls_badge)) => {
+            say!("{}: no answer (#{})", if d.is_reply(sh.ls_badge) { "ls" } else { "run" }, if t == tag!("error") { "error" } else { "broken" });
             prompt(sh);
         }
-        t if t == tag!("down") && d.badge == sh.spin_monitor => {
+        t if t == tag!("down") && d.is_reply(sh.spin_monitor) => {
             let overrun = d.data[0] == down::OVERRUN;
             say!("spin: the kernel ended the helper after its time slice: #down({})", if overrun { "overrun" } else { "?" });
             prompt(sh);
         }
-        t if t == tag!("broken") && d.badge == sh.crash_badge => {
+        t if t == tag!("broken") && d.is_reply(sh.crash_badge) => {
             let holder_dead = d.data[0] == BrokenReason::HolderDead as u64;
             sh.crash_ok &= holder_dead;
             say!("crash: our request came back as #broken({})", BrokenReason::from_u64(d.data[0]).map_or("?", |r| r.name()));
             crash_progress(sh, 1);
         }
-        t if t == tag!("down") && d.badge == sh.monitor_badge => {
+        t if t == tag!("down") && d.is_reply(sh.monitor_badge) => {
             let faulted = d.data[0] == down::FAULTED;
             sh.crash_ok &= faulted;
             say!("crash: monitor got #down({})", if faulted { "faulted" } else { "stopped" });

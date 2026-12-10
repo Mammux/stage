@@ -146,6 +146,7 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         caps: [slot_or_none(c0.is_some(), window(0)), slot_or_none(c1.is_some(), window(1))],
         reply: slot_or_none(reply.is_some(), window(2)),
         buf_len: env.payload.as_ref().map_or(0, |p| p.len() as u32),
+        kind: env.kind,
     };
     dom.write_delivery(hart.id, &d, env.payload.as_deref());
     // SAFETY: this hart's context; no reference to it outlives a statement,
@@ -361,13 +362,8 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
         if s == NO_CAP {
             continue;
         }
-        let is_reply = u
-            .with(dom, s, |c| match c {
-                Cap::Reply(_) => Ok(true),
-                c => c.grant().map(|_| false).ok_or(Error::BadCap),
-            })
-            .ok_or(Error::BadCap)??;
-        if is_reply {
+        let moves = u.with(dom, s, |c| c.moves()).ok_or(Error::BadCap)?;
+        if moves {
             moved[1 + i] = s;
         }
     }
@@ -416,7 +412,7 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
             Ok(badge_out)
         }
         Dest::Actor(id, badge) => {
-            let env = Envelope { msg, badge, caps, reply, payload, trace_seq: hart.next_seq() };
+            let env = Envelope { msg, badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REQUEST };
             match actor::send(hart, id, env) {
                 Ok(()) => Ok(badge_out),
                 Err((e, mut env)) => {
@@ -428,7 +424,7 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
                     }
                     // Put moved capabilities back where they came from.
                     for (i, c) in env.caps.iter_mut().enumerate() {
-                        if let Some(c @ Cap::Reply(_)) = c.take() {
+                        if let Some(c) = c.take().filter(|c| c.moves()) {
                             u.restore(dom, cap_slots[i], c);
                         }
                     }
@@ -458,17 +454,20 @@ fn sys_keep(u: &mut UserCtx, dom: &Domain, s: CapSlot) -> Result<CapSlot, Error>
 }
 
 /// `mint(slot, badge, rights)`: a copy of an actor capability with a subset
-/// of its rights and, if it is not badged yet, a badge.
+/// of its rights and, if it is not badged yet, a badge; or a copy of a
+/// domain or DMA capability with a subset of its rights (badge 0). Minting
+/// copies, so the source needs GRANT, like a transfer that copies.
 fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> Result<CapSlot, Error> {
     let new = u
         .with(dom, s, |c| match *c {
             Cap::Actor { id, rights: have, badge: old } => {
-                if want & !have != 0 || (badge != 0 && old != 0) {
+                if have & rights::GRANT == 0 || want & !have != 0 || (badge != 0 && old != 0) {
                     Err(Error::BadCap)
                 } else {
                     Ok(Cap::Actor { id, rights: want, badge: if badge != 0 { badge } else { old } })
                 }
             }
+            ref c if badge == 0 && c.grant().is_some() => c.attenuate(want).ok_or(Error::BadCap),
             _ => Err(Error::BadCap),
         })
         .ok_or(Error::BadCap)??;

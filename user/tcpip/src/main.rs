@@ -869,7 +869,7 @@ fn answer(reply: CapSlot, r: Result<(), Error>) {
 
 fn stack(_state: usize, d: &Delivery) {
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
-    if d.badge & CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close")].contains(&d.tag) {
+    if d.is_request() && d.badge & CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close")].contains(&d.tag) {
         let i = (d.badge & !CONN_BADGE) as usize;
         if i >= CONNS {
             return;

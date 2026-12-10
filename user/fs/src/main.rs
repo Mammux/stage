@@ -98,7 +98,7 @@ fn fs(_state: usize, d: &Delivery) {
             let count = (PAYLOAD_MAX as u64) / SECTOR;
             fs.dir_badge = rt::send(fs.blk, REPLY_NEW, &Message::with(tag!("read"), [0, count])).unwrap_or(0);
         }
-        t if t == tag!("done") && d.badge == fs.dir_badge => {
+        t if t == tag!("done") && d.is_reply(fs.dir_badge) => {
             let ok = d.data[0] == 0;
             let reply = match ok.then(|| load_dir(fs, unsafe { d.payload() })).flatten() {
                 Some(n) => {

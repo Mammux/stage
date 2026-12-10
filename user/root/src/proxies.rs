@@ -182,7 +182,7 @@ fn demo(_state: usize, m: &Delivery) {
             }
         }
         t if t == tag!("actor") => {
-            let Some(i) = d.spawn_badges.iter().position(|&b| b == m.badge) else { return };
+            let Some(i) = d.spawn_badges.iter().position(|&b| m.is_reply(b)) else { return };
             d.slots[i] = rt::keep(m.caps[0]).unwrap_or(NO_CAP);
             d.spawned += 1;
             if d.spawned == ACTORS {
@@ -195,17 +195,17 @@ fn demo(_state: usize, m: &Delivery) {
             }
         }
         t if t == tag!("sum") => {
-            if let Some(i) = d.mon_badges.iter().position(|&b| b == m.badge) {
+            if let Some(i) = d.mon_badges.iter().position(|&b| m.is_reply(b)) {
                 d.sums_via_monitor += (m.data[0] == i as u64 + 10) as u64;
-            } else if m.badge == d.int_ok {
+            } else if m.is_reply(d.int_ok) {
                 d.good = m.data[0] == 6;
-            } else if let Some(i) = d.ser_badges.iter().position(|&b| b == m.badge) {
+            } else if let Some(i) = d.ser_badges.iter().position(|&b| m.is_reply(b)) {
                 d.ser_in_order &= i == d.ser_next && m.data[0] == i as u64 + 100;
                 d.ser_one_open &= m.data[1] == 1;
                 d.ser_next += 1;
             }
         }
-        t if t == tag!("violation") && m.badge == d.int_bad => d.violation = true,
+        t if t == tag!("violation") && m.is_reply(d.int_bad) => d.violation = true,
         _ => {}
     }
     finish(d);
