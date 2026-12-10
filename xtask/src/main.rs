@@ -87,7 +87,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rcrash\rexit\r".to_vec()
+    b"help\recho hello from the shell\rtime\rspin\recho still responsive\rcrash\rexit\r".to_vec()
 }
 
 const TESTS: &[Test] = &[
@@ -99,7 +99,8 @@ const TESTS: &[Test] = &[
     Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "" },
     Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "" },
     Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "" },
-    Test { args: "demo=shell", secs: 60, input: shell_input, expect: "hello from the shell", ready: "stage> " },
+    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "" },
+    Test { args: "demo=shell", secs: 60, input: shell_input, expect: "still responsive", ready: "stage> " },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q" },
 ];
 

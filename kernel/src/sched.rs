@@ -256,6 +256,12 @@ fn run_actor(hart: &Hart, id: ActorId) {
     }
     let mut cx = Ctx { hart, me: id };
     for _ in 0..BATCH {
+        // A domain out of CPU budget runs nothing until its banker grants more.
+        if let Some(d) = &a.domain {
+            if d.park(a) {
+                return;
+            }
+        }
         // SAFETY: we hold the actor in Running, so we are its only consumer.
         let Some(env) = (unsafe { a.next_envelope(hart, pools()) }) else { break };
         unsafe { (a.behaviour())(&mut cx, env) };

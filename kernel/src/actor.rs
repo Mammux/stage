@@ -16,7 +16,10 @@ use lockfree::mailbox::Mailbox;
 use lockfree::pool::Pool;
 use spin::{Mutex, Once};
 
+use alloc::sync::Arc;
+
 use crate::cap::{Cap, ReplyCap};
+use crate::domain::Domain;
 use crate::sched::{self, Hart};
 
 /// Upper bound on live actors.
@@ -83,6 +86,12 @@ pub struct Actor {
     monitors: Mutex<Vec<ReplyCap>>,
     /// Why the actor died (an `abi::down` value), once it has.
     death: AtomicU64,
+    /// One-time `#writable(slot)` waiters: senders that got `Full` with
+    /// WANT_WRITABLE (review change E), each with its reserved envelope.
+    writable: Mutex<Vec<(ReplyCap, u64)>>,
+    has_writable: AtomicBool,
+    /// The domain of a user actor (None for kernel actors).
+    pub domain: Option<Arc<Domain>>,
     /// Only touched by the hart that holds the actor in `Running`.
     behaviour: UnsafeCell<Behaviour>,
 }
@@ -118,7 +127,23 @@ impl Actor {
             let msg = Message::with(abi::tag!("notify"), [bits]);
             return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: hart.next_seq() });
         }
-        self.mailbox.pop(pools, hart.id)
+        let env = self.mailbox.pop(pools, hart.id);
+        if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
+            self.fire_writable();
+        }
+        env
+    }
+
+    /// Tell every `#writable` waiter that the mailbox has room again.
+    fn fire_writable(&self) {
+        let waiters = {
+            let mut w = self.writable.lock();
+            self.has_writable.store(false, SeqCst);
+            core::mem::take(&mut *w)
+        };
+        for (k, slot) in waiters {
+            k.send(Message::with(abi::tag!("writable"), [slot]), [None, None]);
+        }
     }
 
     /// # Safety
@@ -191,6 +216,16 @@ pub fn get(id: ActorId) -> Result<&'static Actor, Error> {
 
 /// Create an actor with the given behaviour. It starts `Idle` with an empty mailbox.
 pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> ActorId {
+    spawn_in(behaviour, None, MAILBOX_CAPACITY)
+}
+
+/// Create an actor that belongs to a domain (user actors), with its own
+/// mailbox bound.
+pub fn spawn_in(
+    behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static,
+    domain: Option<Arc<Domain>>,
+    bound: usize,
+) -> ActorId {
     let t = table();
     let index = t.free.lock().pop().expect("out of actor slots");
     let slot = &t.slots[index as usize];
@@ -199,11 +234,14 @@ pub fn spawn(behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static) -> Acto
     let actor = Box::new(Actor {
         id,
         status: AtomicU8::new(Status::Idle as u8),
-        mailbox: Mailbox::new(MAILBOX_CAPACITY),
+        mailbox: Mailbox::new(bound.clamp(1, MAILBOX_CAPACITY)),
         notify: AtomicU64::new(0),
         draining: AtomicBool::new(false),
         monitors: Mutex::new(Vec::new()),
         death: AtomicU64::new(0),
+        writable: Mutex::new(Vec::new()),
+        has_writable: AtomicBool::new(false),
+        domain,
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
@@ -238,6 +276,21 @@ pub fn kill(id: ActorId, reason: u64) {
             }
             return;
         }
+    }
+}
+
+/// Register a one-time `#writable(slot)` waiter on `id` after a send to it
+/// failed with Full. If the mailbox has drained meanwhile, it fires at once.
+pub fn want_writable(id: ActorId, k: ReplyCap, slot: u64) {
+    match get(id) {
+        Ok(a) if a.status() != Status::Dead => {
+            a.writable.lock().push((k, slot));
+            a.has_writable.store(true, SeqCst);
+            if a.mailbox.len() <= a.mailbox.capacity() / 2 {
+                a.fire_writable();
+            }
+        }
+        _ => drop(k), // #broken: the target is gone
     }
 }
 

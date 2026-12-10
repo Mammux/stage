@@ -33,6 +33,8 @@ extern "C" {
 pub fn init_hart() {
     // 0 in sscratch means "trapped from S-mode" to the vector.
     unsafe { core::arch::asm!("csrw sscratch, zero") };
+    // User handlers may read the time CSR (rdtime).
+    unsafe { core::arch::asm!("csrw scounteren, {}", in(reg) 2usize) };
     arch::set_stvec(__trap_vector as *const () as usize);
     arch::sie_set(arch::SIE_SSIE | arch::SIE_STIE | arch::SIE_SEIE);
 }

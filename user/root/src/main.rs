@@ -18,8 +18,9 @@ core::arch::global_asm!(
     .section .header, "a"
     .balign 8
     .ascii "STAGEIMG"
-    .dword root_main, victim_main, echo_main, bench_main, pong_main, 0
-    .dword 0, 0, 0, 0, 0, 0
+    .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
+    .dword burner_main, producer_main, consumer_main, banker_main, 0, 0
+    .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     .dword __image_end
 "#
 );
@@ -189,6 +190,143 @@ fn pong(_state: usize, d: &Delivery) {
     }
 }
 
+// ---- Milestone 6: banker, overrun and #writable -------------------------
+
+/// `#spin`: never returns. The kernel ends the handler when its slice runs
+/// out and kills the actor (`#down(overrun)`, banker `#fault(overrun)`).
+fn spinner(_state: usize, d: &Delivery) {
+    if d.tag == tag!("spin") {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// `#burn(ticks)`: busy for `ticks`, then the same message to itself (slot
+/// 0), so each handler stays short but the domain keeps using CPU until its
+/// budget runs out.
+fn burner(_state: usize, d: &Delivery) {
+    const SELF: CapSlot = CapSlot(0);
+    if d.tag == tag!("burn") {
+        rt::spin(d.data[0]);
+        let _ = rt::send_done(SELF, NO_CAP, &Message::with(tag!("burn"), [d.data[0]]));
+    }
+}
+
+/// Slow consumer: `#work(ticks)` takes `ticks`; `#fin` answers `#count(n)`.
+static mut CONSUMED: u64 = 0;
+
+fn consumer(_state: usize, d: &Delivery) {
+    unsafe {
+        if d.tag == tag!("work") {
+            rt::spin(d.data[0]);
+            CONSUMED += 1;
+        } else if d.tag == tag!("fin") {
+            let _ = rt::send_done(d.reply, NO_CAP, &Message::with(tag!("count"), [CONSUMED]));
+        }
+    }
+}
+
+/// Producer: `#start(n, ticks)` sends `n` `#work(ticks)` messages to the
+/// consumer (slot 0) as fast as it can. When a send fails with Full it
+/// asks for `#writable` and stops until the notice comes: one wait per Full,
+/// no retry loop. Then `#fin` collects the consumer's count, and
+/// `#done(sent, fulls, writables, consumed)` goes to the reporter (slot 1).
+struct Producer {
+    left: u64,
+    ticks: u64,
+    sent: u64,
+    fulls: u64,
+    writables: u64,
+    fin_sent: bool,
+}
+static mut PROD: Producer = Producer { left: 0, ticks: 0, sent: 0, fulls: 0, writables: 0, fin_sent: false };
+
+fn producer(_state: usize, d: &Delivery) {
+    const CONSUMER: CapSlot = CapSlot(0);
+    const REPORTER: CapSlot = CapSlot(1);
+    let p = unsafe { &mut *core::ptr::addr_of_mut!(PROD) };
+    match d.tag {
+        t if t == tag!("start") => {
+            p.left = d.data[0];
+            p.ticks = d.data[1];
+        }
+        t if t == tag!("writable") => p.writables += 1,
+        t if t == tag!("count") => {
+            let m = Message::with(tag!("done"), [p.sent, p.fulls, p.writables, d.data[0]]);
+            let _ = rt::send_done(REPORTER, NO_CAP, &m);
+            return;
+        }
+        _ => return,
+    }
+    while p.left > 0 {
+        match rt::send_or_wait(CONSUMER, NO_CAP, &Message::with(tag!("work"), [p.ticks])) {
+            Ok(_) => {
+                p.left -= 1;
+                p.sent += 1;
+            }
+            Err(Error::Full) => {
+                p.fulls += 1;
+                return; // wait for #writable
+            }
+            Err(_) => return,
+        }
+    }
+    // The consumer's mailbox may be full here too: wait the same way.
+    if !p.fin_sent {
+        match rt::send_or_wait(CONSUMER, REPLY_NEW, &Message::new(tag!("fin"))) {
+            Ok(_) => p.fin_sent = true,
+            Err(Error::Full) => p.fulls += 1,
+            Err(_) => {}
+        }
+    }
+}
+
+/// A banker (policy in user space). `#config(grant_ms, max_grants)`, then:
+/// `#exhausted(kind, used)` with the domain cap: grant `grant_ms` more the
+/// first `max_grants` times, then kill the domain. `#fault(kind, actor)`:
+/// pass it on. Every decision is reported to the reporter (slot 0) as
+/// `#saw(event, kind)`; event 1 = exhausted, 2 = fault, 3 = granted, 4 = killed.
+static mut GRANT_MS: u64 = 0;
+static mut MAX_GRANTS: u64 = 0;
+static mut GRANTS: u64 = 0;
+
+fn banker(_state: usize, d: &Delivery) {
+    const REPORTER: CapSlot = CapSlot(0);
+    const SPAWN: CapSlot = CapSlot(1);
+    let saw = |event: u64, kind: u64| {
+        let _ = rt::send(REPORTER, NO_CAP, &Message::with(tag!("saw"), [event, kind, d.data[1]]));
+    };
+    unsafe {
+        match d.tag {
+            t if t == tag!("config") => {
+                GRANT_MS = d.data[0];
+                MAX_GRANTS = d.data[1];
+            }
+            t if t == tag!("exhausted") => {
+                saw(1, d.data[0]);
+                let mut m = if GRANTS < MAX_GRANTS {
+                    GRANTS += 1;
+                    saw(3, d.data[0]);
+                    Message::with(tag!("grant"), [GRANT_MS])
+                } else {
+                    saw(4, d.data[0]);
+                    Message::new(tag!("kill"))
+                };
+                m.caps[0] = d.caps[0];
+                let _ = rt::send(SPAWN, NO_CAP, &m);
+            }
+            t if t == tag!("fault") => saw(2, d.data[0]),
+            _ => {}
+        }
+    }
+}
+
+rt::entry!(spinner_main, spinner);
+rt::entry!(burner_main, burner);
+rt::entry!(producer_main, producer);
+rt::entry!(consumer_main, consumer);
+rt::entry!(banker_main, banker);
 rt::entry!(root_main, root);
 rt::entry!(bench_main, bench);
 rt::entry!(pong_main, pong);
