@@ -55,7 +55,7 @@ struct Shell {
     /// connection badge).
     ok: bool,
     disk: bool,
-    caps: Names<14>,
+    caps: Names<16>,
     exec: Executor<2, 64>,
     /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
@@ -302,13 +302,35 @@ async fn ping(ip: u32) {
     }
 }
 
+/// The stack's shards we have capabilities to.
+const SHARDS: [u64; 4] = [tag!("net"), tag!("net1"), tag!("net2"), tag!("net3")];
+
+/// Each shard's answer to `tag`, words summed; packed pairs of 32-bit
+/// counters sum without carrying into each other (none comes near 2^32).
+async fn shard_sum(tag: u64) -> Option<([u64; 5], u64)> {
+    let mut sum = [0u64; 5];
+    let mut n = 0;
+    for name in SHARDS {
+        if !sh().caps.has(name) {
+            continue;
+        }
+        let d = answer(cap(name), Message::new(tag)).await?;
+        for (s, x) in sum.iter_mut().zip(d.data) {
+            *s += x;
+        }
+        n += 1;
+    }
+    Some((sum, n))
+}
+
 async fn netstat() {
-    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("stats"))).await else { return };
-    let x = d.data;
+    let Some((x, n)) = shard_sum(tag!("stats")).await else { return };
+    if n > 1 {
+        say!("netstat: {} shards, numbers summed over them", n);
+    }
     say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
     say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
-    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("tcpstats"))).await else { return };
-    let x = d.data;
+    let Some((x, _)) = shard_sum(tag!("tcpstats")).await else { return };
     say!(
         "netstat: {} open, at most {} at once; {} fast retransmit(s); {} syn cookie(s), {} bad; {} wait(s) for listener credit, {} failed send(s); {} send chunk(s) in use",
         x[0] >> 32,
@@ -320,8 +342,7 @@ async fn netstat() {
         x[3] & 0xffff_ffff,
         x[4]
     );
-    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("ringstats"))).await else { return };
-    let x = d.data;
+    let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };
     if x[0] > 0 {
         say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
     }
@@ -436,7 +457,11 @@ fn run(cmd: &str) {
         }
         "netloss" => {
             let n = rest.trim().parse::<u64>().unwrap_or(0);
-            let _ = rt::send(cap(tag!("net")), NO_CAP, &Message::with(tag!("lossy"), [n]));
+            for name in SHARDS {
+                if sh().caps.has(name) {
+                    let _ = rt::send(cap(name), NO_CAP, &Message::with(tag!("lossy"), [n]));
+                }
+            }
             if n == 0 {
                 say!("netloss: off");
             } else {

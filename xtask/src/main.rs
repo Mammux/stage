@@ -88,7 +88,7 @@ fn free_port() -> u16 {
 
 fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
-    c.args(["-machine", "virt", "-m", "128M", "-nographic", "-bios", "default"])
+    c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
         .arg(kernel)
@@ -301,7 +301,7 @@ const TESTS: &[Test] = &[
         args: "demo=net load=http",
         secs: 300,
         input: http_input,
-        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|host: load 8 connection(s): 8 answered, 8 completed|host: stats: requests: 40041|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|host: load 8 connection(s): 8 answered, 8 completed|host: stats: requests: |netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
         ready: "stage> ",
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_http)),

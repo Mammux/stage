@@ -1,7 +1,7 @@
 //! Booting the system (milestone 5c), and supervising its services
 //! (direction 11).
 //!
-//! On `#boot(archive_len, timebase_hz, devices)` the root actor starts one
+//! On `#boot(archive_len, timebase_hz, devices, harts)` the root actor starts one
 //! `rt::exec` task that does the whole boot, one `ask` after another. For
 //! each program it finds the ELF in the initial archive (mapped read-only
 //! at `ARCHIVE_BASE`), asks the spawn actor for a domain, asks the memory
@@ -87,6 +87,9 @@ struct Boot {
     blk_mmio: CapSlot,
     names: Option<Names>,
     net_stack: CapSlot,
+    /// Every shard of the stack (`NO_CAP` past the last).
+    net_shards: [CapSlot; MAX_SHARDS as usize],
+    harts: u64,
     /// A shell's `#crash`: the child and the shell's continuation.
     crash: Option<(usize, CapSlot)>,
 }
@@ -102,6 +105,8 @@ static mut B: Boot = Boot {
     blk_mmio: CapSlot(10),
     names: None,
     net_stack: NO_CAP,
+    net_shards: [NO_CAP; MAX_SHARDS as usize],
+    harts: 1,
     crash: None,
 };
 
@@ -255,14 +260,14 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Err
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
 async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
-    load_program_kmem(name, 0).await
+    load_program_with(name, 0, 0).await
 }
 
-/// `load_program` with a kernel-memory quota other than the default
-/// (`kmem` bytes; 0 for the default).
-async fn load_program_kmem(name: &str, kmem: u64) -> Result<(CapSlot, CapSlot), Error> {
+/// `load_program` with a kernel-memory quota (`kmem` bytes) and a handler
+/// slice (`slice_ms`) other than the defaults (0 for the default).
+async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem])).await?;
+    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem, slice_ms])).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -413,6 +418,15 @@ async fn boot() -> Result<(), &'static str> {
 
 /// Frames the driver may have queued at the stack at once.
 const FRAME_CREDIT: u64 = 256;
+/// Frames the shards together may have on the way to the driver: its
+/// transmit queue's length (`TXQ_LEN` in user/net).
+const TX_CREDIT: u64 = 1024;
+
+/// Handler slice of the driver's, the shards' and the web server's
+/// domains. Their handler runs are bounded by batches, but a batch of
+/// sends that wake actors on other harts can take longer than the
+/// default 20 ms under TCG on a busy host.
+const NET_SLICE_MS: u64 = 100;
 
 /// Kernel-memory quota of the network stack's and services' domains.
 const NET_KMEM: u64 = 4 << 20;
@@ -422,53 +436,73 @@ fn net_slots() -> (CapSlot, CapSlot) {
     (CapSlot(first), CapSlot(first + 1))
 }
 
-/// The network card's driver, the stack on top and the echo service on
-/// the stack.
+/// Shards of the stack, and web server workers: one per hart, at most
+/// this many.
+const MAX_SHARDS: u64 = 4;
+
+/// The network card's driver, the stack's shards on top, the echo service
+/// on shard 0 and a web server worker on every shard.
 async fn start_net() -> Result<(), Error> {
-    let (net_dom, net) = load_program("net").await?;
-    // The stack and the echo service keep up to their listener credit of
-    // messages with payloads queued at each other: more than the default
-    // 1 MiB of kernel memory.
-    let (_, stack) = load_program_kmem("tcpip", NET_KMEM).await?;
-    let (_, echod) = load_program_kmem("echod", NET_KMEM).await?;
+    let (net_dom, net) = load_program_with("net", 0, NET_SLICE_MS).await?;
+    let shards = b().harts.min(MAX_SHARDS);
+    let mut stack = [NO_CAP; MAX_SHARDS as usize];
+    // Each shard is the stack's program in a domain of its own. The stack
+    // and the echo service keep up to their listener credit of messages
+    // with payloads queued at each other: more than the default 1 MiB of
+    // kernel memory.
+    for s in stack.iter_mut().take(shards as usize) {
+        *s = load_program_with("tcpip", NET_KMEM, NET_SLICE_MS).await?.1;
+    }
+    let (_, echod) = load_program_with("echod", NET_KMEM, 0).await?;
     let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
     m.caps = [net_dom, net_slots().0];
     call(MEMORY, &m).await?;
     grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(net_dom, rights::MAP | rights::GRANT)])?;
     grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
-    // The stack takes up to FRAME_CREDIT frames at a time (and gives credit
-    // back as it handles them), so its mailbox keeps room for its clients.
-    grant(net, tag!("attach"), FRAME_CREDIT, [client(stack, 7), only(net, rights::SEND)])?;
+    // Each shard takes up to FRAME_CREDIT frames at a time (and gives
+    // credit back as it handles them), so its mailbox keeps room for its
+    // clients.
+    for (k, &s) in stack.iter().enumerate().take(shards as usize) {
+        let mut m = Message::with(tag!("attach"), [FRAME_CREDIT, k as u64]);
+        m.caps = [client(s, 7), only(net, rights::SEND)];
+        rt::send(net, NO_CAP, &m)?;
+    }
     let d = call(net, &Message::new(tag!("init"))).await?;
     let mac = d.data[0];
     // Frames that arrived before the driver's interrupt was subscribed
     // raised no interrupt: let it look once.
     grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
-    let mut m = Message::with(tag!("start"), [b().timebase, mac]);
-    m.caps = [client(net, 8), only(TIMER, rights::SEND)];
-    rt::send(stack, NO_CAP, &m)?;
-    // The stack's own capability, unbadged, to mint connection
-    // capabilities from; without KILL.
-    let mut m = Message::new(tag!("grant"));
-    m.caps[0] = only(stack, rights::SEND | rights::GRANT);
-    call(stack, &m).await?;
+    for (k, &s) in stack.iter().enumerate().take(shards as usize) {
+        let mut m = Message::with(tag!("start"), [b().timebase, mac, k as u64, TX_CREDIT / shards]);
+        m.caps = [client(net, 8), only(TIMER, rights::SEND)];
+        rt::send(s, NO_CAP, &m)?;
+        // The shard's own capability, unbadged, to mint connection
+        // capabilities from; without KILL.
+        let mut m = Message::new(tag!("grant"));
+        m.caps[0] = only(s, rights::SEND | rights::GRANT);
+        call(s, &m).await?;
+    }
     let mut m = Message::new(tag!("start"));
     // The echo service passes its own capability to the stack as the
     // listener, so that one keeps GRANT. Wait until it listens, so nothing
     // it prints mixes with the shell's first prompt.
-    m.caps = [client(stack, 9), only(echod, rights::SEND | rights::GRANT)];
+    m.caps = [client(stack[0], 9), only(echod, rights::SEND | rights::GRANT)];
     call(echod, &m).await?;
-    b().net_stack = stack;
-    // The web server (direction 9b) talks to the stack through a socket
-    // ring it allocates itself, so it gets the memory actor and its own
-    // domain with MAP. It reads its files from the file system, found by
-    // name. Without a disk it serves only `/stats`.
-    let (httpd_dom, httpd) = load_program("httpd").await?;
-    grant(httpd, tag!("start"), 0, [only(MEMORY, rights::SEND), only(httpd_dom, rights::MAP | rights::GRANT)])?;
-    grant(httpd, tag!("grant"), 0, [client(stack, 12), only(httpd, rights::SEND | rights::GRANT)])?;
-    let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);
-    grant(httpd, tag!("names"), 0, [names, NO_CAP])?;
-    call(httpd, &Message::new(tag!("init"))).await?;
+    b().net_stack = stack[0];
+    b().net_shards = stack;
+    // The web server (direction 9b): one worker per shard, each in a
+    // domain of its own, talking to its shard through a socket ring it
+    // allocates itself, so it gets the memory actor and its own domain
+    // with MAP. It reads its files from the file system, found by name.
+    // Without a disk it serves only `/stats`.
+    for &s in stack.iter().take(shards as usize) {
+        let (httpd_dom, httpd) = load_program_with("httpd", 0, NET_SLICE_MS).await?;
+        grant(httpd, tag!("start"), 0, [only(MEMORY, rights::SEND), only(httpd_dom, rights::MAP | rights::GRANT)])?;
+        grant(httpd, tag!("grant"), 0, [client(s, 12), only(httpd, rights::SEND | rights::GRANT)])?;
+        let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);
+        grant(httpd, tag!("names"), 0, [names, NO_CAP])?;
+        call(httpd, &Message::new(tag!("init"))).await?;
+    }
     Ok(())
 }
 
@@ -499,8 +533,12 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         named(shell, [(tag!("fs"), r.forward), (0, NO_CAP)])?;
     }
     if b().net {
-        // `ping`, `netstat` and `netloss` go to the stack.
-        named(shell, [(tag!("net"), client(b().net_stack, 5)), (0, NO_CAP)])?;
+        // `ping`, `netstat` and `netloss` go to the stack; `netstat` and
+        // `netloss` to every shard.
+        let sh = b().net_shards;
+        let c = |k: usize| if sh[k] == NO_CAP { NO_CAP } else { client(sh[k], 5) };
+        named(shell, [(tag!("net"), client(b().net_stack, 5)), (tag!("net1"), c(1))])?;
+        named(shell, [(tag!("net2"), c(2)), (tag!("net3"), c(3))])?;
     }
     grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");
@@ -552,6 +590,7 @@ pub fn handle(d: &'static Delivery) {
         b.timebase = d.data[1];
         b.disk = d.data[2] & 1 != 0;
         b.net = d.data[2] & 2 != 0;
+        b.harts = d.data[3].max(1);
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,

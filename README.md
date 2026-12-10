@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 3 of 6 |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 4 part 1 of 6 |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -616,7 +616,7 @@ port 80 next to `echod` on port 7. It is built in six steps:
 | 1 | Host load generator (`cargo xtask load`) and a baseline test | done |
 | 2 | Stack internals on one shard: hash table, SYN cookies, timer wheel, RTO estimation, fast retransmit | done |
 | 3 | Socket rings and `httpd`: 2,000 active connections | done |
-| 4 | Shards, flow steering, push endpoint: 10,000 idle connections, 2.5x at `-smp 4` | |
+| 4 | Shards, flow steering, push endpoint: 10,000 idle connections, 2.5x at `-smp 4` | part 1 (shards) done |
 | 5 | Faults under load: supervision, revocation, reclamation | |
 | 6 | Raw-frame load generator and zero-copy files | |
 
@@ -764,6 +764,41 @@ cargo xtask run --release --args demo=net               # in one terminal
 curl http://127.0.0.1:5556/stats                         # in another
 cargo xtask load --port 5556 --http / --conns 2000 --requests 20
 ```
+
+**Step 4, part 1.** One stack shard per hart.
+
+* **Shards.** Root learns the number of harts from `#boot` and loads that
+  many `tcpip` programs (at most 4), each in its own domain with its own
+  tables, and one `httpd` worker per shard on a ring of its own. The driver
+  steers a TCP segment for port 80 to shard `hash(source address, source
+  port) mod shards` with a keyed hash, sends ARP to every shard and
+  everything else (ICMP, UDP, port 7) to shard 0, which also answers the
+  shell's `ping`. The shell gets a capability to every shard (`net`,
+  `net1`..`net3`); `netstat` sums them and `netloss` goes to all.
+* **Delayed ACK** (RFC 1122): data is acknowledged by the next segment
+  we send, or after 40 ms; a second unacknowledged segment, a FIN or a
+  connection not yet established is acknowledged at once. A keep-alive
+  request then costs two frames instead of three.
+* **Driver transmit path.** Frames wait in a queue of 1,024 while all
+  256 transmit buffers are in flight (QEMU's main thread is often busy),
+  and the device is notified once per batch of `#tx` messages (`#kick` to
+  itself), not per frame. Each shard may have `1024 / shards` frames on the
+  way; the driver gives transmit credit back (`#tcredit`) as frames reach
+  the device, so the queue cannot overflow. A shard whose backlog is long
+  holds back its frame credit, so the driver stops handing it frames that
+  would make it send more.
+* The network domains (driver, shards, `httpd`) get a 100 ms handler
+  slice (`#domain` word 3), and QEMU 256 MiB of memory.
+
+An earlier version of this step had 1 to 3 s stalls: the driver's
+transmit queue overflowed under 2,000 connections and the frames lost
+were only sent again after the 1 s retransmission timeout. Transmit
+credit removed them. Through slirp, `demo=net load=http` now runs about
+8,300 requests a second at `-smp 1` and 9,200 at `-smp 4` (p99 about
+240 ms and 130 ms), with no retransmissions. That is not 2.5x: QEMU's main
+thread, which runs slirp and the device emulation, is 90 to 95 percent
+busy at both. The 2.5x target is therefore measured with the raw-frame
+load generator (step 6's, moved ahead), which bypasses slirp.
 
 ## Disk and file system (milestone 7)
 

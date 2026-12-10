@@ -2,7 +2,7 @@
 target = "riscv64gc-unknown-none-elf"
 
 [target.riscv64gc-unknown-none-elf]
-runner = "qemu-system-riscv64 -machine virt -smp 4 -m 128M -nographic -bios default -global virtio-mmio.force-legacy=false -drive file=target/disk.img,if=none,format=raw,id=hd0,readonly=on -device virtio-blk-device,drive=hd0 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:5555-:7,hostfwd=udp:127.0.0.1:5555-:7 -device virtio-net-device,netdev=net0 -kernel"
+runner = "qemu-system-riscv64 -machine virt -smp 4 -m 256M -nographic -bios default -global virtio-mmio.force-legacy=false -drive file=target/disk.img,if=none,format=raw,id=hd0,readonly=on -device virtio-blk-device,drive=hd0 -netdev user,id=net0,hostfwd=tcp:127.0.0.1:5555-:7,hostfwd=udp:127.0.0.1:5555-:7,hostfwd=tcp:127.0.0.1:5556-:80 -device virtio-net-device,netdev=net0 -kernel"
 
 [alias]
 # Host-side helpers. `host-tuple` needs Rust 1.88+.

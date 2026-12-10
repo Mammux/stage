@@ -8,9 +8,16 @@
 //! connections, a timer wheel, measured retransmission timeouts, fast
 //! retransmit and a congestion window.
 //!
-//! Setup from the root actor: `#start(timebase_hz, mac)` with caps [driver,
-//! timer], then `#grant` with caps [a capability to this actor], from which
-//! connection capabilities are minted.
+//! Setup from the root actor: `#start(timebase_hz, mac, shard, tx_credit)` with caps
+//! [driver, timer], then `#grant` with caps [a capability to this actor],
+//! from which connection capabilities are minted.
+//!
+//! The stack runs as one shard per hart (web server design, step 4), each
+//! this program in a domain of its own with its own tables. The driver
+//! steers every port-80 connection to one shard by a hash of its address
+//! and port, and everything else to shard 0, which serves the message API
+//! below (and so `echod`, `ping` and UDP). Every shard sees ARP and learns
+//! the gateway's address itself; shard 0 answers.
 //!
 //! Clients:
 //! - `#listen(port, credit)` with caps [listener]: TCP connections to
@@ -84,6 +91,10 @@ pub(crate) struct Stack {
     pub(crate) timer: CapSlot,
     pub(crate) me: CapSlot,
     pub(crate) timebase: u64,
+    /// This shard's number (web server design, step 4): the driver steers
+    /// each port-80 connection to one shard; shard 0 also gets everything
+    /// else and serves the message API.
+    shard: u64,
     mac: [u8; 6],
     arp: [(u32, [u8; 6]); 8],
     arp_next: usize,
@@ -108,11 +119,18 @@ pub(crate) struct Stack {
     /// to ourselves is on its way.
     sends: u32,
     more_pending: bool,
+    /// Work stopped because the backlog filled: `#more` once it drains.
+    more_after_flush: bool,
+    /// Frames we may still send to the driver before it gives credit back.
+    tx_credit: u64,
 }
 
 /// Frames waiting for the driver's mailbox (length, bytes).
-static mut BACKLOG: [(u16, [u8; FRAME_MAX]); 128] = [(0, [0; FRAME_MAX]); 128];
-fn backlog() -> &'static mut [(u16, [u8; FRAME_MAX]); 128] {
+static mut BACKLOG: [(u16, [u8; FRAME_MAX]); 512] = [(0, [0; FRAME_MAX]); 512];
+/// Past this many frames in the backlog, handler runs stop taking on new
+/// work (submissions, timers) until it drains, so it never overflows.
+const BACKLOG_PAUSE: usize = 32;
+fn backlog() -> &'static mut [(u16, [u8; FRAME_MAX]); 512] {
     unsafe { &mut *core::ptr::addr_of_mut!(BACKLOG) }
 }
 /// Give the driver frame credit back in batches of this many.
@@ -125,6 +143,7 @@ static mut S: Stack = Stack {
     timer: NO_CAP,
     me: NO_CAP,
     timebase: 10_000_000,
+    shard: 0,
     mac: [0; 6],
     arp: [(0, [0; 6]); 8],
     arp_next: 0,
@@ -144,6 +163,8 @@ static mut S: Stack = Stack {
     frames_unacked: 0,
     sends: 0,
     more_pending: false,
+    more_after_flush: false,
+    tx_credit: 0,
 };
 
 // ---- Byte helpers --------------------------------------------------------
@@ -208,15 +229,17 @@ impl Stack {
 
     // ---- Link layer: Ethernet and ARP ----------------------------------
 
-    /// Send a frame through the driver. If its mailbox is full, the frame
-    /// waits in a small backlog, sent in order once the driver's
-    /// `#writable` comes; past that, it is dropped and TCP sends it again.
+    /// Send a frame through the driver. Without transmit credit, or if its
+    /// mailbox is full, the frame waits in a small backlog, sent in order
+    /// once `#tcredit` or the driver's `#writable` comes; past that, it is
+    /// dropped and TCP sends it again.
     fn send_frame(&mut self, frame: &[u8]) {
         self.sends += 1;
-        if self.backlog_len == 0 {
-            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::new(tag!("tx")), frame) {
+        if self.backlog_len == 0 && self.tx_credit > 0 {
+            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::with(tag!("tx"), [self.shard]), frame) {
                 Ok(_) => {
                     self.frames_out += 1;
+                    self.tx_credit -= 1;
                     return;
                 }
                 Err(Error::Full) => {}
@@ -234,29 +257,56 @@ impl Stack {
         self.backlog_len += 1;
     }
 
+    /// This run has sent enough, or the driver is behind: what is left
+    /// waits (for `#more`, or for the backlog to drain).
     pub(crate) fn over_budget(&self) -> bool {
-        self.sends >= tcp::BUDGET
+        self.sends >= tcp::BUDGET || self.backlog_len >= BACKLOG_PAUSE
     }
 
-    /// Come back with `#more` to finish what this run had no budget for.
+    /// Come back with `#more` to finish what this run had no budget for;
+    /// if the driver is behind, once its backlog has drained.
     pub(crate) fn want_more(&mut self) {
+        if self.backlog_len >= BACKLOG_PAUSE {
+            self.more_after_flush = true;
+            return;
+        }
         if !self.more_pending && rt::send(self.me, NO_CAP, &Message::new(tag!("more"))).is_ok() {
             self.more_pending = true;
+        }
+    }
+
+    /// Give the driver credit for the frames handled, in batches. Not while
+    /// the backlog is long: what comes in makes us send, so the driver
+    /// holds further frames back until it has drained.
+    fn give_fcredit(&mut self) {
+        if self.frames_unacked >= FRAME_BATCH && self.backlog_len < BACKLOG_PAUSE {
+            let m = Message::with(tag!("fcredit"), [self.frames_unacked, self.shard]);
+            if rt::send(self.driver, NO_CAP, &m).is_ok() {
+                self.frames_unacked = 0;
+            }
         }
     }
 
     /// The driver has room again: send what waited.
     fn flush_backlog(&mut self) {
         let b = backlog();
-        while self.backlog_len > 0 {
+        while self.backlog_len > 0 && self.tx_credit > 0 {
             let (len, ref f) = b[self.backlog_head];
-            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::new(tag!("tx")), &f[..len as usize]) {
-                Ok(_) => self.frames_out += 1,
+            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::with(tag!("tx"), [self.shard]), &f[..len as usize]) {
+                Ok(_) => {
+                    self.frames_out += 1;
+                    self.tx_credit -= 1;
+                }
                 Err(Error::Full) => return,
                 Err(_) => {}
             }
             self.backlog_head = (self.backlog_head + 1) % b.len();
             self.backlog_len -= 1;
+        }
+        self.give_fcredit();
+        if self.more_after_flush && self.backlog_len < BACKLOG_PAUSE {
+            self.more_after_flush = false;
+            self.want_more();
         }
     }
 
@@ -309,7 +359,8 @@ impl Stack {
             return;
         }
         self.arp_learn(sender_ip, sender_mac);
-        if op == 1 {
+        // Every shard sees ARP; one answers.
+        if op == 1 && self.shard == 0 {
             self.arp_send(2, sender_mac, sender_ip);
         }
     }
@@ -556,10 +607,7 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("frame") => {
             s.frames_in += 1;
             s.frames_unacked += 1;
-            if s.frames_unacked == FRAME_BATCH {
-                s.frames_unacked = 0;
-                let _ = rt::send(s.driver, NO_CAP, &Message::with(tag!("fcredit"), [FRAME_BATCH]));
-            }
+            s.give_fcredit();
             let f = unsafe { d.payload() };
             if f.len() < 14 || (f[0..6] != s.mac && f[0..6] != [0xff; 6]) {
                 return;
@@ -576,6 +624,10 @@ fn handle(_state: usize, d: &Delivery) {
             }
         }
         t if t == tag!("writable") && d.kind == kind::REPLY => s.flush_backlog(),
+        t if t == tag!("tcredit") => {
+            s.tx_credit += d.data[0];
+            s.flush_backlog();
+        }
         t if t == tag!("more") && d.is_request() && d.badge == 0 => {
             s.more_pending = false;
             s.run_due();
@@ -588,6 +640,8 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("pingto") => s.ping_timeout(d.data[0]),
         t if t == tag!("start") => {
             s.timebase = d.data[0];
+            s.shard = d.data[2];
+            s.tx_credit = d.data[3];
             s.mac.copy_from_slice(&d.data[1].to_be_bytes()[2..]);
             s.driver = rt::keep(d.caps[0]).expect("driver cap");
             s.timer = rt::keep(d.caps[1]).expect("timer cap");
@@ -596,7 +650,9 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("grant") => {
             s.me = rt::keep(d.caps[0]).expect("own cap");
             let mac = s.mac.iter().fold(0u64, |a, &b| a << 8 | b as u64);
-            println!("tcpip: {} up, gateway {}, mac {:012x}, room for {} connections", Ip(MY_IP), Ip(GATEWAY), mac, tcp::MAX_CONNS);
+            if s.shard == 0 {
+                println!("tcpip: {} up, gateway {}, mac {:012x}, room for {} connections per shard", Ip(MY_IP), Ip(GATEWAY), mac, tcp::MAX_CONNS);
+            }
             // Announce ourselves, which also fills the gateway's ARP entry.
             s.arp_send(1, [0; 6], GATEWAY);
             if d.reply != NO_CAP {

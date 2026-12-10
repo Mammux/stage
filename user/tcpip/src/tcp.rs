@@ -56,6 +56,9 @@ const MIN_RTO_MS: u32 = 1000;
 const MAX_RTO_MS: u32 = 60_000;
 const INIT_RTO_MS: u32 = 1000;
 const TIME_WAIT_MS: u32 = 2000;
+/// Delayed acknowledgements (RFC 1122 4.2.3.2): an answer sent within this
+/// many ticks carries the ACK, which saves a frame per request.
+const DELACK_TICKS: u32 = 4;
 const MAX_RETRIES: u8 = 8;
 /// Notification bit of the wheel's alarm.
 pub const ALARM_BIT: u64 = 1;
@@ -101,7 +104,9 @@ pub struct Tcb {
     listener: u8,
     timing: bool,
     in_pend: bool,
-    _pad: u8,
+    /// Data came in and its acknowledgement waits for a segment of ours
+    /// to ride on, or for the delayed-ACK timer.
+    ack_delayed: bool,
     pub gen: u16,
     pub rport: u16,
     pub lport: u16,
@@ -185,6 +190,9 @@ static mut PEND: [(u32, u16); 2 * MAX_CONNS] = [(0, 0); 2 * MAX_CONNS];
 /// Wheel slots: level 0, level 1, and `DUE`, the entries whose time has
 /// come but which a handler run had no budget left to handle.
 static mut WHEEL: [u32; (L0 + L1 + 1) as usize] = [0; (L0 + L1 + 1) as usize];
+/// Delayed acknowledgements in the order they are due: (index + 1,
+/// generation, due tick). All have the same delay, so a queue suffices.
+static mut DELACK: [(u32, u16, u32); MAX_CONNS] = [(0, 0, 0); MAX_CONNS];
 const DUE: u32 = L0 + L1;
 /// Frames and messages a handler run may send before it hands the rest of
 /// its work to a `#more` to itself, to stay well inside the 20 ms slice.
@@ -201,6 +209,9 @@ fn hash_table() -> &'static mut [u32; HASH_SLOTS] {
 }
 fn wheel() -> &'static mut [u32; (L0 + L1 + 1) as usize] {
     unsafe { &mut *core::ptr::addr_of_mut!(WHEEL) }
+}
+fn delack() -> &'static mut [(u32, u16, u32); MAX_CONNS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(DELACK) }
 }
 fn pend() -> &'static mut [(u32, u16); 2 * MAX_CONNS] {
     unsafe { &mut *core::ptr::addr_of_mut!(PEND) }
@@ -223,6 +234,8 @@ pub struct Tcp {
     alarm_armed: bool,
     pend_head: u32,
     pend_tail: u32,
+    delack_head: u32,
+    delack_tail: u32,
     // Counters.
     pub accepted: u64,
     pub closed: u64,
@@ -254,6 +267,8 @@ impl Tcp {
             alarm_armed: false,
             pend_head: 0,
             pend_tail: 0,
+            delack_head: 0,
+            delack_tail: 0,
             accepted: 0,
             closed: 0,
             retransmits: 0,
@@ -572,7 +587,7 @@ impl Stack {
     }
 
     fn arm_alarm(&mut self) {
-        if self.tcp.alarm_armed || self.tcp.timers == 0 {
+        if self.tcp.alarm_armed || (self.tcp.timers == 0 && self.tcp.delack_head == self.tcp.delack_tail) {
             return;
         }
         let ticks = self.timebase * TICK_MS / 1000;
@@ -622,6 +637,22 @@ impl Stack {
 
     /// Handle due timers until the budget runs out.
     pub fn run_due(&mut self) {
+        // Delayed acknowledgements whose time has come.
+        while self.tcp.delack_head != self.tcp.delack_tail {
+            let (e, gen, due) = delack()[self.tcp.delack_head as usize % MAX_CONNS];
+            if seq_lt(self.tcp.now_tick, due) {
+                break;
+            }
+            if self.over_budget() {
+                return self.want_more();
+            }
+            self.tcp.delack_head = self.tcp.delack_head.wrapping_add(1);
+            let i = e as usize - 1;
+            let c = tcb(i);
+            if c.gen == gen && c.ack_delayed && !matches!(c.state, State::Free | State::TimeWait) {
+                self.ack_now(i);
+            }
+        }
         loop {
             let e = wheel()[DUE as usize];
             if e == 0 {
@@ -705,6 +736,7 @@ impl Stack {
     /// and window (the client's credit).
     fn conn_segment(&mut self, i: usize, seq: u32, flags: u8, data: &[u8]) {
         let c = tcb(i);
+        c.ack_delayed = false;
         let wnd = c.credit.min(u16::MAX as u32);
         c.adv_wnd = wnd;
         let (ip, l, r, rcv) = (c.ip, c.lport, c.rport, c.rcv_nxt);
@@ -1179,14 +1211,34 @@ impl Stack {
                 self.tell_closed(i);
             }
         }
+        let c = tcb(i);
         if ack_needed {
-            self.ack_now(i);
+            if flags & FIN != 0 || c.ack_delayed || c.state != State::Established {
+                // A FIN, or a second segment unacknowledged: now.
+                self.ack_now(i);
+            } else {
+                self.delay_ack(i);
+            }
         }
         let c = tcb(i);
         if c.fin_acked && c.peer_fin {
             return self.finish(i);
         }
         self.output(i);
+    }
+
+    /// Acknowledge connection `i`'s data with the next segment we send, or
+    /// after `DELACK_TICKS` at the latest.
+    fn delay_ack(&mut self, i: usize) {
+        if self.tcp.delack_tail.wrapping_sub(self.tcp.delack_head) as usize >= MAX_CONNS {
+            return self.ack_now(i);
+        }
+        let c = tcb(i);
+        c.ack_delayed = true;
+        let due = self.tick_now().wrapping_add(DELACK_TICKS);
+        delack()[self.tcp.delack_tail as usize % MAX_CONNS] = (i as u32 + 1, c.gen, due);
+        self.tcp.delack_tail = self.tcp.delack_tail.wrapping_add(1);
+        self.arm_alarm();
     }
 
     /// Both FINs are acknowledged: free the record, after a TIME-WAIT if

@@ -9,14 +9,28 @@
 //! queue (1), posts every receive buffer, binds its IRQ line to
 //! notification bit 0 and answers `#ok(mac)`.
 //!
-//! - `#attach(credit)` with caps [stack, this actor]: received frames go
-//!   to that actor as `#frame(len)` with the Ethernet frame as payload, at
-//!   most `credit` of them (0: no limit) until the stack gives some back
-//!   with `#fcredit(n)`. Frames beyond that stay in the device's receive
-//!   queue, where QEMU holds further ones back instead of dropping them,
-//!   so a busy stack slows the network down rather than losing frames.
-//! - `#tx` with an Ethernet frame as payload: copied into a free transmit
-//!   buffer and handed to the device. Dropped if all buffers are in flight.
+//! - `#attach(credit, shard)` with caps [stack shard, this actor]:
+//!   received frames go to the stack's shards as `#frame(len)` with the
+//!   Ethernet frame as payload, at most `credit` of them per shard (0: no
+//!   limit) until the shard gives some back with `#fcredit(n, shard)`.
+//!   Frames beyond that stay in the device's receive queue, where QEMU
+//!   holds further ones back instead of dropping them, so a busy stack
+//!   slows the network down rather than losing frames.
+//!
+//!   Flow steering (web server design, step 4): a TCP segment for port 80
+//!   goes to shard `hash(source address, source port) mod shards`, with a
+//!   keyed hash, so every segment of a connection reaches the same shard
+//!   and slirp's single source address still spreads evenly. ARP goes to
+//!   every shard (each needs the gateway's address); everything else
+//!   (ICMP, UDP, port 7) to shard 0, which serves the message API.
+//! - `#tx(shard)` with an Ethernet frame as payload: copied into a free
+//!   transmit buffer and handed to the device. While all buffers are in
+//!   flight it waits in a queue of `TXQ_LEN` frames, and the transmit
+//!   queue's interrupt is on until the queue is empty. Each shard may
+//!   have `TXQ_LEN / shards` frames on the way (its transmit credit, set
+//!   by root); the driver gives credit back with `#tcredit(n)` as frames
+//!   go to the device, so the queue never overflows. The
+//!   device is notified once per batch of `#tx` messages (`#kick`).
 //! - `#stats` with a continuation: `#stats(rx, tx, rx_dropped, tx_dropped)`.
 //!
 //! On `#notify` the driver turns the receive queue's interrupts off
@@ -69,11 +83,26 @@ const HDR: usize = 12;
 /// Descriptors per queue, and buffers per queue (one descriptor each).
 const QSIZE: usize = 256;
 const BUFS: usize = 256;
+/// Frames waiting for a transmit buffer. The shards' transmit credit
+/// (`TXQ_LEN` split between them) keeps it from overflowing.
+pub const TXQ_LEN: usize = 1024;
+/// Transmit credit goes back to a shard this many frames at a time.
+const TX_BATCH: u32 = 16;
 /// Frames handled per handler run before the driver yields with `#poll`.
 const BATCH: usize = 64;
 /// `VRING_AVAIL_F_NO_INTERRUPT`.
 const NO_INTERRUPT: u16 = 1;
 const BUF: usize = 2048;
+/// Largest Ethernet frame the stack sends.
+const FRAME_MAX: usize = 1514;
+/// Frames waiting for a transmit buffer.
+static mut TXQ: [(u16, u8, [u8; FRAME_MAX]); TXQ_LEN] = [(0, 0, [0; FRAME_MAX]); TXQ_LEN];
+fn txq() -> &'static mut [(u16, u8, [u8; FRAME_MAX]); TXQ_LEN] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TXQ) }
+}
+const MAX_SHARDS: usize = 8;
+/// The port whose connections are spread over the shards.
+const STEERED_PORT: u16 = 80;
 const RX: usize = 0;
 const TX: usize = 1;
 
@@ -100,12 +129,25 @@ struct Net {
     dma: CapSlot,
     line: CapSlot,
     init: CapSlot,
-    stack: CapSlot,
+    /// The stack's shards, and the frames each has room for (`i64::MAX`:
+    /// no limit).
+    shards: [CapSlot; MAX_SHARDS],
+    credit: [i64; MAX_SHARDS],
+    nshards: usize,
     me: CapSlot,
-    /// Frames the stack has room for (`i64::MAX`: no limit).
-    credit: i64,
+    /// Keys the steering hash.
+    key: u64,
     /// A `#poll` to ourselves is on its way.
     polling: bool,
+    /// The next frame waits for a shard's credit.
+    blocked: bool,
+    /// A `#kick` to ourselves is on its way.
+    kick_pending: bool,
+    /// Transmit credit to give back to each shard (`#tcredit`).
+    tx_owed: [u32; MAX_SHARDS],
+    /// Frames in `TXQ`: first and count.
+    txq_head: usize,
+    txq_len: usize,
     phys: [u64; DMA_PAGES],
     phys_badges: [u64; DMA_PAGES],
     q: [Queue; 2],
@@ -124,10 +166,17 @@ static mut N: Net = Net {
     dma: NO_CAP,
     line: NO_CAP,
     init: NO_CAP,
-    stack: NO_CAP,
+    shards: [NO_CAP; MAX_SHARDS],
+    credit: [i64::MAX; MAX_SHARDS],
+    nshards: 0,
     me: NO_CAP,
-    credit: i64::MAX,
+    key: 0,
     polling: false,
+    blocked: false,
+    kick_pending: false,
+    tx_owed: [0; MAX_SHARDS],
+    txq_head: 0,
+    txq_len: 0,
     phys: [0; DMA_PAGES],
     phys_badges: [0; DMA_PAGES],
     q: [Queue { avail_idx: 0, used_seen: 0 }, Queue { avail_idx: 0, used_seen: 0 }],
@@ -256,13 +305,26 @@ impl Net {
         used != self.q[q].used_seen
     }
 
+    /// Tell the device about new buffers, unless it said it does not need
+    /// telling (`VRING_USED_F_NO_NOTIFY`: it is still working through the
+    /// queue and will see them). Each notification is an exit into QEMU.
     fn kick(&self, q: usize) {
         io_fence();
-        self.wr(QUEUE_NOTIFY, q as u32);
+        let flags = unsafe { self.mem::<u16>(QUEUE_OFF[q] + USED).read_volatile() };
+        if flags & 1 == 0 {
+            self.wr(QUEUE_NOTIFY, q as u32);
+        }
     }
 
     /// Next entry of queue `q`'s used ring: (descriptor, length written).
     fn next_used(&mut self, q: usize) -> Option<(usize, usize)> {
+        let e = self.peek_used(q)?;
+        self.q[q].used_seen = self.q[q].used_seen.wrapping_add(1);
+        Some(e)
+    }
+
+    /// The next used entry, left in place.
+    fn peek_used(&self, q: usize) -> Option<(usize, usize)> {
         io_fence();
         let base = QUEUE_OFF[q];
         let used = unsafe { self.mem::<u16>(base + USED + 2).read_volatile() };
@@ -271,7 +333,6 @@ impl Net {
         }
         let e = base + USED + 4 + 8 * (self.q[q].used_seen as usize % QSIZE);
         let (id, len) = unsafe { (self.mem::<u32>(e).read_volatile(), self.mem::<u32>(e + 4).read_volatile()) };
-        self.q[q].used_seen = self.q[q].used_seen.wrapping_add(1);
         Some((id as usize, len as usize))
     }
 
@@ -283,18 +344,79 @@ impl Net {
         }
     }
 
-    fn transmit(&mut self, frame: &[u8]) {
+    /// `#tx`: hand the frame to the device, or queue it while every
+    /// transmit buffer is in flight (QEMU's main thread may be busy for a
+    /// while); with frames queued, the transmit queue interrupts when the
+    /// device has finished some.
+    fn transmit(&mut self, frame: &[u8], shard: usize) {
+        let shard = shard.min(MAX_SHARDS - 1);
+        if !self.live || frame.len() > FRAME_MAX {
+            self.tx_dropped += 1;
+            return self.tx_done(shard);
+        }
+        if self.txq_len > 0 || !self.tx_room() {
+            let q = txq();
+            if self.txq_len == q.len() {
+                // Only if a shard sent more than its credit.
+                self.tx_dropped += 1;
+                return self.tx_done(shard);
+            }
+            let slot = &mut q[(self.txq_head + self.txq_len) % q.len()];
+            slot.0 = frame.len() as u16;
+            slot.1 = shard as u8;
+            slot.2[..frame.len()].copy_from_slice(frame);
+            self.txq_len += 1;
+            self.set_flags(TX, 0);
+            // A buffer may have come free before interrupts were on.
+            self.drain_txq();
+            return;
+        }
+        self.put_tx(frame, shard);
+    }
+
+    fn tx_room(&mut self) -> bool {
         if self.tx_busy.iter().all(|&b| b) {
             self.reclaim_tx();
         }
+        self.tx_busy.iter().any(|&b| !b)
+    }
+
+    /// Queued frames into the buffers that came free.
+    fn drain_txq(&mut self) {
+        while self.txq_len > 0 && self.tx_room() {
+            let q = txq();
+            let (len, shard, f) = &q[self.txq_head];
+            let shard = *shard as usize;
+            let f = &f[..*len as usize];
+            // SAFETY of the copy: the frame stays in the queue's slot.
+            let frame: &[u8] = unsafe { core::slice::from_raw_parts(f.as_ptr(), f.len()) };
+            self.put_tx(frame, shard);
+            self.txq_head = (self.txq_head + 1) % q.len();
+            self.txq_len -= 1;
+        }
+        if self.txq_len == 0 {
+            self.set_flags(TX, NO_INTERRUPT);
+        }
+    }
+
+    /// A frame of `shard` has left the queue: its transmit credit goes
+    /// back, in batches.
+    fn tx_done(&mut self, shard: usize) {
+        self.tx_owed[shard] += 1;
+        if self.tx_owed[shard] >= TX_BATCH {
+            let s = self.shards[shard];
+            if s != NO_CAP && rt::send(s, NO_CAP, &Message::with(tag!("tcredit"), [self.tx_owed[shard] as u64])).is_ok() {
+                self.tx_owed[shard] = 0;
+            }
+        }
+    }
+
+    fn put_tx(&mut self, frame: &[u8], shard: usize) {
+        self.tx_done(shard);
         let Some(i) = self.tx_busy.iter().position(|b| !b) else {
             self.tx_dropped += 1;
             return;
         };
-        if !self.live || frame.len() + HDR > BUF {
-            self.tx_dropped += 1;
-            return;
-        }
         let off = Self::buf_off(TX, i);
         unsafe {
             core::ptr::write_bytes(self.mem::<u8>(off), 0, HDR);
@@ -303,30 +425,95 @@ impl Net {
         self.desc(TX, i, self.pa(off), (HDR + frame.len()) as u32, 0);
         self.tx_busy[i] = true;
         self.post(TX, i);
-        self.kick(TX);
+        // One notification for every frame queued behind this one: a
+        // `#kick` to ourselves comes after the `#tx` messages already in
+        // our mailbox. Each notification is an exit into QEMU, which
+        // waits for QEMU's main thread.
+        if !self.kick_pending {
+            if self.me != NO_CAP && rt::send(self.me, NO_CAP, &Message::new(tag!("kick"))).is_ok() {
+                self.kick_pending = true;
+            } else {
+                self.kick(TX);
+            }
+        }
         self.tx += 1;
     }
 
+    /// The shards a frame goes to: one, or all (`None`).
+    fn steer(&self, f: &[u8]) -> Option<usize> {
+        let n = self.nshards.max(1);
+        if f.len() < 14 {
+            return Some(0);
+        }
+        match u16::from_be_bytes([f[12], f[13]]) {
+            0x0806 => None,
+            0x0800 if f.len() >= 34 && f[23] == 6 => {
+                let ihl = (f[14] & 0xf) as usize * 4;
+                if f.len() < 14 + ihl + 4 {
+                    return Some(0);
+                }
+                let t = &f[14 + ihl..];
+                let (sport, dport) = (u16::from_be_bytes([t[0], t[1]]), u16::from_be_bytes([t[2], t[3]]));
+                if dport != STEERED_PORT {
+                    return Some(0);
+                }
+                let ip = u32::from_be_bytes([f[26], f[27], f[28], f[29]]) as u64;
+                Some((mix(self.key ^ ip << 32 ^ (sport as u64) << 16 ^ dport as u64) % n as u64) as usize)
+            }
+            _ => Some(0),
+        }
+    }
+
+    fn has_credit(&self, to: Option<usize>) -> bool {
+        match to {
+            Some(k) => self.credit[k] > 0,
+            None => self.credit[..self.nshards.max(1)].iter().all(|&c| c > 0),
+        }
+    }
+
+    fn deliver(&mut self, k: usize, frame: &[u8]) {
+        let m = Message::with(tag!("frame"), [frame.len() as u64]);
+        if self.shards[k] == NO_CAP || rt::send_buf(self.shards[k], NO_CAP, &m, frame).is_err() {
+            self.rx_dropped += 1;
+        } else {
+            self.rx += 1;
+            if self.credit[k] != i64::MAX {
+                self.credit[k] -= 1;
+            }
+        }
+    }
+
     /// Pass at most `BATCH` received frames on and free finished transmit
-    /// buffers. True if more frames are waiting.
+    /// buffers. True if more frames are waiting; `blocked` if the next
+    /// frame's shard has no credit (it waits for `#fcredit`).
     fn complete(&mut self) -> bool {
         let mut reposted = false;
         let mut n = 0;
-        while n < BATCH && self.credit > 0 {
-            let Some((i, len)) = self.next_used(RX) else { break };
+        self.blocked = false;
+        while n < BATCH {
+            let Some((i, len)) = self.peek_used(RX) else { break };
+            let frame = if i < BUFS && len > HDR {
+                unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::buf_off(RX, i) + HDR), (len - HDR).min(PAYLOAD_MAX)) }
+            } else {
+                &[][..]
+            };
+            let to = self.steer(frame);
+            if !frame.is_empty() && !self.has_credit(to) {
+                self.blocked = true;
+                break;
+            }
+            let _ = self.next_used(RX);
             n += 1;
             if i >= BUFS {
                 continue;
             }
-            if len > HDR {
-                let frame = unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::buf_off(RX, i) + HDR), (len - HDR).min(PAYLOAD_MAX)) };
-                let m = Message::with(tag!("frame"), [frame.len() as u64]);
-                if self.stack == NO_CAP || rt::send_buf(self.stack, NO_CAP, &m, frame).is_err() {
-                    self.rx_dropped += 1;
-                } else {
-                    self.rx += 1;
-                    if self.credit != i64::MAX {
-                        self.credit -= 1;
+            if !frame.is_empty() {
+                match to {
+                    Some(k) => self.deliver(k, frame),
+                    None => {
+                        for k in 0..self.nshards.max(1) {
+                            self.deliver(k, frame);
+                        }
                     }
                 }
             }
@@ -337,8 +524,8 @@ impl Net {
             self.kick(RX);
         }
         self.reclaim_tx();
-        // Out of credit: the rest waits for `#fcredit`, not for `#poll`.
-        self.credit > 0 && self.pending(RX)
+        self.drain_txq();
+        !self.blocked && self.pending(RX)
     }
 
     /// One pass of interrupt-free polling: handle a batch, and either come
@@ -348,7 +535,7 @@ impl Net {
             return;
         }
         let mut more = self.complete();
-        if self.credit <= 0 {
+        if self.blocked {
             // Interrupts stay off; `#fcredit` brings us back.
             return;
         }
@@ -370,6 +557,15 @@ impl Net {
     }
 }
 
+/// A 64-bit mixer (splitmix64's finaliser).
+fn mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ x >> 31
+}
+
 fn net(_state: usize, d: &Delivery) {
     let n = unsafe { &mut *core::ptr::addr_of_mut!(N) };
     match d.tag {
@@ -383,9 +579,16 @@ fn net(_state: usize, d: &Delivery) {
             n.line = rt::keep(d.caps[1]).expect("line cap");
         }
         t if t == tag!("attach") => {
-            n.stack = rt::keep(d.caps[0]).expect("stack cap");
-            n.me = rt::keep(d.caps[1]).unwrap_or(NO_CAP);
-            n.credit = if d.data[0] == 0 { i64::MAX } else { d.data[0] as i64 };
+            let k = d.data[1] as usize;
+            if k < MAX_SHARDS {
+                n.shards[k] = rt::keep(d.caps[0]).expect("stack cap");
+                n.credit[k] = if d.data[0] == 0 { i64::MAX } else { d.data[0] as i64 };
+                n.nshards = n.nshards.max(k + 1);
+            }
+            if n.me == NO_CAP {
+                n.me = rt::keep(d.caps[1]).unwrap_or(NO_CAP);
+                n.key = mix(rt::time() ^ 0x5bd1_e995);
+            }
         }
         t if t == tag!("init") => {
             n.init = rt::keep(d.reply).expect("init continuation");
@@ -424,7 +627,7 @@ fn net(_state: usize, d: &Delivery) {
             rt::println!("net: #phys failed");
             let _ = rt::send(n.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }
-        t if t == tag!("tx") => n.transmit(unsafe { d.payload() }),
+        t if t == tag!("tx") => n.transmit(unsafe { d.payload() }, d.data[0] as usize),
         t if t == tag!("stats") => {
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [n.rx, n.tx, n.rx_dropped, n.tx_dropped]));
         }
@@ -435,16 +638,25 @@ fn net(_state: usize, d: &Delivery) {
                 n.set_flags(RX, NO_INTERRUPT);
             }
             let _ = rt::send(n.line, NO_CAP, &Message::new(tag!("ack")));
+            if n.txq_len > 0 {
+                n.drain_txq();
+            }
             if !n.polling {
                 n.poll();
             }
         }
         t if t == tag!("fcredit") => {
-            let was_out = n.credit <= 0;
-            n.credit = n.credit.saturating_add(d.data[0] as i64);
-            if was_out && !n.polling {
+            let k = d.data[1] as usize;
+            if k < MAX_SHARDS {
+                n.credit[k] = n.credit[k].saturating_add(d.data[0] as i64);
+            }
+            if n.blocked && !n.polling {
                 n.poll();
             }
+        }
+        t if t == tag!("kick") => {
+            n.kick_pending = false;
+            n.kick(TX);
         }
         t if t == tag!("poll") => {
             n.polling = false;
