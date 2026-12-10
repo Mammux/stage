@@ -13,6 +13,7 @@ mod boot;
 mod proxies;
 mod revoke;
 mod run;
+mod supervise;
 
 // The image header the kernel reads: handler entries by role, then state
 // pointers, then the end of the image's memory.
@@ -23,7 +24,7 @@ core::arch::global_asm!(
     .ascii "STAGEIMG"
     .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
     .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, flooder_main
-    .dword bufpeer_main, bench_caretaker_main, revoke_demo_main, 0
+    .dword bufpeer_main, bench_caretaker_main, revoke_demo_main, supervise_demo_main
     .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, BENCH_CARE, 0, 0
     .dword __image_end
 "#
@@ -245,7 +246,7 @@ fn bufpeer(_state: usize, d: &Delivery) {
     }
 }
 
-fn root(_state: usize, d: &Delivery) {
+fn root(_state: usize, d: &'static Delivery) {
     if d.tag == tag!("boot") || boot::active() {
         return boot::handle(d);
     }

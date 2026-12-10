@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "revoke", "reclaim"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "revoke", "supervise", "reclaim"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -83,6 +83,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
         "revoke" => revoke_demo(cx, done),
+        "supervise" => supervise_demo(cx, done, tb),
         "reclaim" => reclaim_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
@@ -527,6 +528,41 @@ fn revoke_demo(cx: &mut Ctx, done: ActorId) {
         let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
     }
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Direction 11: supervision and the name server from `rt::supervisor`
+/// and `rt::nameserver` (see user/root/src/supervise.rs), in one user
+/// domain.
+fn supervise_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+
+    const CHECKS: u64 = 10;
+    let svc = crate::SERVICES.get().unwrap();
+    let dom = Domain::new().expect("out of memory");
+    let h = dom.load_image(USER_IMAGE).expect("bad user image");
+    let demo = user::spawn(&dom, h.entries[15] as usize, 0);
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("done") {
+            let d = env.msg.data;
+            let ok = d[0] == 1 && d[1] == CHECKS && d[2] == 4 && d[3] == 0;
+            kprintln!(
+                "RESULT supervise: {} of {CHECKS} checks ran, all passed: {}; a was restarted {} time(s), b {} time(s), then the supervisor gave up: {ok}",
+                d[1], d[0] == 1, d[2], d[3]
+            );
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = dom.caps.lock();
+        for id in [svc.spawn, reporter, demo] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Actor { id: svc.timer, rights: abi::rights::SEND, badge: 0 });
+    }
+    cx.send(demo, None, Message::with(tag!("start"), [tb])).unwrap();
 }
 
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each

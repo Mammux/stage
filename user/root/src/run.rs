@@ -17,7 +17,7 @@
 //! Failures answer the shell with `#failed` and a reason as payload. One
 //! `#run` at a time; another while one is in progress fails with "busy".
 
-use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
+use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
 use rt::println;
 
 /// Where programs are read to before they are loaded: 128 KiB in the root
@@ -85,7 +85,9 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
     let r = unsafe { &mut *core::ptr::addr_of_mut!(R) };
     match d.tag {
         t if t == tag!("ls") => {
-            let _ = rt::send(fs, d.reply, &Message::new(tag!("list")));
+            if rt::send(fs, d.reply, &Message::new(tag!("list"))).is_err() {
+                let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the file system is restarting");
+            }
             return;
         }
         t if t == tag!("revoke") => {
@@ -127,6 +129,11 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
     }
     if r.phase == Phase::Idle || !d.is_reply(r.expect) {
         return;
+    }
+    if d.kind == kind::BROKEN {
+        // The file system or the block driver died with our request
+        // (direction 11: its supervisor restarts it; try again).
+        return fail(r, "a service died with the request");
     }
     if d.tag == tag!("error") {
         let why = match r.phase {

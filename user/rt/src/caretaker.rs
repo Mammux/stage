@@ -28,6 +28,11 @@
 //! the target, and the target answers the client directly. The target
 //! sees the badge of the caretaker's capability, not the client's.
 //!
+//! The grantor can also point the caretaker at another capability with
+//! `#retarget` ([`retarget`]): a supervisor does that when it restarts the
+//! service behind it (direction 11), so clients keep a working forward
+//! capability across restarts.
+//!
 //! Not transitive: capabilities passed back through a caretaker are not
 //! wrapped in caretakers of their own (a membrane can come later).
 //!
@@ -104,6 +109,18 @@ impl Caretaker {
                 // Only a failed send returns: the target is gone or full.
                 self.forwarded -= 1;
                 refuse(d, e);
+            }
+            REVOKE if d.tag == tag!("retarget") => {
+                // Direction 11: a supervisor points the caretaker at the
+                // restarted service, so clients keep their capability.
+                if self.revoked {
+                    return refuse(d, Error::Dead);
+                }
+                let Ok(new) = crate::keep(d.caps[0]) else {
+                    return refuse(d, Error::BadCap);
+                };
+                let _ = drop_cap(core::mem::replace(&mut self.target, new));
+                let _ = send(d.reply, NO_CAP, &Message::new(tag!("ok")));
             }
             REVOKE if d.tag == tag!("revoke") => {
                 if self.revoked {
@@ -189,6 +206,16 @@ pub async fn caretaker(
     }
     let actor = crate::keep(d.caps[0])?;
     take(actor, target, spawn)
+}
+
+/// Point the caretaker at `target` instead (direction 11): `#retarget`
+/// through the revoke capability, so the clients' forward capabilities
+/// reach a restarted service. The caretaker owns `target` from now on.
+/// `reply` gets `#ok`, or `#error(Dead)` once revoked.
+pub fn retarget(revoker: CapSlot, target: CapSlot, reply: CapSlot) -> Result<u64, Error> {
+    let mut m = Message::new(tag!("retarget"));
+    m.caps[0] = target;
+    send(revoker, reply, &m)
 }
 
 /// Revoke: `#revoke` through the revoke capability, with `reply` (a reply

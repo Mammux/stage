@@ -2,8 +2,17 @@
 //!
 //! The disk holds a `STAGEARC` archive (the same format as the initial
 //! archive, with every file starting on a 512-byte sector). `#start` with
-//! caps [block driver] and a continuation: the actor reads the directory
+//! caps [name server lookup capability] and a continuation: the actor
+//! looks the block driver up by name (direction 11), reads the directory
 //! from the first four sectors and answers `#ok(files)`.
+//!
+//! The block driver can be restarted under a new actor by its supervisor.
+//! When a send to it fails with `Dead`, the file system keeps the
+//! request, looks `blk` up again (waiting until it is registered) and
+//! sends it to the new driver. Requests that were already at the old
+//! driver were the caller's: their continuations break with `HolderDead`.
+//! `#crash` through the unbadged capability faults on purpose, to try out
+//! supervision.
 //!
 //! - `#open` + name payload, with a continuation: `#file(index, size)`, or
 //!   `#error` if there is no such file.
@@ -17,20 +26,113 @@
 #![no_std]
 #![no_main]
 
-use rt::abi::{tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
+use rt::abi::{tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
+use rt::exec::{ask, Executor};
 
 const SECTOR: u64 = 512;
 const MAX_FILES: usize = (PAYLOAD_MAX - 16) / 32;
 
+/// Reads that wait for the block driver to come back.
+const PENDING: usize = 8;
+
 struct Fs {
+    names: CapSlot,
     blk: CapSlot,
-    start: CapSlot,
-    dir_badge: u64,
     count: usize,
     files: [ArchiveEntry; MAX_FILES],
+    /// `(continuation, sector, count)` of reads the old driver refused.
+    pending: [(CapSlot, u64, u64); PENDING],
+    reconnecting: bool,
+    exec: Executor<2, 32>,
 }
 
-static mut FS: Fs = Fs { blk: NO_CAP, start: NO_CAP, dir_badge: 0, count: 0, files: [ArchiveEntry { name: [0; 16], offset: 0, len: 0 }; MAX_FILES] };
+static mut FS: Fs = Fs {
+    names: NO_CAP,
+    blk: NO_CAP,
+    count: 0,
+    files: [ArchiveEntry { name: [0; 16], offset: 0, len: 0 }; MAX_FILES],
+    pending: [(NO_CAP, 0, 0); PENDING],
+    reconnecting: false,
+    exec: Executor::new(),
+};
+
+/// The actor's state. Tasks call this afresh after every `.await`.
+fn me() -> &'static mut Fs {
+    unsafe { &mut *core::ptr::addr_of_mut!(FS) }
+}
+
+/// Find the block driver by name, waiting until one is registered.
+async fn find_blk() -> bool {
+    match rt::nameserver::lookup(me().names, tag!("blk"), true).await {
+        Ok(c) => {
+            let fs = me();
+            if fs.blk != NO_CAP {
+                let _ = rt::drop_cap(fs.blk);
+            }
+            fs.blk = c;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// `#start`: find the driver, read the directory, answer `k`.
+async fn start(k: CapSlot) {
+    let mut reply = Message::with(tag!("error"), [Error::Dead.code() as u64]);
+    // A driver that dies under us is looked up again, a few times.
+    for _ in 0..4 {
+        if !find_blk().await {
+            break;
+        }
+        let count = (PAYLOAD_MAX as u64) / SECTOR;
+        let Ok(a) = ask(me().blk, &Message::with(tag!("read"), [0, count])) else { continue };
+        let d = a.await;
+        if d.tag != tag!("done") {
+            continue;
+        }
+        let ok = d.data[0] == 0;
+        reply = match ok.then(|| load_dir(me(), d.payload())).flatten() {
+            Some(n) => {
+                rt::println!("fs: {} file(s) on disk", n);
+                Message::with(tag!("ok"), [n as u64])
+            }
+            None => {
+                rt::println!("fs: no archive on disk");
+                Message::with(tag!("error"), [Error::BadAddr.code() as u64])
+            }
+        };
+        break;
+    }
+    let _ = rt::send(k, NO_CAP, &reply);
+}
+
+/// The driver we knew is gone: find the new one and send it the reads
+/// that waited. A driver that dies again meanwhile is looked up again.
+async fn reconnect() {
+    rt::println!("fs: the block driver is gone; looking it up by name again");
+    for _ in 0..8 {
+        if !find_blk().await {
+            break;
+        }
+        let fs = me();
+        for p in fs.pending.iter_mut().filter(|p| p.0 != NO_CAP) {
+            match rt::send(fs.blk, p.0, &Message::with(tag!("read"), [p.1, p.2])) {
+                Err(Error::Dead) => {}
+                _ => p.0 = NO_CAP,
+            }
+        }
+        if fs.pending.iter().all(|p| p.0 == NO_CAP) {
+            fs.reconnecting = false;
+            return;
+        }
+    }
+    let fs = me();
+    for p in fs.pending.iter_mut().filter(|p| p.0 != NO_CAP) {
+        error(p.0, Error::Dead);
+        p.0 = NO_CAP;
+    }
+    fs.reconnecting = false;
+}
 
 fn name(e: &ArchiveEntry) -> &[u8] {
     &e.name[..e.name.iter().position(|&c| c == 0).unwrap_or(16)]
@@ -89,28 +191,20 @@ fn listing(fs: &Fs, out: &mut [u8; PAYLOAD_MAX]) -> usize {
     len
 }
 
-fn fs(_state: usize, d: &Delivery) {
-    let fs = unsafe { &mut *core::ptr::addr_of_mut!(FS) };
+fn fs(_state: usize, d: &'static Delivery) {
+    let fs = me();
+    if fs.exec.deliver(d) {
+        return;
+    }
     match d.tag {
-        t if t == tag!("start") => {
-            fs.blk = rt::keep(d.caps[0]).expect("block driver cap");
-            fs.start = rt::keep(d.reply).expect("start continuation");
-            let count = (PAYLOAD_MAX as u64) / SECTOR;
-            fs.dir_badge = rt::send(fs.blk, REPLY_NEW, &Message::with(tag!("read"), [0, count])).unwrap_or(0);
+        t if t == tag!("start") && fs.names == NO_CAP => {
+            fs.names = rt::keep(d.caps[0]).expect("name server cap");
+            let k = rt::keep(d.reply).expect("start continuation");
+            let _ = fs.exec.spawn(start(k));
         }
-        t if t == tag!("done") && d.is_reply(fs.dir_badge) => {
-            let ok = d.data[0] == 0;
-            let reply = match ok.then(|| load_dir(fs, unsafe { d.payload() })).flatten() {
-                Some(n) => {
-                    rt::println!("fs: {} file(s) on disk", n);
-                    Message::with(tag!("ok"), [n as u64])
-                }
-                None => {
-                    rt::println!("fs: no archive on disk");
-                    Message::with(tag!("error"), [Error::BadAddr.code() as u64])
-                }
-            };
-            let _ = rt::send(fs.start, NO_CAP, &reply);
+        t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
+            rt::println!("fs: crashing on request");
+            rt::crash();
         }
         t if t == tag!("open") => {
             let want = unsafe { d.payload() };
@@ -131,10 +225,28 @@ fn fs(_state: usize, d: &Delivery) {
                 return error(d.reply, Error::BadAddr);
             }
             let sectors = (e.len - off).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
-            let m = Message::with(tag!("read"), [(e.offset + off) / SECTOR, sectors]);
+            let sector = (e.offset + off) / SECTOR;
+            let m = Message::with(tag!("read"), [sector, sectors]);
             // The caller's continuation goes along: the driver answers it.
-            if rt::send(fs.blk, d.reply, &m).is_err() {
-                error(d.reply, Error::Dead);
+            // While we look for a restarted driver, reads wait.
+            let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, d.reply, &m) };
+            match sent {
+                Ok(_) => {}
+                Err(Error::Dead) => match (fs.pending.iter().position(|p| p.0 == NO_CAP), rt::keep(d.reply)) {
+                    (Some(p), Ok(k)) => {
+                        fs.pending[p] = (k, sector, sectors);
+                        if !fs.reconnecting {
+                            fs.reconnecting = true;
+                            if let Err(f) = fs.exec.spawn(reconnect()) {
+                                drop(f);
+                                fs.reconnecting = false;
+                            }
+                        }
+                    }
+                    (_, Ok(k)) => error(k, Error::Full),
+                    _ => {}
+                },
+                Err(e) => error(d.reply, e),
             }
         }
         t if t == tag!("list") => {

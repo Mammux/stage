@@ -12,9 +12,13 @@
 //! `.await`s instead of keeping a badge per request. While a command runs,
 //! typed input queues; when its task ends, the prompt comes back.
 //!
-//! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
-//! `run <program>`, `revoke`, `trace on|off|dump`, `ping [address]`,
-//! `netstat`, `netloss <n>`, `exit`. `ping`, `netstat` and `netloss` ask
+//! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
+//! `ls`, `run <program>`, `revoke`, `names`, `trace on|off|dump`,
+//! `ping [address]`, `netstat`, `netloss <n>`, `exit`. `crash blk` and
+//! `crash fs` ask the root actor, which supervises the block driver and
+//! the file system (direction 11), to make that service fault; it answers
+//! once it has restarted it, and the next `ls` or `run` works without a
+//! reboot. `names` lists what the name server has registered. `ping`, `netstat` and `netloss` ask
 //! the TCP/IP stack. `ls` asks the file system actor through a caretaker
 //! (direction 10, revocation); `revoke` asks the root actor to revoke that
 //! capability, after which `ls` fails with `Dead`. `run` asks the root
@@ -51,7 +55,7 @@ struct Shell {
     /// connection badge).
     ok: bool,
     disk: bool,
-    caps: Names<12>,
+    caps: Names<14>,
     exec: Executor<2, 64>,
     /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
@@ -231,9 +235,42 @@ async fn ls() {
             write(b"\r\n");
         }
         say!("{} file(s)", d.data[0]);
+    } else if d.tag == tag!("failed") {
+        say!("ls: {}", core::str::from_utf8(d.payload()).unwrap_or("failed"));
     } else {
         say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" });
     }
+}
+
+/// `crash <service>` (direction 11): the root actor, which supervises the
+/// driver and service domains, makes the service fault and answers once
+/// it has restarted it.
+async fn crash_service(name: [u8; 128], len: usize) {
+    let service = core::str::from_utf8(&name[..len]).unwrap_or("?");
+    let Ok(a) = ask_buf(cap(tag!("root")), &Message::new(tag!("crash")), &name[..len]) else { return };
+    let d = a.await;
+    match d.tag {
+        t if t == tag!("restarted") => say!("crash {}: the supervisor restarted {} (restart {})", service, service, d.data[0]),
+        t if t == tag!("failed") => say!("crash {}: {}", service, core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        _ => say!("crash {}: no answer", service),
+    }
+}
+
+/// `names`: what the name server has registered.
+async fn names() {
+    let Some(d) = answer(cap(tag!("names")), Message::new(tag!("list"))).await else {
+        return say!("names: no name server");
+    };
+    if d.tag != tag!("names") {
+        return say!("names: no answer");
+    }
+    let mut o = Out { buf: [0; 256], len: 0 };
+    let _ = write!(o, "names: {} registered:", d.data[0]);
+    for n in d.payload().split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let _ = write!(o, " {}", core::str::from_utf8(n).unwrap_or("?"));
+    }
+    let _ = o.write_str("\r\n");
+    write(&o.buf[..o.len]);
 }
 
 async fn revoke() {
@@ -345,7 +382,7 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, revoke, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -389,10 +426,20 @@ fn run(cmd: &str) {
         }
         "echo" => say!("{}", rest),
         "time" => return start(time(), After::Prompt),
-        "crash" => {
+        "crash" if rest.trim().is_empty() => {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);
         }
+        "crash" if !s.disk => say!("crash: no supervised services without a disk"),
+        "crash" => {
+            let name = rest.trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(buf.len());
+            buf[..n].copy_from_slice(&name[..n]);
+            say!("crash {}: asking the supervisor to make it fault", rest.trim());
+            return start(crash_service(buf, n), After::Prompt);
+        }
+        "names" => return start(names(), After::Prompt),
         "exit" => return start(exit(), After::Nothing),
         _ => say!("unknown command: {}", word),
     }

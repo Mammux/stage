@@ -1,33 +1,49 @@
-//! Booting the system (milestone 5c): the root actor's user-space ELF
-//! loader.
+//! Booting the system (milestone 5c), and supervising its services
+//! (direction 11).
 //!
-//! On `#boot(archive_len, timebase_hz)` the root actor finds the programs in
-//! the initial archive (mapped read-only at `ARCHIVE_BASE`) and, for each:
-//! asks the spawn actor for a domain, asks the memory actor to `#alloc` the
-//! pages of every loadable segment and `#load` the file bytes into them,
-//! waits for `#sync`, and asks the spawn actor for an actor at the ELF
-//! entry. Then it maps the UART into the console driver's domain and wires
-//! console driver and shell together. Every step is a message; the root
-//! actor's handler is a state machine over the replies.
+//! On `#boot(archive_len, timebase_hz, devices)` the root actor starts one
+//! `rt::exec` task that does the whole boot, one `ask` after another. For
+//! each program it finds the ELF in the initial archive (mapped read-only
+//! at `ARCHIVE_BASE`), asks the spawn actor for a domain, asks the memory
+//! actor to `#alloc` the pages of every loadable segment and `#load` the
+//! file bytes into them, waits for `#sync`, and asks the spawn actor for an
+//! actor at the ELF entry (`load_program`, the user-space ELF loader).
+//! Then it maps the UART into the console driver's domain and starts a
+//! name server (`rt::nameserver`) in its own domain.
 //!
-//! With a disk (milestone 7) it also starts the virtio-blk driver and the
-//! file system actor: it maps the device registers into the driver's
-//! domain, hands the driver the memory actor, its own domain, the DMA
-//! capability and the IRQ line, waits for `#init` to answer, starts the
-//! file system on top and `#alloc`s the buffer that programs from disk are
-//! read into (see `run.rs`).
+//! With a disk (milestone 7), the virtio-blk driver and the file system
+//! are children of a one-for-one supervisor (`rt::supervisor`, direction
+//! 11): at most three restarts in ten seconds. `start_blk` maps the device
+//! registers into a fresh driver domain (the memory actor hands the
+//! register capability back, so this works again on a restart), hands the
+//! driver the memory actor, its own domain, the DMA capability and the IRQ
+//! line, and waits for `#init` to answer. `start_fs` hands the file system
+//! a lookup capability to the name server: it finds the driver by name. The
+//! supervisor publishes both under their names. The shell reaches the file
+//! system through a caretaker (direction 10), which `start_fs` points at
+//! every new file system actor, so the shell's capability survives
+//! restarts. The root actor also allocates the buffer that programs from
+//! disk are read into (see `run.rs`).
 //!
 //! With a network card it starts the virtio-net driver, the TCP/IP stack
-//! and the echo service the same way: map the card's registers into the
-//! driver's domain, hand it the memory actor, its domain, the DMA
-//! capability, its IRQ line and the stack, wait for `#init` to answer with
-//! the MAC address, then start the stack on top and the echo service on
-//! the stack. The shell gets the stack for `ping` and `netstat`. Only then
-//! does the shell get `#ready`.
+//! and the echo service: map the card's registers into the driver's
+//! domain, hand it the memory actor, its domain, the DMA capability, its
+//! IRQ line and the stack, wait for `#init` to answer with the MAC address,
+//! then start the stack on top and the echo service on the stack. The
+//! shell gets the stack for `ping` and `netstat`. Only then does the shell
+//! get `#ready`.
+//!
+//! After boot the root actor serves the shell: `#ls`, `#run` and `#revoke`
+//! (see `run.rs`), and `#crash` with a service's name as payload, which
+//! makes that child fault on purpose and answers `#restarted(restarts)`
+//! once the supervisor has it back, or `#failed`.
 
 use rt::abi::layout::ARCHIVE_BASE;
-use rt::abi::{prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
+use rt::abi::{down, kind, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
+use rt::exec::{ask, Executor, Reply};
+use rt::nameserver::{NameServer, Names};
 use rt::println;
+use rt::supervisor::{Child, Event, Supervisor};
 
 // Slots the kernel fills before `#boot`.
 const TIMER: CapSlot = CapSlot(0);
@@ -42,111 +58,88 @@ pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
 const TRACER: CapSlot = CapSlot(8);
 // Only with a disk or a network card:
 const DMA: CapSlot = CapSlot(9);
-// Only with a disk:
-const BLK_MMIO: CapSlot = CapSlot(10);
+// Only with a disk (the register capability moves to a new slot each time
+// the memory actor hands it back):
 const BLK_LINE: CapSlot = CapSlot(11);
 // The network card's registers and line come after the disk's, if any.
 
-const PROGRAMS: [&str; 7] = ["console", "shell", "blk", "fs", "net", "tcpip", "echod"];
-const CONSOLE: usize = 0;
-const SHELL: usize = 1;
-const BLK: usize = 2;
-const FS: usize = 3;
-const NET: usize = 4;
-const TCPIP: usize = 5;
-const ECHOD: usize = 6;
 /// Where the drivers see their device registers.
 const UART_VA: u64 = 0x1000_0000;
 const BLK_VA: u64 = 0x1000_0000;
 const NET_VA: u64 = 0x1000_0000;
 
-#[derive(Clone, Copy, PartialEq)]
-enum Phase {
-    Idle,
-    Domain,
-    Synced,
-    Actor,
-    Mmio,
-    BlkMmio,
-    BlkInit,
-    FsStart,
-    Buffer,
-    Caretaker,
-    NetMmio,
-    NetInit,
-    StackUp,
-    EchoUp,
-    Done,
-}
+/// The supervised children.
+const BLK: usize = 0;
+const FS: usize = 1;
+/// At most this many restarts in `PERIOD_S` seconds.
+const INTENSITY: usize = 3;
+const PERIOD_S: u64 = 10;
 
 struct Boot {
-    phase: Phase,
-    prog: usize,
-    expect: u64,
+    started: bool,
+    booted: bool,
     timebase: u64,
     archive_len: usize,
     disk: bool,
     net: bool,
-    domains: [CapSlot; 7],
-    actors: [CapSlot; 7],
-    entry: u64,
+    console: CapSlot,
+    blk_mmio: CapSlot,
+    names: Option<Names>,
+    net_stack: CapSlot,
+    /// A shell's `#crash`: the child and the shell's continuation.
+    crash: Option<(usize, CapSlot)>,
 }
 
 static mut B: Boot = Boot {
-    phase: Phase::Idle,
-    prog: 0,
-    expect: 0,
+    started: false,
+    booted: false,
     timebase: 0,
     archive_len: 0,
     disk: false,
     net: false,
-    domains: [NO_CAP; 7],
-    actors: [NO_CAP; 7],
-    entry: 0,
+    console: NO_CAP,
+    blk_mmio: CapSlot(10),
+    names: None,
+    net_stack: NO_CAP,
+    crash: None,
 };
 
-impl Boot {
-    fn wanted(&self, prog: usize) -> bool {
-        match prog {
-            CONSOLE | SHELL => true,
-            BLK | FS => self.disk,
-            _ => self.net,
-        }
-    }
-    /// The next program to load from `self.prog` on, if any is left.
-    fn next_program(&mut self) -> bool {
-        while self.prog < PROGRAMS.len() && !self.wanted(self.prog) {
-            self.prog += 1;
-        }
-        self.prog < PROGRAMS.len()
-    }
-    fn net_slots(&self) -> (CapSlot, CapSlot) {
-        let first = if self.disk { 12 } else { 10 };
-        (CapSlot(first), CapSlot(first + 1))
-    }
+static mut EXEC: Executor<4, 192> = Executor::new();
+static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
+static mut NS: NameServer = NameServer::new();
+rt::nameserver_entry!(nameserver_main);
+
+/// The root actor's state. Tasks call these afresh after every `.await`.
+fn b() -> &'static mut Boot {
+    unsafe { &mut *core::ptr::addr_of_mut!(B) }
+}
+fn sup() -> &'static mut Supervisor<2> {
+    unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
+}
+fn exec() -> &'static mut Executor<4, 192> {
+    unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
 pub fn active() -> bool {
-    unsafe { B.phase != Phase::Idle }
+    b().started
 }
 
 fn fail(what: &str) {
     println!("root: boot failed: {}", what);
     let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [0, 0]));
-    unsafe { B.phase = Phase::Done };
 }
 
-fn ask(b: &mut Boot, target: CapSlot, m: &Message, next: Phase) {
-    match rt::send(target, REPLY_NEW, m) {
-        Ok(badge) => {
-            b.expect = badge;
-            b.phase = next;
-        }
-        Err(e) => {
-            println!("root: send failed: {:?}", e);
-            fail("send");
-        }
+/// Ask and wait: the answer, or the error it carries (`Dead` if the
+/// request broke).
+async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
+    let d = ask(target, m)?.await;
+    if d.kind == kind::BROKEN {
+        return Err(Error::Dead);
     }
+    if d.tag == tag!("error") {
+        return Err(Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap));
+    }
+    Ok(d)
 }
 
 fn archive() -> &'static [u8] {
@@ -223,17 +216,6 @@ pub fn load(elf: &[u8], dom: CapSlot) -> Result<u64, &'static str> {
     Ok(u64_at(elf, 0x18))
 }
 
-/// The caretaker in front of the shell's file system capability
-/// (direction 10), and the capabilities it gave out.
-static mut FS_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
-rt::caretaker_entry!(fs_caretaker_main);
-pub static mut SHELL_FS: Option<rt::caretaker::Revocable> = None;
-
-fn start_program(b: &mut Boot) {
-    println!("root: loading {}", PROGRAMS[b.prog]);
-    ask(b, SPAWN, &Message::new(tag!("domain")), Phase::Domain);
-}
-
 /// Badges of the SEND-only capabilities root hands to clients (design
 /// review 2, change I). The top bit is free for a server's own badges
 /// (tcpip's connections); these use bit 62 plus a client number.
@@ -243,7 +225,7 @@ pub const CLIENT: u64 = 1 << 62;
 /// the capability on, re-badge it, nor kill the actor behind it.
 pub fn client(slot: CapSlot, n: u64) -> CapSlot {
     rt::mint(slot, CLIENT | n, rights::SEND).unwrap_or_else(|_| {
-        fail("mint client cap");
+        println!("root: cannot mint a client capability");
         NO_CAP
     })
 }
@@ -252,73 +234,292 @@ pub fn client(slot: CapSlot, n: u64) -> CapSlot {
 /// badges, and for domain and DMA capabilities, which have none).
 fn only(slot: CapSlot, r: u8) -> CapSlot {
     rt::mint(slot, 0, r).unwrap_or_else(|_| {
-        fail("mint attenuated cap");
+        println!("root: cannot mint an attenuated capability");
         NO_CAP
     })
 }
 
 /// `#grant` with named capabilities (`rt::names`).
-fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) {
-    if rt::names::grant(to, caps).is_err() {
-        fail("grant");
-    }
+fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<(), &'static str> {
+    rt::names::grant(to, caps).map(|_| ()).map_err(|_| "grant")
 }
 
-fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) {
+fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Error> {
     let mut m = Message::with(tag, [data]);
     m.caps = caps;
-    if rt::send(to, NO_CAP, &m).is_err() {
-        fail("grant");
+    rt::send(to, NO_CAP, &m).map(|_| ())
+}
+
+/// The user-space ELF loader: a fresh domain with `name` from the initial
+/// archive loaded into it, and an actor at its entry. Returns the domain
+/// (all rights) and the actor (unbadged, all rights).
+async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
+    println!("root: loading {}", name);
+    let d = call(SPAWN, &Message::new(tag!("domain"))).await?;
+    let dom = rt::keep(d.caps[0])?;
+    let started = async {
+        let elf = find(name).ok_or(Error::BadCap)?;
+        let entry = load(elf, dom).map_err(|e| {
+            println!("root: {}: {}", name, e);
+            Error::BadAddr
+        })?;
+        call(MEMORY, &Message::new(tag!("sync"))).await?;
+        let mut m = Message::with(tag!("actor"), [entry, 0]);
+        m.caps[0] = dom;
+        let d = call(SPAWN, &m).await?;
+        let actor = rt::keep(d.caps[0])?;
+        println!("root: {} started at entry {:#x}", name, entry);
+        Ok(actor)
+    };
+    match started.await {
+        Ok(actor) => Ok((dom, actor)),
+        Err(e) => {
+            let _ = rt::drop_cap(dom);
+            Err(e)
+        }
     }
 }
 
-/// Start the console driver and the shell and connect them.
-fn wire(b: &mut Boot) {
-    let (console, shell) = (b.actors[CONSOLE], b.actors[SHELL]);
+/// The caretaker in front of the shell's file system capability
+/// (direction 10), and the capabilities it gave out.
+static mut FS_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
+rt::caretaker_entry!(fs_caretaker_main);
+pub static mut SHELL_FS: Option<rt::caretaker::Revocable> = None;
+
+/// Start the virtio-blk driver in a domain of its own.
+async fn start_blk() -> Result<Child, Error> {
+    let (dom, blk) = load_program("blk").await?;
+    let up = async {
+        let mut m = Message::with(tag!("map_mmio"), [BLK_VA]);
+        m.caps = [dom, b().blk_mmio];
+        b().blk_mmio = NO_CAP;
+        let d = call(MEMORY, &m).await?;
+        // The register capability comes back, for the next restart.
+        b().blk_mmio = rt::keep(d.caps[0])?;
+        grant(blk, tag!("start"), BLK_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
+        grant(blk, tag!("grant"), 0, [only(DMA, rights::GRANT), only(BLK_LINE, rights::SEND)])?;
+        call(blk, &Message::new(tag!("init"))).await?;
+        // Clients get a badged capability without KILL; with GRANT, so
+        // the name server can hand out SEND-only copies.
+        rt::mint(blk, CLIENT | 6, rights::SEND | rights::GRANT)
+    };
+    match up.await {
+        Ok(publish) => Ok(Child { actor: blk, domain: dom, publish }),
+        Err(e) => Err(abandon(dom, blk, e)),
+    }
+}
+
+/// Start the file system in a domain of its own; it finds the driver by
+/// name.
+async fn start_fs() -> Result<Child, Error> {
+    let (dom, fs) = load_program("fs").await?;
+    let up = async {
+        let mut m = Message::new(tag!("start"));
+        m.caps[0] = b().names.ok_or(Error::BadCap)?.client()?;
+        call(fs, &m).await?;
+        // The shell's caretaker now forwards to this file system.
+        if let Some(r) = unsafe { SHELL_FS } {
+            let _ = rt::caretaker::retarget(r.revoke, client(fs, 10), NO_CAP);
+        }
+        rt::mint(fs, CLIENT | 11, rights::SEND | rights::GRANT)
+    };
+    match up.await {
+        Ok(publish) => Ok(Child { actor: fs, domain: dom, publish }),
+        Err(e) => Err(abandon(dom, fs, e)),
+    }
+}
+
+/// A start that failed half way: end the new domain.
+fn abandon(dom: CapSlot, actor: CapSlot, e: Error) -> Error {
+    let mut m = Message::new(tag!("kill"));
+    m.caps[0] = dom;
+    let _ = rt::send(SPAWN, NO_CAP, &m);
+    let _ = rt::drop_cap(dom);
+    let _ = rt::drop_cap(actor);
+    e
+}
+
+async fn start_child(i: usize) -> Result<Child, Error> {
+    match i {
+        BLK => start_blk().await,
+        _ => start_fs().await,
+    }
+}
+
+/// Restart child `i` after it went down, and answer a `#crash` that
+/// waited for it.
+async fn restart(i: usize) {
+    let r = rt::supervisor::start(sup, i, start_child).await;
+    let label = sup().label(i);
+    let n = sup().restarts(i);
+    match r {
+        Ok(()) => println!("root: {} is back (restart {})", label, n),
+        Err(e) => println!("root: {} could not be restarted: {:?}", label, e),
+    }
+    if let Some((c, k)) = b().crash {
+        if c == i {
+            b().crash = None;
+            let m = if r.is_ok() { Message::with(tag!("restarted"), [n]) } else { Message::new(tag!("failed")) };
+            let _ = rt::send_buf(k, NO_CAP, &m, if r.is_ok() { b"" } else { b"could not restart it" });
+        }
+    }
+}
+
+/// Start the console driver and the shell, then the services, and connect
+/// the shell to them.
+async fn boot() -> Result<(), &'static str> {
+    let (console_dom, console) = load_program("console").await.map_err(|_| "load console")?;
+    let (shell_dom, shell) = load_program("shell").await.map_err(|_| "load shell")?;
+    b().console = console;
+    let mut m = Message::with(tag!("map_mmio"), [UART_VA]);
+    m.caps = [console_dom, UART_MMIO];
+    call(MEMORY, &m).await.map_err(|_| "map the UART")?;
+
+    // The name server lives in the root domain.
+    let names = rt::nameserver::start(SPAWN, ROOT_DOMAIN, nameserver_main as *const () as u64, core::ptr::addr_of_mut!(NS))
+        .await
+        .map_err(|_| "name server")?;
+    b().names = Some(names);
+
+    if b().disk {
+        sup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
+        rt::supervisor::start(sup, BLK, start_child).await.map_err(|_| "start blk")?;
+        rt::supervisor::start(sup, FS, start_child).await.map_err(|_| "start fs")?;
+        let mut m = Message::with(tag!("alloc"), [crate::run::BUF_VA, crate::run::BUF_PAGES, prot::R | prot::W]);
+        m.caps[0] = ROOT_DOMAIN;
+        rt::send(MEMORY, NO_CAP, &m).map_err(|_| "alloc load buffer")?;
+        call(MEMORY, &Message::new(tag!("sync"))).await.map_err(|_| "alloc load buffer")?;
+        // Direction 10: the shell gets the file system through a caretaker
+        // in this domain, so that it can be revoked. The caretaker owns a
+        // badged SEND-only capability to the file system of its own; root
+        // keeps the real one for `run`.
+        let state = core::ptr::addr_of_mut!(FS_CARE);
+        let fs = client(sup().actor(FS), 10);
+        let r = rt::caretaker::caretaker(SPAWN, ROOT_DOMAIN, fs_caretaker_main as *const () as u64, state, fs).await.map_err(|_| "caretaker")?;
+        unsafe { SHELL_FS = Some(r) };
+    }
+    if b().net {
+        start_net().await.map_err(|_| "start the network")?;
+    }
+    wire(console, shell, shell_dom)
+}
+
+fn net_slots() -> (CapSlot, CapSlot) {
+    let first = if b().disk { 12 } else { 10 };
+    (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The network card's driver, the stack on top and the echo service on
+/// the stack.
+async fn start_net() -> Result<(), Error> {
+    let (net_dom, net) = load_program("net").await?;
+    let (_, stack) = load_program("tcpip").await?;
+    let (_, echod) = load_program("echod").await?;
+    let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
+    m.caps = [net_dom, net_slots().0];
+    call(MEMORY, &m).await?;
+    grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(net_dom, rights::MAP | rights::GRANT)])?;
+    grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
+    grant(net, tag!("attach"), 0, [client(stack, 7), NO_CAP])?;
+    let d = call(net, &Message::new(tag!("init"))).await?;
+    let mac = d.data[0];
+    // Frames that arrived before the driver's interrupt was subscribed
+    // raised no interrupt: let it look once.
+    grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
+    let mut m = Message::with(tag!("start"), [b().timebase, mac]);
+    m.caps = [client(net, 8), only(TIMER, rights::SEND)];
+    rt::send(stack, NO_CAP, &m)?;
+    // The stack's own capability, unbadged, to mint connection
+    // capabilities from; without KILL.
+    let mut m = Message::new(tag!("grant"));
+    m.caps[0] = only(stack, rights::SEND | rights::GRANT);
+    call(stack, &m).await?;
+    let mut m = Message::new(tag!("start"));
+    // The echo service passes its own capability to the stack as the
+    // listener, so that one keeps GRANT. Wait until it listens, so nothing
+    // it prints mixes with the shell's first prompt.
+    m.caps = [client(stack, 9), only(echod, rights::SEND | rights::GRANT)];
+    call(echod, &m).await?;
+    b().net_stack = stack;
+    Ok(())
+}
+
+/// Connect the console driver and the shell, and give the shell its
+/// capabilities.
+fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'static str> {
     // Every client gets a badged SEND-only capability: it can neither copy
     // it, re-badge it, nor kill the actor behind it. Capabilities a
     // program passes along as arguments (domains, its own) keep GRANT.
     // The shell holds its own domain for spawning only, so it can neither
     // map memory nor raise its own budget.
-    grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), client(shell, 1)]);
+    grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), client(shell, 1)]).map_err(|_| "start console")?;
     // The shell finds its capabilities by name (rt::names), so the order
     // of these grants does not matter.
-    grant(shell, tag!("start"), b.timebase, [NO_CAP, NO_CAP]);
-    named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))]);
-    named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))]);
-    named(shell, [(tag!("domain"), only(b.domains[SHELL], rights::SPAWN | rights::GRANT)), (0, NO_CAP)]);
-    // `ls` and `run` go to the root actor, `trace` to the trace service.
-    named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))]);
+    grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start shell")?;
+    named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))])?;
+    named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))])?;
+    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (0, NO_CAP)])?;
+    // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
+    // the trace service, `names` to the name server.
+    named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
+    if let Some(n) = b().names {
+        named(shell, [(tag!("names"), n.client().unwrap_or(NO_CAP)), (0, NO_CAP)])?;
+    }
     if let Some(r) = unsafe { SHELL_FS } {
         // `ls` goes to the file system through the caretaker; root keeps
         // the revoke capability.
-        named(shell, [(tag!("fs"), r.forward), (0, NO_CAP)]);
+        named(shell, [(tag!("fs"), r.forward), (0, NO_CAP)])?;
     }
-    if b.net {
+    if b().net {
         // `ping`, `netstat` and `netloss` go to the stack.
-        named(shell, [(tag!("net"), client(b.actors[TCPIP], 5)), (0, NO_CAP)]);
+        named(shell, [(tag!("net"), client(b().net_stack, 5)), (0, NO_CAP)])?;
     }
-    grant(shell, tag!("ready"), b.disk as u64, [NO_CAP, NO_CAP]);
+    grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");
-    b.phase = Phase::Done;
+    b().booted = true;
+    Ok(())
 }
 
-/// With a network card, start its driver; otherwise wire up the shell.
-fn start_net(b: &mut Boot) {
-    if !b.net {
-        return wire(b);
+async fn boot_task() {
+    if let Err(what) = boot().await {
+        fail(what);
     }
-    let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
-    m.caps = [b.domains[NET], b.net_slots().0];
-    ask(b, MEMORY, &m, Phase::NetMmio);
 }
 
-pub fn handle(d: &Delivery) {
-    let b = unsafe { &mut *core::ptr::addr_of_mut!(B) };
-    if b.phase == Phase::Done {
-        return crate::run::handle(d, MEMORY, SPAWN, b.actors[CONSOLE], b.actors[FS]);
+/// `#crash` from the shell: make the named child fault, and answer once
+/// the supervisor has restarted it.
+fn crash(d: &Delivery) {
+    let refuse = |why: &[u8]| {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
+    };
+    // SAFETY: the payload belongs to this delivery.
+    let label = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
+    let Some(i) = sup().index(label).filter(|_| b().disk) else {
+        return refuse(b"no such service (try blk or fs)");
+    };
+    if b().crash.is_some() {
+        return refuse(b"busy");
     }
-    if d.tag == tag!("boot") && b.phase == Phase::Idle {
+    let actor = sup().actor(i);
+    if actor == NO_CAP || sup().gave_up() {
+        return refuse(b"it is not running");
+    }
+    let Ok(k) = rt::keep(d.reply) else { return };
+    // Through our unbadged capability: only the supervisor can do this.
+    if rt::send(actor, NO_CAP, &Message::new(tag!("crash"))).is_err() {
+        let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"it is not running");
+        return;
+    }
+    b().crash = Some((i, k));
+}
+
+pub fn handle(d: &'static Delivery) {
+    if exec().deliver(d) {
+        return;
+    }
+    let b = b();
+    if d.tag == tag!("boot") && !b.started && d.is_request() {
+        b.started = true;
         b.archive_len = d.data[0] as usize;
         b.timebase = d.data[1];
         b.disk = d.data[2] & 1 != 0;
@@ -329,127 +530,34 @@ pub fn handle(d: &Delivery) {
             if b.disk { ", with a disk" } else { "" },
             if b.net { ", with a network card" } else { "" }
         );
-        return start_program(b);
-    }
-    if !d.is_reply(b.expect) {
+        if exec().spawn(boot_task()).is_err() {
+            fail("no room for the boot task");
+        }
         return;
     }
-    if d.tag == tag!("error") {
-        return fail("a service returned #error");
+    match sup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", sup().label(i), down::name(why));
+            if exec().spawn(restart(i)).is_err() {
+                println!("root: no room to restart {}", sup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on blk and fs", sup().label(i), down::name(why));
+            if let Some((_, k)) = b.crash.take() {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
+            }
+            return;
+        }
+        Event::None => {}
     }
-    match (b.phase, d.tag) {
-        (Phase::Domain, t) if t == tag!("domain") => {
-            let Ok(dom) = rt::keep(d.caps[0]) else {
-                return fail("keep domain");
-            };
-            b.domains[b.prog] = dom;
-            let Some(elf) = find(PROGRAMS[b.prog]) else {
-                return fail("program not in archive");
-            };
-            match load(elf, dom) {
-                Ok(entry) => b.entry = entry,
-                Err(e) => return fail(e),
-            }
-            ask(b, MEMORY, &Message::new(tag!("sync")), Phase::Synced);
-        }
-        (Phase::Synced, t) if t == tag!("ok") => {
-            let mut m = Message::with(tag!("actor"), [b.entry, 0]);
-            m.caps[0] = b.domains[b.prog];
-            ask(b, SPAWN, &m, Phase::Actor);
-        }
-        (Phase::Actor, t) if t == tag!("actor") => {
-            let Ok(a) = rt::keep(d.caps[0]) else {
-                return fail("keep actor");
-            };
-            b.actors[b.prog] = a;
-            println!("root: {} started at entry {:#x}", PROGRAMS[b.prog], b.entry);
-            b.prog += 1;
-            if b.next_program() {
-                return start_program(b);
-            }
-            let mut m = Message::with(tag!("map_mmio"), [UART_VA]);
-            m.caps = [b.domains[CONSOLE], UART_MMIO];
-            ask(b, MEMORY, &m, Phase::Mmio);
-        }
-        (Phase::Mmio, t) if t == tag!("ok") => {
-            if !b.disk {
-                return start_net(b);
-            }
-            let mut m = Message::with(tag!("map_mmio"), [BLK_VA]);
-            m.caps = [b.domains[BLK], BLK_MMIO];
-            ask(b, MEMORY, &m, Phase::BlkMmio);
-        }
-        (Phase::BlkMmio, t) if t == tag!("ok") => {
-            let blk = b.actors[BLK];
-            grant(blk, tag!("start"), BLK_VA, [only(MEMORY, rights::SEND), only(b.domains[BLK], rights::MAP | rights::GRANT)]);
-            grant(blk, tag!("grant"), 0, [only(DMA, rights::GRANT), only(BLK_LINE, rights::SEND)]);
-            ask(b, blk, &Message::new(tag!("init")), Phase::BlkInit);
-        }
-        (Phase::BlkInit, t) if t == tag!("ok") => {
-            let mut m = Message::new(tag!("start"));
-            m.caps[0] = client(b.actors[BLK], 6);
-            ask(b, b.actors[FS], &m, Phase::FsStart);
-        }
-        (Phase::FsStart, t) if t == tag!("ok") => {
-            let mut m = Message::with(tag!("alloc"), [crate::run::BUF_VA, crate::run::BUF_PAGES, prot::R | prot::W]);
-            m.caps[0] = ROOT_DOMAIN;
-            if rt::send(MEMORY, NO_CAP, &m).is_err() {
-                return fail("alloc load buffer");
-            }
-            ask(b, MEMORY, &Message::new(tag!("sync")), Phase::Buffer);
-        }
-        (Phase::Buffer, t) if t == tag!("ok") => {
-            // Direction 10: the shell gets the file system through a
-            // caretaker in this domain, so that it can be revoked.
-            let mut m = Message::with(tag!("actor"), [fs_caretaker_main as *const () as u64, core::ptr::addr_of!(FS_CARE) as u64]);
-            m.caps[0] = ROOT_DOMAIN;
-            ask(b, SPAWN, &m, Phase::Caretaker);
-        }
-        (Phase::Caretaker, t) if t == tag!("actor") => {
-            let Ok(actor) = rt::keep(d.caps[0]) else {
-                return fail("keep caretaker");
-            };
-            // The caretaker owns a badged SEND-only capability to the file
-            // system of its own; root keeps the real one for `run`.
-            match rt::caretaker::take(actor, client(b.actors[FS], 10), SPAWN) {
-                Ok(r) => unsafe { SHELL_FS = Some(r) },
-                Err(_) => return fail("caretaker"),
-            }
-            start_net(b)
-        }
-        (Phase::NetMmio, t) if t == tag!("ok") => {
-            let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
-            grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(b.domains[NET], rights::MAP | rights::GRANT)]);
-            grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(b.net_slots().1, rights::SEND)]);
-            grant(net, tag!("attach"), 0, [client(stack, 7), NO_CAP]);
-            ask(b, net, &Message::new(tag!("init")), Phase::NetInit);
-        }
-        (Phase::NetInit, t) if t == tag!("ok") => {
-            let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
-            // Frames that arrived before the driver's interrupt was
-            // subscribed raised no interrupt: let it look once.
-            grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP]);
-            let mut m = Message::with(tag!("start"), [b.timebase, d.data[0]]);
-            m.caps = [client(net, 8), only(TIMER, rights::SEND)];
-            if rt::send(stack, NO_CAP, &m).is_err() {
-                return fail("start stack");
-            }
-            // The stack's own capability, unbadged, to mint connection
-            // capabilities from; without KILL.
-            let mut m = Message::new(tag!("grant"));
-            m.caps[0] = only(stack, rights::SEND | rights::GRANT);
-            ask(b, stack, &m, Phase::StackUp);
-        }
-        (Phase::StackUp, t) if t == tag!("ok") => {
-            let mut m = Message::new(tag!("start"));
-            // The echo service passes its own capability to the stack as
-            // the listener, so that one keeps GRANT.
-            m.caps = [client(b.actors[TCPIP], 9), only(b.actors[ECHOD], rights::SEND | rights::GRANT)];
-            ask(b, b.actors[ECHOD], &m, Phase::EchoUp);
-        }
-        // Wait until the echo service listens, so nothing it prints mixes
-        // with the shell's first prompt.
-        (Phase::EchoUp, t) if t == tag!("ok") => wire(b),
-        _ => {}
+    if !b.booted {
+        return;
     }
+    if d.tag == tag!("crash") && d.is_request() {
+        return crash(d);
+    }
+    let fs = if b.disk { sup().actor(FS) } else { NO_CAP };
+    crate::run::handle(d, MEMORY, SPAWN, b.console, fs)
 }
