@@ -153,6 +153,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "", check: None, net: None },
     Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", check: None, net: None },
     Test { args: "demo=proxy", secs: 30, input: no_input, expect: "RESULT proxy", ready: "", check: None, net: None },
+    Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all four parts pass: true", ready: "", check: None, net: None },
     Test {
         args: "demo=shell trace=on",

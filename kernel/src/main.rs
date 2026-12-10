@@ -15,6 +15,7 @@ mod domain;
 mod dtb;
 mod irq;
 mod mem;
+mod reclaim;
 mod sbi;
 mod sched;
 mod services;

@@ -67,7 +67,7 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             },
             t if t == tag!("kill") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
-                    dom.kill_all();
+                    dom.destroy();
                     ok()
                 }
                 _ => Err(Error::BadCap),
@@ -75,7 +75,9 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             t if t == tag!("actor") => match env.caps[0].take() {
                 Some(Cap::Domain(dom, r)) if r & rights::SPAWN != 0 => {
                     let bound = if d[2] == 0 { actor::MAILBOX_CAPACITY } else { d[2] as usize };
-                    let id = user::spawn_bounded(&dom, d[0] as usize, d[1] as usize, bound);
+                    let Some(id) = user::try_spawn(&dom, d[0] as usize, d[1] as usize, bound) else {
+                        return answer(reply, Err(if dom.dead.load(core::sync::atomic::Ordering::SeqCst) { Error::Dead } else { Error::Full }));
+                    };
                     let cap = Cap::Actor { id, rights: rights::SEND | rights::GRANT | rights::KILL, badge: 0 };
                     Ok((Message::new(tag!("actor")), Some(cap)))
                 }
@@ -140,7 +142,7 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let d = env.msg.data;
         let dom = match &env.caps[0] {
             // Mapping anything into a domain needs the MAP right.
-            Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 => Some(dom.clone()),
+            Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 && !dom.dead.load(core::sync::atomic::Ordering::SeqCst) => Some(dom.clone()),
             _ => None,
         };
         let va = d[0] as usize;

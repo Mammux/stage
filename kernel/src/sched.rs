@@ -56,6 +56,15 @@ pub struct Hart {
     pub trap_allocs: AtomicU64,
     /// Last ASID generation this hart flushed its TLB for.
     pub asid_gen: AtomicU64,
+    /// Bumped at the top of every scheduler loop: a quiescent state, in
+    /// which this hart holds no reference to any actor (design review 2,
+    /// change H: dead actors are freed once every hart has passed one).
+    pub qs: AtomicU64,
+    /// Set while this hart sleeps in `wfi` with nothing in hand, which
+    /// counts as quiescent too.
+    pub sleeping: AtomicBool,
+    /// The last address-space epoch this hart has seen (see `reclaim`).
+    pub space_epoch: AtomicU64,
 }
 
 impl Hart {
@@ -76,6 +85,9 @@ impl Hart {
             in_trap: AtomicBool::new(false),
             trap_allocs: AtomicU64::new(0),
             asid_gen: AtomicU64::new(0),
+            qs: AtomicU64::new(0),
+            sleeping: AtomicBool::new(false),
+            space_epoch: AtomicU64::new(0),
         }
     }
 
@@ -240,6 +252,8 @@ fn next(hart: &Hart) -> Option<ActorId> {
 /// The scheduler loop. From here on, everything is message delivery.
 pub fn run(hart: &'static Hart) -> ! {
     loop {
+        // A quiescent state: free what every hart is done with.
+        crate::reclaim::quiescent(hart);
         // Pending interrupts are taken here, between actors.
         arch::interrupt_window();
         match next(hart) {
@@ -300,7 +314,12 @@ fn idle(hart: &Hart) {
     }
     // Wakes on any interrupt enabled in `sie` (IPI, timer, external) even
     // with interrupts globally off; the loop's window then takes it.
+    // Asleep, a hart counts as quiescent, so it must not sit on a user
+    // page table that could be freed meanwhile.
+    crate::mem::paging::activate_kernel();
+    hart.sleeping.store(true, SeqCst);
     arch::wfi();
+    hart.sleeping.store(false, SeqCst);
     arch::sip_clear(arch::SIP_SSIP);
     hart.idle.store(false, Relaxed);
 }

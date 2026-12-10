@@ -83,8 +83,8 @@ built one pull request at a time, in this order:
 | 2 | H part 1: kept reply capabilities break when their holder dies | done |
 | 3 | G: kernel-memory quota per domain | done |
 | 4 | J: `rt` executor, `ask`, named capabilities | done |
-| 5 | H parts 2–3: domain teardown and actor reclamation | next |
-| 6 | K: buffer capabilities for bulk data | |
+| 5 | H parts 2–3: domain teardown and actor reclamation | done |
+| 6 | K: buffer capabilities for bulk data | next |
 
 **Step 1 (change I).**
 
@@ -146,6 +146,24 @@ name: its 12 badge fields and `crash_seen` bookkeeping are gone (55 uses of
 a badge down to 0), and its code is 410 lines instead of 431. The banker
 demo's producer is a 15-line task on `send_when_ready`.
 
+**Step 5 (change H, parts 2 and 3).** Dead actors are freed and their
+slots reused, so the 4,096-slot table bounds live actors, not actors per
+boot. A dead actor is unpublished from its slot once no hart runs it and
+handed to `kernel/src/reclaim.rs`, which frees it after every hart has
+passed a quiescent state: the top of its scheduler loop, where it holds no
+actor reference, or sleep in `wfi`. The slot remembers why its last actor
+died, so a late `#monitor` still gets the real `#down` reason. `#kill` now
+destroys a domain: its actors die, and every capability in its table is
+dropped, kept continuations breaking with `#broken(DomainDestroyed)`. When
+the last reference goes, its page table and frames go back through the
+same reclaimer; a hart that sees a space retired switches to the kernel's
+table at the top of its loop (and before sleeping), so a freed table is
+never in a `satp`. A destroyed domain refuses `#actor` (`Dead`) and memory
+requests, and a full actor table makes `#actor` fail with `Full` instead
+of a panic. `demo=reclaim` creates 100,000 actors in rounds of 1,000 (at
+most about 1,000 live at once) with heap and slots back where they were,
+then destroys 20 domains and gets every frame back.
+
 ## Layout
 
 ```
@@ -167,6 +185,7 @@ kernel/     the S-mode kernel binary
   src/user.S      enter_user and the U-mode trap path
   src/services.rs the spawn and memory actors
   src/sched.rs    per-hart run queues, stealing, idle/wake
+  src/reclaim.rs  deferred freeing of dead actors and address spaces after quiescent states
   src/trap.S      trap vector (S-mode traps; U-mode traps go to user.S)
   src/trap.rs     trap dispatch: IPI, timer, external interrupt
   src/timer.rs    per-hart timer queues, kernel tick, timer actor (#alarm, #after, #now)
@@ -216,7 +235,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=reclaim`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -611,4 +630,3 @@ the hart already runs that table with a current ASID.
   `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
-* Actor memory is never freed (the design leaves reclamation out of the first version).

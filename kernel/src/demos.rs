@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "reclaim"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -82,6 +82,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
+        "reclaim" => reclaim_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -720,6 +721,124 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         }
     }
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Design review 2, change H: actors and domains are reclaimed. Part 1
+/// creates 100,000 actors in rounds of 1,000, more than the table's 4,096
+/// slots: half are kernel actors that answer a ping and stop themselves
+/// (freed after dying while running), half user actors in one domain that
+/// are killed before they ever run. Kernel heap and actor slots in use must
+/// come back to where they were after the first round. Part 2 destroys 20
+/// domains, each with three actors and a kept continuation: every
+/// continuation must break with `DomainDestroyed`, and every frame the
+/// domains had (image, stacks, receive pages, page tables) must come back.
+fn reclaim_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::{Cap, ReplyCap};
+    use crate::domain::Domain;
+    use crate::mem::{frame, heap_used};
+    use crate::user;
+    const ROUNDS: u32 = 100;
+    const PER_ROUND: u32 = 500; // of each kind
+    const DOMAINS: u64 = 20;
+
+    let churn = Domain::new().expect("out of memory");
+    let h = churn.load_image(USER_IMAGE).expect("bad user image");
+    let entry = h.entries[2] as usize;
+    let state = h.states[2] as usize;
+    let mut round = 0u32;
+    let mut pongs = 0u32;
+    let mut base = (0usize, 0usize); // heap bytes, actor slots
+    let mut peak_live = 0usize;
+    let mut created = 0u64;
+    // Part 2.
+    let mut frames_before = 0usize;
+    let mut destroyed = 0u64;
+    let mut broken = 0u64;
+    let mut ticks = 0u32;
+    let mut part1 = false;
+    let driver = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        let t = env.msg.tag;
+        // Between rounds, let every hart pass a quiescent state so that
+        // what died is freed, then measure.
+        if t == tag!("pong") && { pongs += 1; pongs == PER_ROUND } || t == tag!("settle") {
+            peak_live = peak_live.max(actor::live());
+            ticks += 1;
+            if crate::reclaim::pending() > 0 && ticks < 100_000 {
+                cx.send(me, None, Message::new(tag!("settle"))).unwrap();
+                return;
+            }
+        }
+        if t == tag!("start") || (t == tag!("settle") || t == tag!("pong")) && pongs == PER_ROUND {
+            ticks = 0;
+            if round == 1 {
+                base = (heap_used(), actor::live());
+            }
+            if round == ROUNDS {
+                let (heap, live) = (heap_used(), actor::live());
+                // Leaking would cost tens of megabytes; per-hart envelope pools
+                // and vectors may still grow a little with more harts.
+                part1 = heap <= base.0 + 64 * 1024 && live <= base.1 + 2;
+                kprintln!(
+                    "RESULT reclaim: {created} actors created in {ROUNDS} rounds (table has {} slots, at most {peak_live} in use); heap {} -> {} bytes, slots in use {} -> {}: {part1}",
+                    actor::MAX_ACTORS, base.0, heap, base.1, live
+                );
+                frames_before = frame::stats().0;
+                cx.send(me, None, Message::new(tag!("domain"))).unwrap();
+                return;
+            }
+            round += 1;
+            pongs = 0;
+            for _ in 0..PER_ROUND {
+                let a = cx.spawn(move |cx, _| {
+                    let _ = cx.send(me, None, Message::new(tag!("pong")));
+                    actor::kill(cx.me, abi::down::STOPPED);
+                });
+                cx.send(a, None, Message::new(tag!("ping"))).unwrap();
+                let u = user::spawn(&churn, entry, state);
+                actor::kill(u, abi::down::KILLED);
+                created += 2;
+            }
+        } else if t == tag!("domain") {
+            // Build a domain, give it actors and a kept continuation (one
+            // whose asker is this driver), then destroy it.
+            let d = Domain::new().expect("out of memory");
+            let h = d.load_image(USER_IMAGE).expect("bad user image");
+            for _ in 0..3 {
+                user::spawn(&d, h.entries[2] as usize, h.states[2] as usize);
+            }
+            let k = ReplyCap::try_new(me, 0xD0 + destroyed, None).expect("out of memory");
+            let _ = d.caps.lock().insert(Cap::Reply(k));
+            // The domain holds a capability to itself, as a root would.
+            let _ = d.caps.lock().insert(Cap::Domain(d.clone(), abi::rights::DOMAIN_ALL));
+            d.destroy();
+            drop(d);
+            destroyed += 1;
+        } else if t == tag!("broken") {
+            if abi::BrokenReason::from_u64(env.msg.data[0]) == Some(abi::BrokenReason::DomainDestroyed) {
+                broken += 1;
+            }
+            if destroyed < DOMAINS {
+                cx.send(me, None, Message::new(tag!("domain"))).unwrap();
+            } else {
+                cx.send(me, None, Message::new(tag!("tick"))).unwrap();
+            }
+        } else if t == tag!("tick") {
+            // Let every hart pass a quiescent state, then count frames.
+            ticks += 1;
+            let after = frame::stats().0;
+            if after > frames_before && ticks < 100_000 {
+                cx.send(me, None, Message::new(tag!("tick"))).unwrap();
+                return;
+            }
+            let good = broken == DOMAINS && after <= frames_before;
+            kprintln!(
+                "RESULT reclaim: {destroyed} domains destroyed, {broken} kept continuations broke with DomainDestroyed; frames in use {frames_before} -> {after} after {ticks} turn(s): {good}"
+            );
+            cx.send(done, None, Message::with(tag!("done"), [(part1 && good) as u64])).unwrap();
+        }
+    });
+    cx.send(driver, None, Message::new(tag!("start"))).unwrap();
 }
 
 /// Milestone 5b: user mode, capabilities and `#broken`. Loads the user

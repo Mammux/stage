@@ -10,6 +10,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 
 use abi::layout::{IMAGE_BASE, RECV_BASE, STACK_BASE, STACK_SIZE, STACK_STRIDE};
@@ -25,7 +26,8 @@ use crate::sched;
 
 pub struct Domain {
     pub id: u32,
-    pub space: AddressSpace,
+    /// Freed through the reclaimer when the domain goes (see `Drop`).
+    pub space: ManuallyDrop<AddressSpace>,
     pub caps: Mutex<CapTable>,
     /// Physical address of each hart's receive page.
     recv: Vec<usize>,
@@ -53,6 +55,8 @@ pub struct Domain {
     pub actors: Mutex<Vec<ActorId>>,
     /// Whether the event trace records this domain's sends (milestone 8).
     pub traced: AtomicBool,
+    /// Destroyed (`#kill`): no new actors or mappings.
+    pub dead: AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -65,7 +69,7 @@ impl Domain {
         let space = AddressSpace::new().ok_or(OutOfMemory)?;
         let mut d = Domain {
             id: NEXT_ID.fetch_add(1, Relaxed),
-            space,
+            space: ManuallyDrop::new(space),
             caps: Mutex::new(CapTable::new()),
             recv: Vec::new(),
             frames: Mutex::new(Vec::new()),
@@ -79,6 +83,7 @@ impl Domain {
             parked: Mutex::new(Vec::new()),
             actors: Mutex::new(Vec::new()),
             traced: AtomicBool::new(true),
+            dead: AtomicBool::new(false),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -354,7 +359,24 @@ impl Domain {
         }
     }
 
-    /// `#kill` from the banker: end every actor of the domain.
+    /// `#kill` from the banker: destroy the domain (design review 2,
+    /// change H). Its actors die, and every capability in its table is
+    /// dropped, kept continuations breaking with `DomainDestroyed`. That
+    /// also drops any capability the domain held to itself, so once its
+    /// actors are freed and nobody else holds a domain capability to it,
+    /// its memory and page table go back too (`Drop`).
+    pub fn destroy(&self) {
+        self.dead.store(true, SeqCst);
+        self.kill_all();
+        let caps = self.caps.lock().take_where(|_| true);
+        for c in caps {
+            if let Cap::Reply(r) = c {
+                r.break_with(abi::BrokenReason::DomainDestroyed);
+            }
+        }
+    }
+
+    /// End every actor of the domain.
     pub fn kill_all(&self) {
         let ids = core::mem::take(&mut *self.actors.lock());
         for id in ids {
@@ -367,9 +389,12 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // The page-table pages go with `space`; the mapped frames are ours.
-        for &pa in self.frames.lock().iter() {
-            frame::free(pa);
-        }
+        // Another hart may still have the page table in its satp, so the
+        // table and the frames the domain owns are freed only after every
+        // hart has passed a quiescent state (see `reclaim`).
+        // SAFETY: `space` is not used again.
+        let space = unsafe { ManuallyDrop::take(&mut self.space) };
+        let frames = core::mem::take(&mut *self.frames.lock());
+        crate::reclaim::retire(crate::reclaim::Garbage::Space(space, frames));
     }
 }

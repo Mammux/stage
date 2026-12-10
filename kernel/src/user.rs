@@ -116,14 +116,29 @@ pub fn spawn(dom: &Arc<Domain>, entry: usize, state: usize) -> ActorId {
 
 /// Spawn a user actor with a mailbox bound of its own.
 pub fn spawn_bounded(dom: &Arc<Domain>, entry: usize, state: usize, bound: usize) -> ActorId {
+    try_spawn(dom, entry, state, bound).expect("out of actor slots")
+}
+
+/// Spawn a user actor; None if every actor slot is taken or the domain
+/// has been destroyed.
+pub fn try_spawn(dom: &Arc<Domain>, entry: usize, state: usize, bound: usize) -> Option<ActorId> {
     let d = dom.clone();
-    let id = actor::spawn_in(
+    let mut actors = dom.actors.lock();
+    if dom.dead.load(SeqCst) {
+        return None;
+    }
+    let id = actor::try_spawn_in(
         move |cx: &mut Ctx, env: Envelope| run_handler(cx, &d, entry, state, env),
         Some(dom.clone()),
         bound,
-    );
-    dom.actors.lock().push(id);
-    id
+    )?;
+    // Forget the dead now and then, so a domain that spawns many short-
+    // lived actors keeps a short list.
+    if actors.len() >= 64 && actors.len().is_power_of_two() {
+        actors.retain(|a| actor::get(*a).is_ok());
+    }
+    actors.push(id);
+    Some(id)
 }
 
 fn slot_or_none(present: bool, s: CapSlot) -> CapSlot {
