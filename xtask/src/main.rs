@@ -51,7 +51,18 @@ fn build_kernel(release: bool) -> PathBuf {
     root().join("target").join(TARGET).join(if release { "release" } else { "debug" }).join("stage-kernel")
 }
 
-fn qemu(kernel: &PathBuf, smp: u32, args: &str) -> Command {
+/// Host port forwarded to the guest's TCP and UDP port 7 (the echo
+/// service): `STAGE_NET_PORT`, or 5555.
+fn net_port() -> u16 {
+    env::var("STAGE_NET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5555)
+}
+
+/// A port no one on the host is listening on, for a test run.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(5555)
+}
+
+fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
     c.args(["-machine", "virt", "-m", "128M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
@@ -61,7 +72,17 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str) -> Command {
         // (virtio 1.0) virtio-mmio block device.
         .args(["-global", "virtio-mmio.force-legacy=false", "-drive"])
         .arg(format!("file={},if=none,format=raw,id=hd0,readonly=on", root().join("target/disk.img").display()))
-        .args(["-device", "virtio-blk-device,drive=hd0"]);
+        .args(["-device", "virtio-blk-device,drive=hd0"])
+        // A virtio-net card on QEMU's user network (guest 10.0.2.15,
+        // gateway 10.0.2.2), with host port `port` forwarded to the
+        // guest's echo service on TCP and UDP port 7.
+        .args(["-netdev"])
+        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7"))
+        .args(["-device", "virtio-net-device,netdev=net0"]);
+    // STAGE_PCAP=file records the card's traffic for Wireshark or tcpdump.
+    if let Ok(pcap) = env::var("STAGE_PCAP") {
+        c.arg("-object").arg(format!("filter-dump,id=dump0,netdev=net0,file={pcap}"));
+    }
     if !args.is_empty() {
         c.args(["-append", args]);
     }
@@ -78,6 +99,9 @@ struct Test {
     expect: &'static str,
     /// Output that means the kernel is ready for `input`.
     ready: &'static str,
+    /// Before typing `input`, type the first string, wait for the second
+    /// in the output, then talk to the guest's echo service over TCP and UDP.
+    net: Option<(&'static str, &'static str)>,
 }
 
 fn no_input() -> Vec<u8> {
@@ -96,24 +120,37 @@ fn shell_input() -> Vec<u8> {
     b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\recho still responsive\rcrash\rexit\r".to_vec()
 }
 
+fn net_input() -> Vec<u8> {
+    b"ping\rping 10.0.2.2\rnetstat\rexit\r".to_vec()
+}
+
 const TESTS: &[Test] = &[
-    Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=fanout", secs: 300, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=notify", secs: 120, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "" },
-    Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "" },
-    Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "" },
-    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "" },
+    Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=fanout", secs: 300, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=notify", secs: 120, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=timer", secs: 60, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=paging", secs: 30, input: no_input, expect: "", ready: "", net: None },
+    Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "", net: None },
+    Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", net: None },
+    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "", net: None },
     Test {
         args: "demo=shell",
         secs: 60,
         input: shell_input,
-        expect: "still responsive|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
+        expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
         ready: "stage> ",
+        net: None,
     },
-    Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q" },
+    Test {
+        args: "demo=net",
+        secs: 60,
+        input: net_input,
+        expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed",
+        ready: "stage> ",
+        net: Some(("netloss 10\r", "netloss: dropping")),
+    },
+    Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", net: None },
 ];
 
 fn main() {
@@ -123,13 +160,14 @@ fn main() {
         "run" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let st = qemu(&k, o.smp, &o.args).status().expect("run qemu");
+            println!("network: host port {} reaches the echo service (TCP and UDP port 7)", net_port());
+            let st = qemu(&k, o.smp, &o.args, net_port()).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let mut q = qemu(&k, o.smp, &o.args);
+            let mut q = qemu(&k, o.smp, &o.args, net_port());
             q.args(["-s", "-S"]).stdin(Stdio::null());
             let mut child = q.spawn().expect("run qemu");
             let gdb = ["riscv64-unknown-elf-gdb", "gdb-multiarch"]
@@ -151,10 +189,12 @@ fn main() {
                 for t in TESTS.iter().filter(|t| o.args.is_empty() || t.args == o.args) {
                     let args = t.args;
                     let t0 = Instant::now();
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, args), Duration::from_secs(t.secs), &(t.input)(), t.ready);
+                    let port = free_port();
+                    let net = t.net.map(|(pre, marker)| (port, pre, marker));
+                    let (ok, out) = run_with_timeout(qemu(&k, smp, args, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
                     let pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
-                    for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic")) {
+                    for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
                         println!("       {line}");
                     }
                     if !pass {
@@ -176,10 +216,72 @@ fn main() {
     }
 }
 
+/// Talk to the guest's echo service through the forwarded port: a line
+/// over TCP (then close and wait for the guest to close too) and a
+/// datagram over UDP. Returns what to add to the output.
+fn net_check(port: u16) -> String {
+    const BULK: usize = 64 * 1024;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Shutdown, TcpStream, UdpSocket};
+
+    let mut report = String::new();
+    let line = "hello over tcp from the host\n";
+    let tcp = (|| -> std::io::Result<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port))?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(line.as_bytes())?;
+        let mut r = BufReader::new(s.try_clone()?);
+        let mut got = String::new();
+        r.read_line(&mut got).map_err(|e| std::io::Error::other(format!("reading the line back: {e}")))?;
+        // Then 64 KiB at once, more than the stack's window and buffers,
+        // written while the answer is read.
+        let bulk: Vec<u8> = (0..BULK).map(|i| (i * 7 % 251) as u8).collect();
+        let mut w = s.try_clone()?;
+        let sent = bulk.clone();
+        let writer = std::thread::spawn(move || w.write_all(&sent));
+        let mut back = vec![0u8; BULK];
+        let t0 = Instant::now();
+        r.read_exact(&mut back).map_err(|e| std::io::Error::other(format!("reading {BULK} bytes back after {:?}: {e}", t0.elapsed())))?;
+        writer.join().unwrap()?;
+        if back != bulk {
+            return Ok(format!("{BULK} bytes came back changed"));
+        }
+        s.shutdown(Shutdown::Write)?;
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).map_err(|e| std::io::Error::other(format!("waiting for the guest to close: {e}")))?;
+        Ok(got)
+    })();
+    match tcp {
+        Ok(got) if got == line => report.push_str("\nhost: tcp echo ok\n"),
+        Ok(got) => report.push_str(&format!("\nhost: tcp echo returned {got:?}\n")),
+        Err(e) => report.push_str(&format!("\nhost: tcp echo failed: {e}\n")),
+    }
+    let msg = b"hello over udp from the host";
+    let udp = (|| -> std::io::Result<Vec<u8>> {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        s.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut buf = [0u8; 256];
+        // UDP may be lost: try a few times.
+        for _ in 0..5 {
+            s.send_to(msg, ("127.0.0.1", port))?;
+            if let Ok((n, _)) = s.recv_from(&mut buf) {
+                return Ok(buf[..n].to_vec());
+            }
+        }
+        Err(std::io::Error::other("no answer"))
+    })();
+    match udp {
+        Ok(got) if got == msg => report.push_str("host: udp echo ok\n"),
+        Ok(got) => report.push_str(&format!("host: udp echo returned {:?}\n", String::from_utf8_lossy(&got))),
+        Err(e) => report.push_str(&format!("host: udp echo failed: {e}\n")),
+    }
+    report
+}
+
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str) -> (bool, String) {
+fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str)>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -214,6 +316,16 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Some((port, pre, marker)) = net {
+                let _ = stdin.write_all(pre.as_bytes());
+                let _ = stdin.flush();
+                let start = Instant::now();
+                while !String::from_utf8_lossy(&out.lock().unwrap()).contains(marker) && start.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let report = net_check(port);
+                out.lock().unwrap().extend_from_slice(report.as_bytes());
             }
             let _ = stdin.write_all(&input);
             let _ = stdin.flush();

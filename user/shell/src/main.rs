@@ -6,7 +6,9 @@
 //! the console driver; output goes to it as `#write` with a payload.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
-//! `run <program>`, `exit`. `ls` and `run` ask the root actor, which reads
+//! `run <program>`, `ping [address]`, `netstat`, `netloss <n>`, `exit`. With a network
+//! card the root actor sends `#net` with the TCP/IP stack, which `ping`
+//! and `netstat` ask. `ls` and `run` ask the root actor, which reads
 //! the disk through the file system actor; a program started by `run`
 //! answers the shell itself with `#exited(code)`. `crash` spawns
 //! a helper actor in the shell's own domain, monitors it and asks it to
@@ -44,6 +46,9 @@ struct Shell {
     caps: u32,
     ls_badge: u64,
     run_badge: u64,
+    net: CapSlot,
+    ping_badge: u64,
+    stats_badge: u64,
     flush_badge: u64,
     prompt_badge: u64,
     /// Set while a command waits for an answer; input typed meanwhile
@@ -74,6 +79,9 @@ static mut SH: Shell = Shell {
     caps: 0,
     ls_badge: 0,
     run_badge: 0,
+    net: NO_CAP,
+    ping_badge: 0,
+    stats_badge: 0,
     flush_badge: 0,
     prompt_badge: 0,
     busy: false,
@@ -186,7 +194,7 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
     }
     sh.commands += 1;
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, ping [address], netstat, netloss <n>, exit"),
         "ls" | "run" if sh.caps <= ROOT.0 => say!("{}: no disk", word),
         "ls" => {
             sh.ls_badge = ask(ROOT, &Message::new(tag!("ls")));
@@ -195,6 +203,30 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
         "run" => {
             let name = rest.trim();
             sh.run_badge = rt::send_buf(ROOT, REPLY_NEW, &Message::new(tag!("run")), name.as_bytes()).unwrap_or(0);
+            return false;
+        }
+        "ping" | "netstat" | "netloss" if sh.net == NO_CAP => say!("{}: no network", word),
+        "ping" => {
+            let addr = if rest.trim().is_empty() { "10.0.2.2" } else { rest.trim() };
+            let Some(ip) = parse_ip(addr) else {
+                say!("ping: not an IPv4 address: {}", addr);
+                return true;
+            };
+            say!("ping: echo request to {}", addr);
+            sh.ping_badge = ask(sh.net, &Message::with(tag!("ping"), [ip as u64]));
+            return false;
+        }
+        "netloss" => {
+            let n = rest.trim().parse::<u64>().unwrap_or(0);
+            let _ = rt::send(sh.net, NO_CAP, &Message::with(tag!("lossy"), [n]));
+            if n == 0 {
+                say!("netloss: off");
+            } else {
+                say!("netloss: dropping every {}th tcp data segment the stack sends", n);
+            }
+        }
+        "netstat" => {
+            sh.stats_badge = ask(sh.net, &Message::new(tag!("stats")));
             return false;
         }
         "spin" => {
@@ -296,6 +328,22 @@ fn handle(_state: usize, d: &Delivery) {
                 }
             }
         }
+        t if t == tag!("net") => sh.net = rt::keep(d.caps[0]).unwrap_or(NO_CAP),
+        t if t == tag!("pong") && d.badge == sh.ping_badge => {
+            let us = d.data[1];
+            say!("ping: reply from {}, seq {}, time {}.{:03} ms", Ip(d.data[2] as u32), d.data[0], us / 1000, us % 1000);
+            prompt(sh);
+        }
+        t if (t == tag!("timeout") || t == tag!("error") || t == tag!("broken")) && d.badge == sh.ping_badge => {
+            say!("ping: no reply");
+            prompt(sh);
+        }
+        t if t == tag!("netstats") && d.badge == sh.stats_badge => {
+            let x = d.data;
+            say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
+            say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
+            prompt(sh);
+        }
         t if t == tag!("ready") => {
             say!("Stage shell, running in its own domain. Type help.");
             prompt(sh);
@@ -333,7 +381,8 @@ fn handle(_state: usize, d: &Delivery) {
         }
         t if t == tag!("writable") => unsafe { OUT_BLOCKED = false },
         t if t == tag!("ok") && d.badge == sh.flush_badge => {
-            let ok = sh.crash_ok && sh.crash_seen == 3;
+            // `crash`, if it ran, must have been isolated and reported.
+            let ok = sh.crash_ok && (sh.spawn_badge == 0 || sh.crash_seen == 3);
             let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, sh.commands]));
         }
         t if t == tag!("ok") && d.badge == sh.prompt_badge => replay(sh),
@@ -377,6 +426,24 @@ fn handle(_state: usize, d: &Delivery) {
             crash_progress(sh, 2);
         }
         _ => {}
+    }
+}
+
+fn parse_ip(s: &str) -> Option<u32> {
+    let mut ip = 0u32;
+    let mut parts = 0;
+    for p in s.split('.') {
+        ip = ip << 8 | p.parse::<u8>().ok()? as u32;
+        parts += 1;
+    }
+    (parts == 4).then_some(ip)
+}
+
+struct Ip(u32);
+impl core::fmt::Display for Ip {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let b = self.0.to_be_bytes();
+        write!(f, "{}.{}.{}.{}", b[0], b[1], b[2], b[3])
     }
 }
 

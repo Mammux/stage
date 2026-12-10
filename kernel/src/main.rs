@@ -47,15 +47,18 @@ pub struct Services {
     /// The first virtio block device: its register range and IRQ line
     /// actor (milestone 7).
     pub blk: Option<(dtb::Region, actor::ActorId)>,
+    /// The first virtio network device, the same way.
+    pub net: Option<(dtb::Region, actor::ActorId)>,
 }
 
-/// Find the first virtio-mmio slot with a block device behind it (magic
-/// "virt", device ID 2). Empty slots report device ID 0.
-fn find_blk(info: &dtb::BootInfo) -> Option<(dtb::Region, usize)> {
+/// Find the first virtio-mmio slot with device `id` behind it (magic
+/// "virt"; 1 is a network card, 2 a block device). Empty slots report
+/// device ID 0.
+fn find_virtio(info: &dtb::BootInfo, id: u32) -> Option<(dtb::Region, usize)> {
     info.virtio.iter().zip(info.virtio_irq.iter()).find_map(|(r, irq)| {
         let (r, irq) = ((*r)?, (*irq)?);
         let regs = mem::phys_to_virt(r.base);
-        (arch::read32(regs) == 0x7472_6976 && arch::read32(regs + 8) == 2).then_some((r, irq))
+        (arch::read32(regs) == 0x7472_6976 && arch::read32(regs + 8) == id).then_some((r, irq))
     })
 }
 
@@ -119,7 +122,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let timer_actor = actor::spawn(timer::behaviour());
     let demo = info.arg("demo").unwrap_or("all");
     // demo=shell runs the console driver in user mode instead.
-    let kernel_console = demo != "shell";
+    let kernel_console = demo != "shell" && demo != "net";
     let mut console = None;
     let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
@@ -134,13 +137,18 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         }
     }
     let mut blk = None;
-    if let (Some(_), Some((r, irq))) = (info.plic, find_blk(&info)) {
+    if let (Some(_), Some((r, irq))) = (info.plic, find_virtio(info, 2)) {
         kprintln!("virtio: block device @ {:#x}, irq {irq}", r.base);
         blk = Some((r, actor::spawn(irq::line(irq))));
     }
+    let mut net = None;
+    if let (Some(_), Some((r, irq))) = (info.plic, find_virtio(info, 1)) {
+        kprintln!("virtio: network device @ {:#x}, irq {irq}", r.base);
+        net = Some((r, actor::spawn(irq::line(irq))));
+    }
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net });
 
     demos::start(hart, demo, info.timebase_hz);
 
