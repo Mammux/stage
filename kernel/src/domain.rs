@@ -40,6 +40,12 @@ pub struct Domain {
     pub cpu_used: AtomicU64,
     /// Pages the memory actor may still map (`i64::MAX`: unlimited).
     pub pages_left: AtomicI64,
+    /// Kernel memory the domain may still hold in flight, in bytes
+    /// (`i64::MAX`: unlimited): envelopes, payloads, reservations.
+    pub kmem_left: AtomicI64,
+    /// Set once the banker has been told about the quota running out;
+    /// cleared when memory comes back.
+    kmem_warned: AtomicBool,
     /// Out of CPU: the domain's actors are parked instead of run.
     pub suspended: AtomicBool,
     parked: Mutex<Vec<ActorId>>,
@@ -67,6 +73,8 @@ impl Domain {
             cpu_left: AtomicI64::new(i64::MAX),
             cpu_used: AtomicU64::new(0),
             pages_left: AtomicI64::new(i64::MAX),
+            kmem_left: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
+            kmem_warned: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             actors: Mutex::new(Vec::new()),
@@ -247,6 +255,39 @@ impl Domain {
             return false;
         }
         true
+    }
+
+    /// Take `n` bytes of the kernel-memory quota (design review 2, change
+    /// G). False if they are not there: the send fails with `Full`, and
+    /// the banker hears `#exhausted(KMEM)` once until memory comes back.
+    pub fn charge_kmem(self: &Arc<Self>, n: u64) -> bool {
+        if self.kmem_left.load(Relaxed) == i64::MAX {
+            return true;
+        }
+        if self.kmem_left.fetch_sub(n as i64, SeqCst) - (n as i64) < 0 {
+            self.kmem_left.fetch_add(n as i64, SeqCst);
+            if !self.kmem_warned.swap(true, SeqCst) {
+                self.tell_banker(abi::tag!("exhausted"), [abi::bank::KMEM, n, 0], true);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Take `n` bytes even past the quota, for things that must not fail
+    /// (a reply's payload, a `#writable` waiter, of which there is one per
+    /// sender and target).
+    pub fn force_kmem(&self, n: u64) {
+        if self.kmem_left.load(Relaxed) != i64::MAX {
+            self.kmem_left.fetch_sub(n as i64, SeqCst);
+        }
+    }
+
+    /// Give back `n` bytes when what they paid for is delivered or dropped.
+    pub fn credit_kmem(&self, n: u64) {
+        if self.kmem_left.load(Relaxed) != i64::MAX && self.kmem_left.fetch_add(n as i64, SeqCst) + n as i64 > 0 {
+            self.kmem_warned.store(false, Relaxed);
+        }
     }
 
     /// An actor of this domain was ended: `#fault(kind, actor, addr)`.

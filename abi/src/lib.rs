@@ -169,6 +169,12 @@ pub mod bank {
     /// `#exhausted` kinds.
     pub const CPU: u64 = 1;
     pub const PAGES: u64 = 2;
+    /// Kernel memory: envelopes, payloads and reservations in flight
+    /// (design review 2, change G).
+    pub const KMEM: u64 = 3;
+    /// A new domain's kernel-memory quota in bytes, unless `#domain` names
+    /// another (data word 2).
+    pub const DEFAULT_KMEM: u64 = 1 << 20;
     /// `#fault` kinds.
     pub const FAULT: u64 = 1;
     pub const OVERRUN: u64 = 2;

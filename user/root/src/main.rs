@@ -6,7 +6,7 @@
 #![no_std]
 #![no_main]
 
-use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::println;
 
 mod boot;
@@ -21,7 +21,7 @@ core::arch::global_asm!(
     .balign 8
     .ascii "STAGEIMG"
     .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
-    .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, 0
+    .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, flooder_main
     .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     .dword __image_end
 "#
@@ -275,6 +275,28 @@ struct Producer {
 }
 static mut PROD: Producer = Producer { left: 0, ticks: 0, sent: 0, fulls: 0, writables: 0, fin_sent: false };
 
+/// Design review 2, change G: `#flood(n)` with caps [sink] sends `n`
+/// messages with 2 KiB payloads to a sink that is not running, then answers
+/// `#flooded(ok, full)`. The domain's kernel-memory quota, not the kernel
+/// heap, ends the flood; the answer goes through the continuation, because
+/// replies never fail.
+fn flooder(_state: usize, d: &Delivery) {
+    if d.tag != tag!("flood") {
+        return;
+    }
+    let Ok(sink) = rt::keep(d.caps[0]) else { return };
+    let block = [0x5au8; PAYLOAD_MAX];
+    let (mut ok, mut full) = (0u64, 0u64);
+    for _ in 0..d.data[0] {
+        match rt::send_buf(sink, NO_CAP, &Message::new(tag!("fill")), &block) {
+            Ok(_) => ok += 1,
+            Err(Error::Full) => full += 1,
+            Err(_) => {}
+        }
+    }
+    let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("flooded"), [ok, full]));
+}
+
 fn producer(_state: usize, d: &Delivery) {
     const CONSUMER: CapSlot = CapSlot(0);
     const REPORTER: CapSlot = CapSlot(1);
@@ -358,6 +380,7 @@ fn banker(_state: usize, d: &Delivery) {
 rt::entry!(spinner_main, spinner);
 rt::entry!(burner_main, burner);
 rt::entry!(producer_main, producer);
+rt::entry!(flooder_main, flooder);
 rt::entry!(consumer_main, consumer);
 rt::entry!(banker_main, banker);
 rt::entry!(root_main, root);

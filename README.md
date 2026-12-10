@@ -36,7 +36,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
-| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
+| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
@@ -81,8 +81,8 @@ built one pull request at a time, in this order:
 |------|--------|-------|
 | 1 | I: replies marked by the kernel, rights on every capability kind, attenuated boot capabilities | done |
 | 2 | H part 1: kept reply capabilities break when their holder dies | done |
-| 3 | G: kernel-memory quota per domain | next |
-| 4 | J: `rt` executor, `ask`, named capabilities | |
+| 3 | G: kernel-memory quota per domain | done |
+| 4 | J: `rt` executor, `ask`, named capabilities | next |
 | 5 | H parts 2–3: domain teardown and actor reclamation | |
 | 6 | K: buffer capabilities for bulk data | |
 
@@ -114,6 +114,22 @@ though the domain lives on. Before this, a driver that crashed with
 requests in flight (blk keeps one continuation per read) left its callers
 waiting forever. The user demo checks it with a second victim that keeps
 the root actor's continuation and then faults.
+
+**Step 3 (change G).** Each domain has a kernel-memory quota in bytes
+(`abi::bank::DEFAULT_KMEM`, 1 MiB, or `#domain`'s data word 2), next to its
+CPU and page budgets. A send pays for its envelope node and payload, and
+`REPLY_NEW` for the node it reserves; every envelope records its payer and
+gives the bytes back when it is dropped, whoever drops it. Over quota,
+`send` fails with `Full` and the banker gets one `#exhausted(KMEM)` until
+memory comes back. Replies never fail: their payload is taken even past
+the quota, as is a `#writable` waiter, of which the kernel now keeps one
+per sender and target; a second `#monitor` of the same actor by the same
+watcher is refused with `#error(Full)`. Node and payload allocation on the
+send path is fallible, so an exhausted heap is a `Full`, not a panic. The
+root domain has no limit. Part 4 of `demo=banker` floods a suspended sink
+with 2 KiB payloads from a domain with 64 KiB: 28 sends succeed, the rest
+get `Full`, the banker hears once, and when the sink drains all 65,536
+bytes come back.
 
 ## Layout
 

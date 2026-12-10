@@ -14,7 +14,7 @@
 //! buffers); `#sync` just replies, to tell a sender
 //! that everything it sent before has been done.
 //!
-//! Banker (milestone 6): `#domain(cpu_ms, pages)` may carry a banker actor
+//! Banker (milestone 6): `#domain(cpu_ms, pages, kmem_bytes)` may carry a banker actor
 //! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
 //! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
 //!
@@ -53,7 +53,7 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let res = match env.msg.tag {
             t if t == tag!("domain") => match Domain::new() {
                 Ok(dom) => {
-                    budget(&dom, d[0], d[1], &env.caps[0]);
+                    budget(&dom, d[0], d[1], d[2], &env.caps[0]);
                     Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
                 }
                 Err(_) => Err(Error::Full),
@@ -102,9 +102,13 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
 }
 
 /// Set a new domain's budgets: `cpu_ms` of CPU time and `pages` pages (0
-/// means unlimited), with `banker` (an actor capability) told when either
-/// runs out.
-pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, banker: &Option<Cap>) {
+/// means unlimited) and `kmem` bytes of kernel memory in flight (0 means
+/// the default, `abi::bank::DEFAULT_KMEM`), with `banker` (an actor
+/// capability) told when any runs out.
+pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, banker: &Option<Cap>) {
+    if kmem != 0 {
+        dom.kmem_left.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(Cap::Actor { id, .. }) = banker {
         *dom.banker.lock() = Some(*id);
     }

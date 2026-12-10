@@ -70,7 +70,21 @@ pub struct Envelope {
     /// capability, a reply capability, as notification bits or as a
     /// `#broken` notice. Shown to the receiver in `Delivery::kind`.
     pub kind: u32,
+    /// The domain whose kernel-memory quota paid for this envelope, and how
+    /// much; given back when the envelope is dropped (change G).
+    pub payer: Option<(Arc<Domain>, u32)>,
 }
+
+impl Drop for Envelope {
+    fn drop(&mut self) {
+        if let Some((d, n)) = self.payer.take() {
+            d.credit_kmem(n as u64);
+        }
+    }
+}
+
+/// What one envelope costs a domain's kernel-memory quota, before payload.
+pub const ENVELOPE_COST: u32 = core::mem::size_of::<lockfree::mailbox::Node<Envelope>>() as u32;
 
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
 
@@ -130,7 +144,7 @@ impl Actor {
             let msg = Message::with(abi::tag!("notify"), [bits]);
             let seq = hart.next_seq();
             crate::trace::notify(hart, seq, self.id, bits);
-            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY });
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY, payer: None });
         }
         let env = self.mailbox.pop(pools, hart.id);
         if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
@@ -293,7 +307,15 @@ pub fn kill(id: ActorId, reason: u64) {
 pub fn want_writable(id: ActorId, k: ReplyCap, slot: u64) {
     match get(id) {
         Ok(a) if a.status() != Status::Dead => {
-            a.writable.lock().push((k, slot));
+            let mut w = a.writable.lock();
+            // One waiter per sending actor and target is enough.
+            if w.iter().any(|(old, _)| old.target() == k.target()) {
+                drop(w);
+                k.into_target();
+                return;
+            }
+            w.push((k, slot));
+            drop(w);
             a.has_writable.store(true, SeqCst);
             if a.mailbox.len() <= a.mailbox.capacity() / 2 {
                 a.fire_writable();
@@ -315,6 +337,13 @@ pub fn monitor(id: ActorId, k: ReplyCap) {
     if let Some(a) = a {
         let mut m = a.monitors.lock();
         if a.status() != Status::Dead {
+            // One #monitor per watcher and target (change G): a second one
+            // is refused, so they cannot pile up kernel memory.
+            if m.iter().any(|old| old.target() == k.target()) {
+                drop(m);
+                k.send(Message::with(abi::tag!("error"), [Error::Full.code() as u64]), [None, None]);
+                return;
+            }
             m.push(k);
             return;
         }
@@ -378,6 +407,7 @@ pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
         payload: None,
         trace_seq: hart.next_seq(),
         kind: abi::kind::REQUEST,
+        payer: None,
     }
 }
 

@@ -421,6 +421,8 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         return;
     };
     let dom = Domain::new().expect("out of memory");
+    // The root domain has no kernel-memory limit (it loads every program).
+    dom.kmem_left.store(i64::MAX, core::sync::atomic::Ordering::SeqCst);
     let h = dom.load_image(USER_IMAGE).expect("bad user image");
     let archive = &ARCHIVE.0;
     let base = virt_to_phys(archive.as_ptr() as usize);
@@ -527,7 +529,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     // Part 1: spinner in S, a pong server in Q.
     let s = new_domain();
     image(&s);
-    budget(&s, 0, 0, &Some(actor_cap(banker)));
+    budget(&s, 0, 0, 0, &Some(actor_cap(banker)));
     let spinner = user::spawn(&s, e(5), 0);
     let q = new_domain();
     image(&q);
@@ -535,7 +537,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     // Part 2: burner in B with 30 ms of CPU.
     let b = new_domain();
     image(&b);
-    budget(&b, 30, 0, &Some(actor_cap(banker)));
+    budget(&b, 30, 0, 0, &Some(actor_cap(banker)));
     let burner = user::spawn(&b, e(6), 0);
     let _ = b.caps.lock().insert(actor_cap(burner));
     // Part 3: consumer (bound 16) in C, producer in P.
@@ -545,6 +547,20 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let p = new_domain();
     image(&p);
     let producer = user::spawn(&p, e(7), 0);
+    // Part 4 (design review 2, change G): a flooder in F with a 64 KiB
+    // kernel-memory quota, whose banker is the reporter, against a sink in
+    // Z that is not running (its domain is suspended).
+    const FLOOD: u64 = 200;
+    const QUOTA: u64 = 64 * 1024;
+    let f = new_domain();
+    image(&f);
+    budget(&f, 0, 0, QUOTA, &None);
+    let flooder = user::spawn(&f, e(11), 0);
+    let z = new_domain();
+    image(&z);
+    let sink = user::spawn(&z, e(2), 0);
+    let mut flooded = None;
+    let mut kmem_notices = 0u64;
 
     let mut phase = 0u32;
     let mut t_spin = 0u64;
@@ -566,7 +582,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 cx.send(pong, Some(me), Message::new(tag!("ping"))).unwrap();
                 phase = 1;
             }
-            t if t == tag!("pong") => pong_ms = Some(ms(arch::time() - t_spin)),
+            t if t == tag!("pong") && phase == 1 => pong_ms = Some(ms(arch::time() - t_spin)),
             t if t == tag!("down") => down[(env.badge - 1) as usize] = d[0],
             t if t == tag!("saw") => {
                 saw[d[0] as usize] += 1;
@@ -581,9 +597,38 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                     "RESULT banker: flow control: {sent} sent, {consumed} consumed, {fulls} Full -> {writables} #writable, no retries: {good}"
                 );
                 ok &= good;
-                kprintln!("RESULT banker: all three parts pass: {ok}");
-                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                kprintln!("banker: part 4, {FLOOD} messages of {} bytes from a domain with {} KiB of kernel memory", abi::PAYLOAD_MAX, QUOTA / 1024);
+                z.suspended.store(true, core::sync::atomic::Ordering::SeqCst);
+                *f.banker.lock() = Some(me);
+                let mut m = Message::with(tag!("flood"), [FLOOD]);
+                // The answer comes through a continuation: replies never
+                // fail, even from a domain whose quota is used up.
+                let mut env = actor::envelope(cx.hart, m, Some(me));
+                env.caps[0] = Some(actor_cap(sink));
+                let _ = actor::send(cx.hart, flooder, env);
                 phase = 4;
+                return;
+            }
+            t if t == tag!("exhausted") && phase == 4 && d[0] == abi::bank::KMEM => kmem_notices += 1,
+            t if t == tag!("flooded") && phase == 4 => {
+                flooded = Some((d[0], d[1]));
+                // Let the sink run: it drains, and every byte goes back.
+                z.grant(0);
+                cx.send(sink, Some(me), Message::with(tag!("ping"), [0])).unwrap();
+                phase = 5;
+                return;
+            }
+            t if t == tag!("pong") && phase == 5 => {
+                let (sent, fulls) = flooded.unwrap();
+                let left = f.kmem_left.load(core::sync::atomic::Ordering::SeqCst) as u64;
+                let good = sent > 0 && fulls > 0 && sent + fulls == FLOOD && kmem_notices == 1 && left == QUOTA;
+                kprintln!(
+                    "RESULT banker: kernel memory: {sent} sent, {fulls} Full, {kmem_notices} #exhausted(kmem); after the sink drained, {left} of {QUOTA} bytes back: {good}"
+                );
+                ok &= good;
+                kprintln!("RESULT banker: all four parts pass: {ok}");
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                phase = 6;
                 return;
             }
             _ => {}

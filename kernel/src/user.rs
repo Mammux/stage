@@ -293,6 +293,16 @@ fn fault(u: *mut UserCtx, scause: usize) -> usize {
 }
 
 impl UserCtx {
+    /// The running handler's domain, as an owned `Arc`.
+    fn domain_arc(&self) -> Arc<Domain> {
+        // SAFETY: run_handler set `domain` from an Arc it holds for the
+        // whole handler; taking one more strong count keeps it alive.
+        unsafe {
+            Arc::increment_strong_count(self.domain);
+            Arc::from_raw(self.domain)
+        }
+    }
+
     fn with<R>(&self, dom: &Domain, s: CapSlot, f: impl FnOnce(&Cap) -> R) -> Option<R> {
         match window_index(s) {
             Some(i) => self.window[i as usize].as_ref().map(f),
@@ -340,7 +350,11 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
         0 => None,
         n if n > abi::PAYLOAD_MAX => return Err(Error::BadAddr),
         n => {
-            let mut b = alloc::vec![0u8; n].into_boxed_slice();
+            // Fallible: an exhausted kernel heap is a Full, not a panic.
+            let mut v = alloc::vec::Vec::new();
+            v.try_reserve_exact(n).map_err(|_| Error::Full)?;
+            v.resize(n, 0u8);
+            let mut b = v.into_boxed_slice();
             dom.read_user(r[T2], &mut b)?;
             Some(b)
         }
@@ -382,7 +396,45 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
         }
     }
 
-    // Everything checked: move or copy.
+    // Kernel memory (design review 2, change G): the envelope and its
+    // payload, and a new continuation's reserved node, come out of the
+    // sender's quota before anything moves, so Full leaves it all as it was.
+    let me = u.domain_arc();
+    let payload_len = payload.as_ref().map_or(0, |p| p.len() as u32);
+    let msg_cost = match dest {
+        Dest::Actor(..) => actor::ENVELOPE_COST + payload_len,
+        // A reply never fails; its payload is taken even past the quota.
+        Dest::Reply => payload_len,
+    };
+    match dest {
+        Dest::Actor(..) if !me.charge_kmem(msg_cost as u64) => return Err(Error::Full),
+        Dest::Actor(..) => {}
+        Dest::Reply => me.force_kmem(msg_cost as u64),
+    }
+    let mut badge_out = 0;
+    let reply = match reply_slot {
+        REPLY_NEW => {
+            let cost = actor::ENVELOPE_COST;
+            badge_out = hart.next_seq();
+            let rc = if me.charge_kmem(cost as u64) {
+                ReplyCap::try_new(u.me, badge_out, Some((me.clone(), cost))).or_else(|| {
+                    me.credit_kmem(cost as u64);
+                    None
+                })
+            } else {
+                None
+            };
+            if rc.is_none() {
+                me.credit_kmem(msg_cost as u64);
+                return Err(Error::Full);
+            }
+            rc
+        }
+        _ => None,
+    };
+    let payer = (msg_cost != 0).then(|| (me.clone(), msg_cost));
+
+    // Everything checked and paid for: move or copy.
     let caps = cap_slots.map(|s| {
         if s == NO_CAP {
             None
@@ -392,13 +444,9 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
             u.with(dom, s, |c| c.grant()).flatten()
         }
     });
-    let mut badge_out = 0;
     let reply = match reply_slot {
         NO_CAP => None,
-        REPLY_NEW => {
-            badge_out = hart.next_seq();
-            Some(ReplyCap::new(u.me, badge_out))
-        }
+        REPLY_NEW => reply,
         s => match u.take(dom, s) {
             Some(Cap::Reply(rc)) => Some(rc),
             _ => unreachable!("checked above"),
@@ -408,19 +456,26 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
     match dest {
         Dest::Reply => {
             let Some(Cap::Reply(rc)) = u.take(dom, target) else { unreachable!("checked above") };
-            rc.send_with(msg, caps, reply, payload);
+            rc.send_with(msg, caps, reply, payload, payer);
             Ok(badge_out)
         }
         Dest::Actor(id, badge) => {
-            let env = Envelope { msg, badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REQUEST };
+            let env = Envelope { msg, badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REQUEST, payer };
             match actor::send(hart, id, env) {
                 Ok(()) => Ok(badge_out),
                 Err((e, mut env)) => {
                     // Full with WANT_WRITABLE: one #writable(target slot)
                     // later instead of a retry loop. Its envelope is
                     // reserved now, like a reply's.
+                    // At most one per sender and target, so it is taken
+                    // even past the quota.
                     if e == Error::Full && r[A7] & syscall::WANT_WRITABLE != 0 {
-                        actor::want_writable(id, ReplyCap::new(u.me, 0), target.0 as u64);
+                        let cost = actor::ENVELOPE_COST;
+                        me.force_kmem(cost as u64);
+                        match ReplyCap::try_new(u.me, 0, Some((me.clone(), cost))) {
+                            Some(k) => actor::want_writable(id, k, target.0 as u64),
+                            None => me.credit_kmem(cost as u64),
+                        }
                     }
                     // Put moved capabilities back where they came from.
                     for (i, c) in env.caps.iter_mut().enumerate() {
