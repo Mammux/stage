@@ -127,7 +127,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
+    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\rcrash blk\rls\rrun hello\rcrash fs\rls\rrun hello\rnames\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
         .to_vec()
 }
 
@@ -154,8 +154,24 @@ fn check_revoke(out: &str) -> Result<String, String> {
     Ok("revoke: ls listed files, then failed with Dead after the revocation; run hello still worked".into())
 }
 
+/// Direction 11: `crash blk` and `crash fs` make the service fault; the
+/// root actor's supervisor restarts it, and the next `ls` and `run hello`
+/// work without a reboot (the file system finds the new driver by name,
+/// the shell's caretaker forwards to the new file system).
+fn check_supervise(out: &str) -> Result<String, String> {
+    let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
+    let blk = at("crash blk: the supervisor restarted blk (restart 1)", 0)?;
+    let listed = at("file(s)\r\n", blk)?;
+    let ran = at("exited with code 0", listed)?;
+    let fs = at("crash fs: the supervisor restarted fs (restart 1)", ran)?;
+    let listed = at("file(s)\r\n", fs)?;
+    let ran = at("exited with code 0", listed)?;
+    at("names: 2 registered", ran)?;
+    Ok("supervise: after `crash blk` and after `crash fs` the supervisor restarted the service, and ls and run hello worked".into())
+}
+
 fn check_shell(out: &str) -> Result<String, String> {
-    Ok(format!("{}\n       {}", check_trace(out)?, check_revoke(out)?))
+    Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
 }
 
 fn net_input() -> Vec<u8> {
@@ -173,6 +189,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "", check: None, net: None },
     Test { args: "demo=proxy", secs: 30, input: no_input, expect: "RESULT proxy", ready: "", check: None, net: None },
     Test { args: "demo=revoke", secs: 30, input: no_input, expect: "RESULT revoke", ready: "", check: None, net: None },
+    Test { args: "demo=supervise", secs: 60, input: no_input, expect: "RESULT supervise", ready: "", check: None, net: None },
     Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all four parts pass: true", ready: "", check: None, net: None },
     Test {

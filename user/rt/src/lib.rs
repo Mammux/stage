@@ -11,8 +11,10 @@ pub use abi;
 
 pub mod caretaker;
 pub mod exec;
+pub mod nameserver;
 pub mod names;
 pub mod proxy;
+pub mod supervisor;
 
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;

@@ -28,6 +28,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
+| 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -41,8 +42,9 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
 | banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains, ~5–6 µs more through a caretaker | same |
-| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
+| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash blk`, `ls`, `run hello`, `crash fs`, `ls`, `run hello`, `names`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `crash blk` and `crash fs` the supervisor restarts the service in a fresh domain and `ls` and `run hello` work without a reboot; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
 | revoke, caretakers in front of two servers in one domain | 12 of 12 checks: forwarding, clients cannot revoke, `#ok` once the caretaker is dead, `#down(stopped)`, nothing reaches the server afterwards, `Dead` after, the other caretaker unaffected, a request in flight still answered | same |
+| supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
@@ -223,9 +225,11 @@ user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!, proxy.rs (monitor,
                   intention and scheduler proxies), exec.rs (tasks, ask,
                   send_when_ready), names.rs (capabilities by name),
-                  caretaker.rs (revocable capabilities)
-  root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim,
-                  proxies.rs and revoke.rs (the proxy and revoke demos)
+                  caretaker.rs (revocable capabilities), supervisor.rs
+                  (one-for-one restarts), nameserver.rs (the name server)
+  root/           the root actor (5b checks; boot.rs: the ELF loader and the supervisor
+                  of blk and fs), echo server, victim, proxies.rs, revoke.rs and
+                  supervise.rs (the proxy, revoke and supervise demos)
   console/        user-mode NS16550A console driver
   shell/          the shell
   blk/            user-mode virtio-blk driver (milestone 7)
@@ -434,6 +438,68 @@ own capability, still works. `demo=revoke` checks the edge cases (see the
 table above), and `demo=bench` measures the extra hop: about 5–6 µs on top
 of a 23 µs cross-domain round trip, one more delivery and handler, in the
 server's domain, so no extra `satp` switch.
+
+## Supervision and the name server (direction 11)
+
+Restarting crashed services, with no new kernel mechanism: an
+Erlang-style supervisor (`rt::supervisor`) and a name server
+(`rt::nameserver`), both in `rt`, both built on `#monitor`/`#down`,
+domain teardown and the `rt::exec` executor.
+
+**Name server.** An actor in its creator's domain, with two
+capabilities told apart by badge: `abi::names::REGISTER` (for
+supervisors: `#register(name)` with an actor capability that has GRANT,
+`#unregister`) and `LOOKUP` (`#lookup(name, wait)`, `#list`; clients get
+SEND-only copies). A lookup answers `#found` with a SEND-only copy of the
+capability, so a client can neither copy nor re-badge it, or `#none`;
+with `wait` it is answered at the next registration of that name. The
+server monitors every actor it registers and forgets the entry on
+`#down`. A client whose send fails with `Dead` looks the name up again.
+
+**Supervisor.** Bookkeeping that an actor keeps next to its executor,
+with the actor's own `async` start function per child (starting a
+program is a conversation: a domain, its pages, an actor, setup
+messages). `rt::supervisor::start` runs it and adopts the child: it
+monitors the child's actor and publishes the child's client capability
+under its label in the name server. Every delivery goes to
+`Supervisor::handle`; a child's `#down` gives `Event::Restart(i)` and the
+actor runs `start` for that child only (one for one). More than
+`intensity` restarts within `period` gives `Event::GaveUp`: every name is
+withdrawn and every child stopped. A child with a domain of its own gets
+a fresh one on each restart; the old domain is destroyed (`#kill`) only
+once the new incarnation is up, so a restarted driver has reset its
+device before the old DMA pages are freed.
+
+```rust
+static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
+sup().configure(SPAWN, names.register, 3, 10 * timebase);  // 3 restarts in 10 s
+rt::supervisor::start(sup, BLK, start_child).await?;       // start, monitor, publish
+// in the handler, after exec.deliver(d):
+match sup().handle(d) {
+    Event::Restart(i, _) => { exec().spawn(restart(i)); }   // start(sup, i, start_child) again
+    Event::GaveUp(..) => { /* report, or end and let our supervisor see it */ }
+    Event::None => {}
+}
+```
+
+In `demo=shell` the root actor supervises the block driver and the file
+system (3 restarts in 10 s). The file system gets a name server lookup
+capability instead of a block driver capability and finds `blk` by name;
+when a read fails with `Dead` it keeps the request, looks `blk` up again
+with `wait` and sends it to the new driver. The shell keeps reaching the
+file system through its caretaker (direction 10): the start function
+points the caretaker at each new file system with `#retarget`. `crash
+blk` and `crash fs` in the shell ask the root actor to make the service
+fault (through the unbadged capability only the supervisor holds); it
+answers once the service is back, and the next `ls` and `run hello` work
+without a reboot. `names` lists the name server's entries.
+
+The only kernel change: the memory actor's `#map_mmio` now hands the
+register capability back with `#ok`, so a supervisor can map the device
+into a restarted driver's new domain. The console driver, the shell and
+the network services are not supervised yet: their peers hold their
+capabilities from boot, and restarting one of the network trio needs
+rest-for-one restarts.
 
 ## Networking (rudimentary)
 

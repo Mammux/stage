@@ -9,7 +9,8 @@
 //! Memory: `#alloc(va, pages, prot)` maps zeroed pages into the domain of
 //! caps[0]; `#load(va)` copies the message payload there (the user-space ELF
 //! loader's way of filling segments); `#map_mmio(va)` maps the register
-//! range of the MMIO cap in caps[1]; `#phys(va)` with a DMA cap in caps[1]
+//! range of the MMIO cap in caps[1] and gives that capability back with
+//! `#ok`; `#phys(va)` with a DMA cap in caps[1]
 //! replies with the physical address behind `va` (for virtqueues and DMA
 //! buffers); `#sync` just replies, to tell a sender
 //! that everything it sent before has been done.
@@ -204,7 +205,10 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 Some(Cap::Mmio { base, len }) if va % PAGE_SIZE == 0 => (0..len.div_ceil(PAGE_SIZE))
                     .try_for_each(|i| dom.map_phys(va + i * PAGE_SIZE, base + i * PAGE_SIZE, PTE_R | PTE_W))
                     .map_err(|_| Error::BadAddr)
-                    .and_then(|_| ok()),
+                    // The register capability comes back with `#ok`, so a
+                    // supervisor can map the device again for a restarted
+                    // driver (direction 11).
+                    .map(|_| (Message::new(tag!("ok")), Some(Cap::Mmio { base, len }))),
                 _ => Err(Error::BadCap),
             },
             _ => Err(Error::BadCap),

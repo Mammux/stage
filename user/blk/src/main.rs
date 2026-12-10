@@ -15,6 +15,11 @@
 //! stored continuation with `#done(status, sector)` and the data as a
 //! payload, then `#ack`s the line. Up to four requests are in flight; a
 //! fifth is answered with `#error(Full)`.
+//!
+//! `#crash` through the unbadged capability (only the supervisor holds
+//! one) makes the driver fault, to try out supervision (direction 11): the
+//! root actor restarts it in a fresh domain, and the file system finds the
+//! new driver by name.
 #![no_std]
 #![no_main]
 
@@ -285,6 +290,12 @@ fn blk(_state: usize, d: &Delivery) {
             let Ok(reply) = rt::keep(d.reply) else { return };
             b.slots[s] = Some(Slot { reply, sector, count });
             b.submit(s, sector, count);
+        }
+        // Fault injection for supervision (direction 11): only through the
+        // unbadged capability its supervisor holds.
+        t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
+            rt::println!("blk: crashing on request");
+            rt::crash();
         }
         t if t == tag!("notify") => {
             let isr = b.rd(INTERRUPT_STATUS);

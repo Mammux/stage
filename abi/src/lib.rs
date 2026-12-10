@@ -151,7 +151,6 @@ impl BrokenReason {
     }
 }
 
-/// Why a monitored actor went down (`#down(reason)`, badge of the monitor).
 /// Badges of the capabilities to a caretaker (`rt::caretaker`, design
 /// direction 10). Bit 63, so they can never be mistaken for a reply badge,
 /// which carries the hart id in bits 56 up.
@@ -162,6 +161,16 @@ pub mod caretaker {
     pub const REVOKE: u64 = 1 << 63 | 0xca7e_70;
 }
 
+/// Badges of the capabilities to a name server (`rt::nameserver`, design
+/// direction 11). Bit 63, like every badge `rt` mints.
+pub mod names {
+    /// For a supervisor: `#register`, `#unregister`, `#lookup`, `#list`.
+    pub const REGISTER: u64 = 1 << 63 | 0x4a3e_5e;
+    /// For clients: `#lookup` and `#list` only.
+    pub const LOOKUP: u64 = 1 << 63 | 0x4a3e_10;
+}
+
+/// Why a monitored actor went down (`#down(reason)`, badge of the monitor).
 pub mod down {
     /// Stopped with `#stop`, or by the kernel.
     pub const STOPPED: u64 = 1;
@@ -171,6 +180,17 @@ pub mod down {
     pub const OVERRUN: u64 = 3;
     /// Its domain was killed by its banker.
     pub const KILLED: u64 = 4;
+
+    /// The reason's name, for messages.
+    pub const fn name(reason: u64) -> &'static str {
+        match reason {
+            STOPPED => "stopped",
+            FAULTED => "faulted",
+            OVERRUN => "overrun",
+            KILLED => "killed",
+            _ => "?",
+        }
+    }
 }
 
 /// What a domain's banker hears about (milestone 6).
