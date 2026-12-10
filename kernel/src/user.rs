@@ -152,8 +152,19 @@ fn slot_or_none(present: bool, s: CapSlot) -> CapSlot {
 fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut env: Envelope) {
     let hart = cx.hart;
     let u = ctx(hart.id);
-    let [c0, c1] = core::mem::replace(&mut env.caps, [None, None]);
+    let [mut c0, mut c1] = core::mem::replace(&mut env.caps, [None, None]);
     let reply = env.reply.take();
+    // A buffer capability maps its buffer into the receiving domain now
+    // (design review 2, change K).
+    let mut cap_addr = [0u64; 2];
+    let mut cap_pages = [0u32; 2];
+    for (i, c) in [&mut c0, &mut c1].into_iter().enumerate() {
+        if let Some(Cap::Buf(b)) = c {
+            b.enter(dom);
+            cap_addr[i] = b.buf.va as u64;
+            cap_pages[i] = b.buf.pages() as u32;
+        }
+    }
     let d = Delivery {
         tag: env.msg.tag,
         data: env.msg.data,
@@ -162,6 +173,8 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         reply: slot_or_none(reply.is_some(), window(2)),
         buf_len: env.payload.as_ref().map_or(0, |p| p.len() as u32),
         kind: env.kind,
+        cap_addr,
+        cap_pages,
     };
     dom.write_delivery(hart.id, &d, env.payload.as_deref());
     // SAFETY: this hart's context; no reference to it outlives a statement,
@@ -449,12 +462,17 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
     };
     let payer = (msg_cost != 0).then(|| (me.clone(), msg_cost));
 
-    // Everything checked and paid for: move or copy.
+    // Everything checked and paid for: move or copy. A buffer that moves
+    // is unmapped from the sender (with a remote fence) before it leaves.
     let caps = cap_slots.map(|s| {
         if s == NO_CAP {
             None
         } else if moved.contains(&s) {
-            u.take(dom, s)
+            let mut c = u.take(dom, s);
+            if let Some(Cap::Buf(b)) = &mut c {
+                b.leave();
+            }
+            c
         } else {
             u.with(dom, s, |c| c.grant()).flatten()
         }
@@ -494,7 +512,10 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
                     }
                     // Put moved capabilities back where they came from.
                     for (i, c) in env.caps.iter_mut().enumerate() {
-                        if let Some(c) = c.take().filter(|c| c.moves()) {
+                        if let Some(mut c) = c.take().filter(|c| c.moves()) {
+                            if let Cap::Buf(b) = &mut c {
+                                b.enter(&me);
+                            }
                             u.restore(dom, cap_slots[i], c);
                         }
                     }
@@ -544,6 +565,10 @@ fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> 
             _ => Err(Error::BadCap),
         })
         .ok_or(Error::BadCap)??;
+    let mut new = new;
+    if let Cap::Buf(b) = &mut new {
+        b.enter(&u.domain_arc());
+    }
     dom.caps.lock().insert(new).map_err(|_| Error::Full)
 }
 

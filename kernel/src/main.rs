@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod actor;
 mod arch;
+mod buf;
 mod cap;
 mod console;
 mod demos;

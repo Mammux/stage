@@ -22,7 +22,8 @@ core::arch::global_asm!(
     .ascii "STAGEIMG"
     .dword root_main, victim_main, echo_main, bench_main, pong_main, spinner_main
     .dword burner_main, producer_main, consumer_main, banker_main, proxy_demo_main, flooder_main
-    .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    .dword bufpeer_main, 0, 0, 0
+    .dword 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
     .dword __image_end
 "#
 );
@@ -37,6 +38,16 @@ const ECHO: CapSlot = CapSlot(4);
 const SELF: CapSlot = CapSlot(5);
 /// A second victim: it keeps a reply capability, then faults.
 const HOLDER: CapSlot = CapSlot(6);
+/// For the buffer steps: the memory actor, the root domain (MAP), a peer
+/// in the victim's domain, and a kernel probe that says whether an
+/// address is mapped in the root domain right now.
+const MEMORY: CapSlot = CapSlot(7);
+const MY_DOMAIN: CapSlot = CapSlot(8);
+const PEER: CapSlot = CapSlot(9);
+const PROBE: CapSlot = CapSlot(10);
+const BUF_PAGES: u64 = 2;
+static mut BUF: CapSlot = NO_CAP;
+static mut BUF_VA: usize = 0;
 
 static mut STEP: u64 = 0;
 static mut EXPECT: u64 = 0;
@@ -137,6 +148,65 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
         }
         6 if matches(tag!("broken")) => {
             check(d.data[0] == BrokenReason::HolderDead as u64, "a kept reply cap breaks with #broken(HolderDead) when its holder dies")?;
+            // Buffers (design review 2, change K).
+            let mut m = Message::with(tag!("alloc_buf"), [BUF_PAGES]);
+            m.caps[0] = MY_DOMAIN;
+            ask(MEMORY, &m)
+        }
+        7 if matches(tag!("buf")) => {
+            let va = d.data[0] as usize;
+            check(d.cap_addr[0] == va as u64 && d.cap_pages[0] == BUF_PAGES as u32, "#alloc_buf gives a buffer capability and its address")?;
+            let b = rt::keep(d.caps[0]).map_err(|_| ())?;
+            unsafe { (BUF, BUF_VA) = (b, va) };
+            // SAFETY: the buffer is mapped writable in this domain.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BUF_PAGES as usize * 4096) };
+            for (i, x) in bytes.iter_mut().enumerate() {
+                *x = i as u8;
+            }
+            // Hand it to the peer in the other domain; it moves.
+            let mut m = Message::new(tag!("hold"));
+            m.caps[0] = b;
+            rt::send(PEER, NO_CAP, &m).map_err(|_| ())?;
+            ask(PROBE, &Message::with(tag!("mapped"), [va as u64]))
+        }
+        8 if matches(tag!("mapped")) => {
+            check(d.data[0] == 0, "a buffer sent away is unmapped from the sender")?;
+            ask(PEER, &Message::new(tag!("give")))
+        }
+        9 if matches(tag!("sum")) => {
+            let n = BUF_PAGES as u64 * 4096;
+            let want = (0..n).map(|i| i & 0xff).sum::<u64>();
+            check(d.data[0] == want && d.data[1] == unsafe { BUF_VA } as u64, "the peer read every byte at the same address")?;
+            let b = rt::keep(d.caps[0]).map_err(|_| ())?;
+            unsafe { BUF = b };
+            // SAFETY: mapped again, now that it came back.
+            let first = unsafe { (BUF_VA as *const u8).read_volatile() };
+            check(first == 0xAB, "the buffer came back with the peer's write")?;
+            let mut m = Message::with(tag!("share"), [0]);
+            m.caps[0] = b;
+            ask(MEMORY, &m)
+        }
+        10 if matches(tag!("buf")) => {
+            let b = rt::keep(d.caps[0]).map_err(|_| ())?;
+            unsafe { BUF = b };
+            check(d.cap_addr[1] == unsafe { BUF_VA } as u64, "#share gives a second, read-only capability")?;
+            let mut m = Message::new(tag!("peek"));
+            m.caps[0] = d.caps[1];
+            ask(PEER, &m)
+        }
+        11 if matches(tag!("peeked")) => {
+            // SAFETY: still mapped here, because we kept the original.
+            let first = unsafe { (BUF_VA as *const u8).read_volatile() };
+            check(d.data[0] == 0xAB && first == 0xAB, "both domains see the shared buffer")?;
+            let mut m = Message::new(tag!("free"));
+            m.caps[0] = unsafe { BUF };
+            ask(MEMORY, &m)
+        }
+        12 if matches(tag!("ok")) => {
+            ask(PROBE, &Message::with(tag!("mapped"), [unsafe { BUF_VA } as u64]))
+        }
+        13 if matches(tag!("mapped")) => {
+            check(d.data[0] == 0, "#free unmaps it")?;
             report(true, step);
             Ok(())
         }
@@ -144,6 +214,33 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
             println!("root: FAIL unexpected message {:#x} badge {} at step {}", d.tag, d.badge, step);
             Err(())
         }
+    }
+}
+
+/// In the victim's domain: holds a buffer it is sent (`#hold`), sums its
+/// bytes and sends it back with a write of its own (`#give`), and reads
+/// the first byte of a shared one (`#peek`).
+static mut HELD: CapSlot = NO_CAP;
+static mut HELD_VA: u64 = 0;
+fn bufpeer(_state: usize, d: &Delivery) {
+    if d.tag == tag!("hold") {
+        unsafe { (HELD, HELD_VA) = (rt::keep(d.caps[0]).expect("keep"), d.cap_addr[0]) };
+        return;
+    }
+    let k = d.reply;
+    if d.tag == tag!("give") {
+        let (b, va) = unsafe { (HELD, HELD_VA) };
+        // SAFETY: mapped in this domain while we hold the capability.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BUF_PAGES as usize * 4096) };
+        let sum = bytes.iter().map(|&x| x as u64).sum::<u64>();
+        bytes[0] = 0xAB;
+        let mut m = Message::with(tag!("sum"), [sum, va]);
+        m.caps[0] = b;
+        let _ = rt::send(k, NO_CAP, &m);
+    } else if d.tag == tag!("peek") {
+        // SAFETY: mapped while the capability sits in our receive window.
+        let first = unsafe { (d.cap_addr[0] as *const u8).read_volatile() };
+        let _ = rt::send(k, NO_CAP, &Message::with(tag!("peeked"), [first as u64]));
     }
 }
 
@@ -384,6 +481,7 @@ rt::entry!(spinner_main, spinner);
 rt::entry!(burner_main, burner);
 rt::entry!(producer_main, producer);
 rt::entry!(flooder_main, flooder);
+rt::entry!(bufpeer_main, bufpeer);
 rt::entry!(consumer_main, consumer);
 rt::entry!(banker_main, banker);
 rt::entry!(root_main, root);

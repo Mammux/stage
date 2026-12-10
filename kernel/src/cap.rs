@@ -44,6 +44,8 @@ pub enum Cap {
     /// through its device: only trusted driver domains get it. Its rights
     /// word holds GRANT or nothing: drivers get it without GRANT.
     Dma(u8),
+    /// A buffer (design review 2, change K).
+    Buf(crate::buf::BufCap),
 }
 
 impl Cap {
@@ -55,6 +57,7 @@ impl Cap {
             &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
             Cap::Domain(d, r) if r & rights::GRANT != 0 => Some(Cap::Domain(d.clone(), *r)),
             &Cap::Dma(r) if r & rights::GRANT != 0 => Some(Cap::Dma(r)),
+            Cap::Buf(b) if b.rights & rights::GRANT != 0 => b.copy(b.rights).map(Cap::Buf),
             _ => None,
         }
     }
@@ -74,6 +77,7 @@ impl Cap {
         match self {
             Cap::Domain(d, have) if want & !have == 0 => Some(Cap::Domain(d.clone(), want)),
             &Cap::Dma(have) if want & !have == 0 => Some(Cap::Dma(want)),
+            Cap::Buf(b) => b.copy(want).map(Cap::Buf),
             _ => None,
         }
     }

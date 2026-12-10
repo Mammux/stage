@@ -84,7 +84,7 @@ built one pull request at a time, in this order:
 | 3 | G: kernel-memory quota per domain | done |
 | 4 | J: `rt` executor, `ask`, named capabilities | done |
 | 5 | H parts 2–3: domain teardown and actor reclamation | done |
-| 6 | K: buffer capabilities for bulk data | next |
+| 6 | K: buffer capabilities for bulk data | done |
 
 **Step 1 (change I).**
 
@@ -164,6 +164,25 @@ of a panic. `demo=reclaim` creates 100,000 actors in rounds of 1,000 (at
 most about 1,000 live at once) with heap and slots back where they were,
 then destroys 20 domains and gets every frame back.
 
+**Step 6 (change K).** The memory actor's `#alloc_buf(pages)` (with a
+MAP domain capability) takes up to 1,024 frames from the domain's page
+budget and answers `#buf(address, pages)` with a buffer capability
+(`WRITE`). Every buffer has one address in the buffer region
+(`abi::layout::BUF_BASE`), the same in every domain, so pointers into it
+need no translation. A buffer is mapped into a domain while the domain
+holds a capability to it, in its table or in a handler's receive window
+(writable if one has `WRITE`), and `Delivery::cap_addr`/`cap_pages` tell a
+receiver where it is. Sending one moves it: the sender's mapping goes, with
+a remote TLB fence, before the message leaves, and the receiver's appears
+at delivery. `#share(rights)` returns the buffer with a second capability
+to the same frames (with at most its rights, `0` for read-only), for a
+ring between two domains; `#free` drops a capability, and when the last
+one goes the frames return to the frame allocator and the page budget.
+The user demo's root actor fills a two-page buffer, sends it to a peer in
+the other domain (and a kernel probe confirms it is no longer mapped at
+home), gets it back with the peer's sum of every byte and a write of its
+own, shares it read-only, and frees it; no buffer is left alive.
+
 ## Layout
 
 ```
@@ -184,6 +203,7 @@ kernel/     the S-mode kernel binary
   src/user.rs     user actors, U-mode entry, the seven system calls
   src/user.S      enter_user and the U-mode trap path
   src/services.rs the spawn and memory actors
+  src/buf.rs      buffer capabilities: one address per buffer, mapped while held, moved by unmapping
   src/sched.rs    per-hart run queues, stealing, idle/wake
   src/reclaim.rs  deferred freeing of dead actors and address spaces after quiescent states
   src/trap.S      trap vector (S-mode traps; U-mode traps go to user.S)

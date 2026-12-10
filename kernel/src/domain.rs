@@ -262,6 +262,13 @@ impl Domain {
         true
     }
 
+    /// Give `n` pages back to the page budget (a freed buffer).
+    pub fn credit_pages(&self, n: u64) {
+        if self.pages_left.load(Relaxed) != i64::MAX {
+            self.pages_left.fetch_add(n as i64, SeqCst);
+        }
+    }
+
     /// Take `n` bytes of the kernel-memory quota (design review 2, change
     /// G). False if they are not there: the send fails with `Full`, and
     /// the banker hears `#exhausted(KMEM)` once until memory comes back.

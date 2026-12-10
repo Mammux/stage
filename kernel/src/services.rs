@@ -146,8 +146,36 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             _ => None,
         };
         let va = d[0] as usize;
+        // Buffers (design review 2, change K).
+        if env.msg.tag == tag!("share") {
+            // `#share(rights)` with a buffer: it comes back with a second
+            // capability to the same frames, with at most its rights.
+            return match (env.caps[0].take(), reply) {
+                (Some(Cap::Buf(b)), Some(r)) => match b.copy(d[0] as u8 & b.rights) {
+                    Some(c) => r.send(Message::new(tag!("buf")), [Some(Cap::Buf(b)), Some(Cap::Buf(c))]),
+                    None => r.send(Message::with(tag!("error"), [Error::BadCap.code() as u64]), [Some(Cap::Buf(b)), None]),
+                },
+                (_, r) => answer(r, Err(Error::BadCap)),
+            };
+        }
+        if env.msg.tag == tag!("free") {
+            // `#free` with a buffer: drop the capability; the frames go
+            // back when the last one has gone.
+            let res = match env.caps[0].take() {
+                Some(Cap::Buf(_)) => ok(),
+                _ => Err(Error::BadCap),
+            };
+            return answer(reply, res);
+        }
         let res = match (env.msg.tag, dom) {
             (t, _) if t == tag!("sync") => ok(),
+            (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
+                Some(b) => {
+                    let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);
+                    Ok((m, Some(Cap::Buf(crate::buf::BufCap::new(b, rights::WRITE)))))
+                }
+                None => Err(Error::Full),
+            },
             (t, Some(dom)) if t == tag!("alloc") => {
                 let flags = page_flags(d[2]);
                 if va % PAGE_SIZE != 0 || flags == 0 {

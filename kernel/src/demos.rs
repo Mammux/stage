@@ -863,11 +863,24 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     // A second victim that keeps a reply capability, then faults (design
     // review 2, change H): the kept capability must break.
     let holder = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
+    // Buffers (change K): a peer in the victim's domain, and a probe that
+    // says whether an address is mapped in the root domain.
+    let peer = user::spawn(&victim_dom, h.entries[12] as usize, h.states[12] as usize);
+    let probe_dom = alloc::sync::Arc::downgrade(&root_dom);
+    let map_probe = cx.spawn(move |_, mut env| {
+        if let (Some(k), Some(d)) = (env.reply.take(), probe_dom.upgrade()) {
+            let mapped = d.space.table.lock().translate(env.msg.data[0] as usize).is_some();
+            k.send(Message::with(tag!("mapped"), [mapped as u64]), [None, None]);
+        }
+    });
     let blackhole = cx.spawn(|_, _| {});
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let ok = env.msg.data[0] == 1;
             let victim_dead = actor::get(victim).is_err() && actor::get(holder).is_err();
+            let bufs = crate::buf::LIVE.load(core::sync::atomic::Ordering::SeqCst);
+            kprintln!("user: buffers alive at the end: {bufs}");
+            let ok = ok && bufs == 0;
             let root_alive = actor::get(root).is_ok() && actor::get(echo).is_ok();
             kprintln!(
                 "RESULT user: root actor passed all {} steps in U-mode: {}; faulting victim killed: {}, root domain unharmed: {}",
@@ -878,7 +891,13 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     });
     {
         let mut t = root_dom.caps.lock();
-        for id in [svc.timer, reporter, blackhole, victim, echo, root, holder] {
+        for id in [svc.timer, reporter, blackhole, victim, echo, root, holder, svc.memory] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        // Slot 8: MAP only, so it moves when sent and the root domain does
+        // not keep a capability to itself.
+        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP));
+        for id in [peer, map_probe] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
     }
