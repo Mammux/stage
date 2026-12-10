@@ -68,9 +68,22 @@ fn net_port() -> u16 {
     env::var("STAGE_NET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5555)
 }
 
-/// A port no one on the host is listening on, for a test run.
+/// Host port forwarded to the web server (guest TCP port 80): the one
+/// after the echo service's.
+fn http_port(port: u16) -> u16 {
+    port + 1
+}
+
+/// A port no one on the host is listening on, with the one after it free
+/// too (for the web server), for a test run.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(5555)
+    for _ in 0..20 {
+        let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
+        if p < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+            return p;
+        }
+    }
+    5555
 }
 
 fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
@@ -86,9 +99,10 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
         .args(["-device", "virtio-blk-device,drive=hd0"])
         // A virtio-net card on QEMU's user network (guest 10.0.2.15,
         // gateway 10.0.2.2), with host port `port` forwarded to the
-        // guest's echo service on TCP and UDP port 7.
+        // guest's echo service on TCP and UDP port 7, and the next one to
+        // the web server on TCP port 80.
         .args(["-netdev"])
-        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7"))
+        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)))
         .args(["-device", "virtio-net-device,netdev=net0"]);
     // STAGE_PCAP=file records the card's traffic for Wireshark or tcpdump.
     if let Ok(pcap) = env::var("STAGE_PCAP") {
@@ -197,6 +211,46 @@ fn load_echo(port: u16) -> String {
     out
 }
 
+/// The web server (direction 9b, step 3): 2,000 connections open at
+/// once, each with 20 keep-alive requests for the index page, every body
+/// checked; then 8 connections fetching a 20 KB file (more than one
+/// connection may have unacknowledged), and `/stats`.
+fn load_http(port: u16) -> String {
+    let port = http_port(port);
+    let www = root().join("www");
+    let index = std::fs::read(www.join("index.html")).expect("www/index.html");
+    let big = std::fs::read(www.join("big.txt")).expect("www/big.txt");
+    let mut out = String::from("\n");
+    out.push_str(&load::run(&load::Spec::http(port, 2000, 20, "/", index)).lines());
+    out.push_str(&load::run(&load::Spec::http(port, 8, 5, "/big.txt", big)).lines());
+    match load::get(port, "/stats") {
+        Ok(s) => s.lines().skip_while(|l| !l.is_empty()).skip(1).for_each(|l| out.push_str(&format!("host: stats: {l}\n"))),
+        Err(e) => out.push_str(&format!("host: /stats failed: {e}\n")),
+    }
+    // The server closed `/stats` first: let its 2 s TIME-WAIT pass.
+    std::thread::sleep(Duration::from_secs(3));
+    out
+}
+
+fn http_input() -> Vec<u8> {
+    b"netstat\rmem\rexit\r".to_vec()
+}
+
+/// The kernel heap (outside the envelope pools, which keep nodes for
+/// reuse) is back where it was before the load.
+fn check_mem(out: &str) -> Result<String, String> {
+    let heaps: Vec<&str> = out.lines().filter_map(|l| l.split("mem: kernel heap ").nth(1)).filter_map(|r| r.split(' ').next()).collect();
+    match (heaps.first(), heaps.last()) {
+        // A request in flight (the shell's own `mem`) may differ by a few
+        // hundred bytes; a leak of anything per connection would be far
+        // more.
+        (Some(a), Some(b)) if heaps.len() >= 2 && b.parse::<i64>().unwrap_or(i64::MAX) <= a.parse::<i64>().unwrap_or(0) + 1024 => {
+            Ok(format!("mem: kernel heap outside envelope pools {a} bytes before the load, {b} after"))
+        }
+        _ => Err(format!("kernel heap before and after the load: {:?}", heaps)),
+    }
+}
+
 fn net_input() -> Vec<u8> {
     b"ping\rping 10.0.2.2\rnetstat\rexit\r".to_vec()
 }
@@ -243,6 +297,15 @@ const TESTS: &[Test] = &[
         check: None,
         net: Some(("netstat\r", "netstat:", load_echo)),
     },
+    Test {
+        args: "demo=net load=http",
+        secs: 300,
+        input: http_input,
+        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|host: load 8 connection(s): 8 answered, 8 completed|host: stats: requests: 40041|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_http)),
+    },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
@@ -255,7 +318,7 @@ fn main() {
         "run" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            println!("network: host port {} reaches the echo service (TCP and UDP port 7)", net_port());
+            println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port()));
             let st = qemu(&k, o.smp, &o.args, net_port()).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }

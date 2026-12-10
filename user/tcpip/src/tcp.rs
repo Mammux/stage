@@ -15,7 +15,7 @@
 //!   the wheel holds something: the kernel keeps one timer for the whole
 //!   stack, however many connections are busy.
 //! * Retransmission timeout from measured round trips (RFC 6298, Karn's
-//!   rule, minimum 200 ms, doubled on each timeout); fast retransmit on
+//!   rule, minimum 1 s, doubled on each timeout); fast retransmit on
 //!   three duplicate ACKs; Reno-style congestion window.
 //! * Events to a listener are paced by aggregate credit (design review 2,
 //!   change L): `#listen(port, credit)` grants that many messages, each
@@ -27,6 +27,9 @@
 use rt::abi::{rights, tag, CapSlot, Error, Message, NO_CAP, REPLY_NEW};
 
 use crate::{be16, be32, put16, put32, seq_le, seq_lt, Stack, MY_IP, PROTO_TCP};
+
+pub mod rings;
+use rings::NO_RING;
 
 /// Connection records.
 pub const MAX_CONNS: usize = 16384;
@@ -45,7 +48,11 @@ const MAX_LISTENERS: usize = 8;
 const TICK_MS: u64 = 10;
 const L0: u32 = 256;
 const L1: u32 = 64;
-const MIN_RTO_MS: u32 = 200;
+/// RFC 6298's minimum of one second rather than Linux's 200 ms: under
+/// load in QEMU a round trip grows from a millisecond to hundreds within
+/// one exchange, faster than the estimate can follow, and a 200 ms floor
+/// made one spurious retransmission per connection.
+const MIN_RTO_MS: u32 = 1000;
 const MAX_RTO_MS: u32 = 60_000;
 const INIT_RTO_MS: u32 = 1000;
 const TIME_WAIT_MS: u32 = 2000;
@@ -163,6 +170,8 @@ pub struct Listener {
     pub cap: CapSlot,
     /// Messages the listener has room for; `i64::MAX` for no limit.
     pub credit: i64,
+    /// The socket ring that stands for the listener, or `NO_RING`.
+    pub ring: u8,
 }
 
 /// The big tables are separate zero-initialised statics, so they live in
@@ -232,7 +241,7 @@ pub struct Tcp {
 impl Tcp {
     pub const fn new() -> Tcp {
         Tcp {
-            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0 }; MAX_LISTENERS],
+            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING }; MAX_LISTENERS],
             secret: 0,
             conn_hwm: 0,
             conn_free: 0,
@@ -783,6 +792,9 @@ impl Stack {
 
     /// Use one message of the connection's listener's credit.
     fn take_credit(&mut self, i: usize) -> bool {
+        if let Some(r) = self.ring_of(i) {
+            return self.ring_room(r);
+        }
         let l = self.listener(i);
         if l.credit <= 0 {
             return false;
@@ -796,6 +808,10 @@ impl Stack {
     /// A message the credit was taken for could not be sent (the kernel
     /// said `Full`, say for the domain's kernel-memory quota): give it back.
     fn refund_credit(&mut self, i: usize) {
+        if self.ring_of(i).is_some() {
+            self.tcp.send_failures += 1;
+            return;
+        }
         let l = self.listener(i);
         if l.credit != i64::MAX {
             l.credit += 1;
@@ -818,6 +834,30 @@ impl Stack {
     /// data, acknowledged byte counts, then `#closed`. What credit does not
     /// cover waits in the pending ring.
     fn deliver(&mut self, i: usize) {
+        if let Some(r) = self.ring_of(i) {
+            loop {
+                let c = tcb(i);
+                if c.rq.len > 0 {
+                    if !self.ring_data(r, i) {
+                        break;
+                    }
+                    continue;
+                }
+                if c.unreported > 0 {
+                    if !self.ring_sent(r, i, c.unreported) {
+                        break;
+                    }
+                    tcb(i).unreported = 0;
+                    continue;
+                }
+                if c.pend_closed {
+                    c.pend_closed = false;
+                    self.tell_closed(i);
+                }
+                break;
+            }
+            return self.wait_pending(i);
+        }
         loop {
             let c = tcb(i);
             if c.rq.len > 0 {
@@ -855,6 +895,11 @@ impl Stack {
             }
             break;
         }
+        self.wait_pending(i);
+    }
+
+    /// Whatever connection `i` could not deliver waits in the pending ring.
+    fn wait_pending(&mut self, i: usize) {
         let c = tcb(i);
         if (c.rq.len > 0 || c.unreported > 0 || c.pend_closed) && !c.in_pend {
             self.tcp.no_credit += 1;
@@ -868,7 +913,12 @@ impl Stack {
 
     /// Credit came back: deliver what waited, oldest first.
     pub fn flush_pending(&mut self) {
-        while self.tcp.pend_head != self.tcp.pend_tail {
+        let waiting = self.tcp.pend_tail.wrapping_sub(self.tcp.pend_head);
+        let mut looked = 0;
+        // Each entry is looked at once per call: one that cannot be
+        // delivered goes to the back again.
+        while self.tcp.pend_head != self.tcp.pend_tail && looked < waiting {
+            looked += 1;
             if self.over_budget() {
                 return self.want_more();
             }
@@ -880,16 +930,28 @@ impl Stack {
                 self.tcp.pend_head = self.tcp.pend_head.wrapping_add(1);
                 continue;
             }
-            if self.listener(i).credit <= 0 {
-                return;
-            }
             self.tcp.pend_head = self.tcp.pend_head.wrapping_add(1);
+            let ready = match self.ring_of(i) {
+                Some(r) => self.ring_room(r),
+                None => self.listener(i).credit > 0,
+            };
+            if !ready {
+                // Its listener still has no room: to the back, so that
+                // others' listeners are not held up behind it.
+                let ring = pend();
+                ring[self.tcp.pend_tail as usize % ring.len()] = (e, gen);
+                self.tcp.pend_tail = self.tcp.pend_tail.wrapping_add(1);
+                continue;
+            }
             tcb(i).in_pend = false;
             self.deliver(i);
         }
     }
 
     fn tell_closed(&mut self, i: usize) {
+        if let Some(r) = self.ring_of(i) {
+            return self.ring_closed(r, i);
+        }
         let l = self.listener(i);
         if l.credit != i64::MAX {
             l.credit -= 1;
@@ -1083,7 +1145,7 @@ impl Stack {
             ack_needed = true;
             if seq == c.rcv_nxt && !c.peer_fin && data.len() <= c.credit as usize {
                 let mut taken = false;
-                if c.rq.len == 0 && self.take_credit(i) {
+                if c.rq.len == 0 && self.ring_of(i).is_none() && self.take_credit(i) {
                     let cap = self.listener(i).cap;
                     let m = Message::with(tag!("data"), [i as u64, 0, Self::badge(i)]);
                     taken = rt::send_buf(cap, NO_CAP, &m, data).is_ok();
@@ -1182,7 +1244,9 @@ impl Stack {
             return None;
         };
         let l = self.listener_for(dport)?;
-        if self.tcp.listeners[l].credit <= 0 {
+        let ring = self.tcp.listeners[l].ring;
+        let room = if ring != NO_RING { self.ring_accepts(ring as usize) } else { self.tcp.listeners[l].credit > 0 };
+        if !room {
             // No room to tell the listener: let the peer try again.
             self.tcp.no_credit += 1;
             return None;
@@ -1207,6 +1271,15 @@ impl Stack {
         c.rto_ms = INIT_RTO_MS;
         self.hash_insert(i);
         self.tcp.accepted += 1;
+        if ring != NO_RING {
+            if !self.ring_accepted(ring as usize, i) {
+                self.tcp.accepted -= 1;
+                self.free(i, false);
+                self.tcp.closed -= 1;
+                return None;
+            }
+            return Some(i);
+        }
         let _ = self.take_credit(i);
         let Ok(cap) = rt::mint(self.me, Self::badge(i), rights::SEND | rights::GRANT) else {
             self.tcp_segment(src, dport, sport, ack, 0, RST, 0, &[]);
@@ -1273,7 +1346,7 @@ impl Stack {
 
     pub fn tcp_listen(&mut self, port: u16, cap: CapSlot, credit: u64) -> Result<(), Error> {
         let slot = self.tcp.listeners.iter_mut().find(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
-        *slot = Listener { port, cap: rt::keep(cap)?, credit: if credit == 0 { i64::MAX } else { credit as i64 } };
+        *slot = Listener { port, cap: rt::keep(cap)?, credit: if credit == 0 { i64::MAX } else { credit as i64 }, ring: NO_RING };
         Ok(())
     }
 

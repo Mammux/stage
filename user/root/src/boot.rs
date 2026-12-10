@@ -29,8 +29,9 @@
 //! and the echo service: map the card's registers into the driver's
 //! domain, hand it the memory actor, its domain, the DMA capability, its
 //! IRQ line and the stack, wait for `#init` to answer with the MAC address,
-//! then start the stack on top and the echo service on the stack. The
-//! shell gets the stack for `ping` and `netstat`. Only then does the shell
+//! then start the stack on top and the echo service on the stack, and the
+//! web server (`httpd`, port 80) on a socket ring of its own. The shell
+//! gets the stack for `ping` and `netstat`. Only then does the shell
 //! get `#ready`.
 //!
 //! After boot the root actor serves the shell: `#ls`, `#run` and `#revoke`
@@ -458,6 +459,16 @@ async fn start_net() -> Result<(), Error> {
     m.caps = [client(stack, 9), only(echod, rights::SEND | rights::GRANT)];
     call(echod, &m).await?;
     b().net_stack = stack;
+    // The web server (direction 9b) talks to the stack through a socket
+    // ring it allocates itself, so it gets the memory actor and its own
+    // domain with MAP. It reads its files from the file system, found by
+    // name. Without a disk it serves only `/stats`.
+    let (httpd_dom, httpd) = load_program("httpd").await?;
+    grant(httpd, tag!("start"), 0, [only(MEMORY, rights::SEND), only(httpd_dom, rights::MAP | rights::GRANT)])?;
+    grant(httpd, tag!("grant"), 0, [client(stack, 12), only(httpd, rights::SEND | rights::GRANT)])?;
+    let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);
+    grant(httpd, tag!("names"), 0, [names, NO_CAP])?;
+    call(httpd, &Message::new(tag!("init"))).await?;
     Ok(())
 }
 
@@ -475,7 +486,7 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
     grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start shell")?;
     named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))])?;
     named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))])?;
-    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (0, NO_CAP)])?;
+    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (tag!("memory"), only(MEMORY, rights::SEND))])?;
     // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
     // the trace service, `names` to the name server.
     named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))])?;

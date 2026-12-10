@@ -320,6 +320,17 @@ async fn netstat() {
         x[3] & 0xffff_ffff,
         x[4]
     );
+    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("ringstats"))).await else { return };
+    let x = d.data;
+    if x[0] > 0 {
+        say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
+    }
+}
+
+async fn mem() {
+    let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("stats"))).await else { return };
+    let x = d.data;
+    say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x[0] - x[4], x[4], x[1], x[2], x[3]);
 }
 
 async fn time() {
@@ -395,7 +406,7 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -439,6 +450,7 @@ fn run(cmd: &str) {
         }
         "echo" => say!("{}", rest),
         "time" => return start(time(), After::Prompt),
+        "mem" => return start(mem(), After::Prompt),
         "crash" if rest.trim().is_empty() => {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);

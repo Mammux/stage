@@ -41,7 +41,11 @@
 //!   `#pong(seq, rtt_us)` or, after a second, `#timeout(seq)`.
 //! - `#stats` with a continuation: `#netstats(frames_in, frames_out,
 //!   icmp_echoes_answered, udp_datagrams << 32 | retransmissions,
-//!   accepted << 32 | closed)`; `#tcpstats` (see `Stack::tcp_stats`).
+//!   accepted << 32 | closed)`; `#tcpstats` (see `Stack::tcp_stats`);
+//!   `#ringstats(rings, submissions, completions, wake-ups sent, receive
+//!   chunks in use)`.
+//! - `#attach_ring(port)` with caps [ring buffer, server]: see
+//!   `tcp/rings.rs`.
 //! - `#lossy(n)`: for testing, throw away every `n`th TCP data segment
 //!   this stack sends (0 turns it off), so retransmission has work to do.
 #![no_std]
@@ -508,9 +512,23 @@ fn answer(reply: CapSlot, r: Result<(), Error>) {
     let _ = rt::send(reply, NO_CAP, &m);
 }
 
-fn stack(_state: usize, d: &Delivery) {
+fn stack(state: usize, d: &Delivery) {
+    handle(state, d);
+    // Servers whose rings got completions in this run get a wake-up.
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
+    s.ring_wakes();
+}
+
+fn handle(_state: usize, d: &Delivery) {
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
     s.sends = 0;
+    if d.is_request() && d.tag == tag!("ring") && d.badge & tcp::rings::RING_BADGE == tcp::rings::RING_BADGE {
+        let r = (d.badge & 0xffff) as usize;
+        if r < tcp::rings::MAX_RINGS {
+            s.ring_poll(r);
+        }
+        return;
+    }
     if d.is_request() && d.badge & tcp::CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close")].contains(&d.tag) {
         let Some(i) = Stack::conn_of(d.badge) else {
             if d.reply != NO_CAP {
@@ -561,6 +579,9 @@ fn stack(_state: usize, d: &Delivery) {
         t if t == tag!("more") && d.is_request() && d.badge == 0 => {
             s.more_pending = false;
             s.run_due();
+            for r in 0..tcp::rings::MAX_RINGS {
+                s.ring_poll(r);
+            }
             s.flush_pending();
         }
         t if t == tag!("credit") => s.tcp_credit(d.data[0] as u16, d.data[1]),
@@ -580,6 +601,20 @@ fn stack(_state: usize, d: &Delivery) {
             s.arp_send(1, [0; 6], GATEWAY);
             if d.reply != NO_CAP {
                 answer(d.reply, Ok(()));
+            }
+        }
+        t if t == tag!("attach_ring") => {
+            let r = s.attach_ring(d.data[0] as u16, d.caps[0], d.cap_addr[0], d.cap_pages[0], d.caps[1]);
+            if d.reply != NO_CAP {
+                match r {
+                    Ok(wake) => {
+                        let mut m = Message::new(tag!("ok"));
+                        m.caps[0] = wake;
+                        let _ = rt::send(d.reply, NO_CAP, &m);
+                        let _ = rt::drop_cap(wake);
+                    }
+                    Err(e) => answer(d.reply, Err(e)),
+                }
             }
         }
         t if t == tag!("listen") => {
@@ -606,6 +641,10 @@ fn stack(_state: usize, d: &Delivery) {
         }
         t if t == tag!("tcpstats") => {
             let _ = rt::send(d.reply, NO_CAP, &s.tcp_stats());
+        }
+        t if t == tag!("ringstats") => {
+            let (n, sub, comp, wakes, rx) = s.ring_stats();
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringstats"), [n, sub, comp, wakes, rx]));
         }
         _ => {}
     }

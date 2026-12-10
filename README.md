@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 2 of 6 |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 3 of 6 |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -615,7 +615,7 @@ port 80 next to `echod` on port 7. It is built in six steps:
 |------|------|-------|
 | 1 | Host load generator (`cargo xtask load`) and a baseline test | done |
 | 2 | Stack internals on one shard: hash table, SYN cookies, timer wheel, RTO estimation, fast retransmit | done |
-| 3 | Socket rings and `httpd`: 2,000 active connections | |
+| 3 | Socket rings and `httpd`: 2,000 active connections | done |
 | 4 | Shards, flow steering, push endpoint: 10,000 idle connections, 2.5x at `-smp 4` | |
 | 5 | Faults under load: supervision, revocation, reclamation | |
 | 6 | Raw-frame load generator and zero-copy files | |
@@ -669,7 +669,7 @@ keeps at most 2 connections waiting for their first answer (`--parallel`).
   24-byte TIME-WAIT table; a record in `TimeWait` is simpler and the
   numbers are small.)
 * **Retransmission** from measured round trips (RFC 6298 with Karn's
-  rule; initial 1 s, minimum 200 ms, doubled per timeout, RST after 8),
+  rule; initial and minimum 1 s, doubled per timeout, RST after 8),
   fast retransmit after three duplicate ACKs, and a Reno-style congestion
   window (initial 10 segments, halved on loss, one segment after a
   timeout). Still go-back-N after a timeout, no SACK, no persist timer.
@@ -705,6 +705,65 @@ exchanges of 64 bytes (about 4,000 to 5,000 exchanges a second at `-smp 1`
 and `-smp 4`, with no retransmission), then 8 connections echo 20
 exchanges of 4 KiB; the shell's `netstat` then shows no connection open
 and no send chunk in use. By hand, 3,000 connections at once complete too.
+
+**Step 3.** A web server on a socket ring.
+
+* **`sockring`** (a crate next to `lockfree`, used by the stack and the
+  server, tested on the host with `cargo test-host` and under loom): one
+  buffer capability of 993 pages holds a header, a submission queue and a
+  completion queue of 2,048 entries of 32 bytes, and receive and transmit
+  arenas of 960 chunks of 2 KiB. The server submits `WRITE` (a transmit
+  chunk), `CONSUMED` (a piece of a receive chunk is dealt with) and
+  `CLOSE`; the stack completes `ACCEPTED`, `DATA` (a piece of a receive
+  chunk), `SENT` (bytes acknowledged) and `CLOSED`. A consumer that finds
+  its queue empty arms it; a producer that finds it armed disarms it and
+  sends one `#ring` message, so each direction has at most one wake-up in
+  flight however busy it is. The loom model checks that no entry is left
+  behind while its consumer sleeps and that wake-ups never pile up. (loom
+  0.7 lets a swap read a value from before a plain store of the same
+  thread, so arming is a swap.) Two more flags let either side wait for
+  the other to make room.
+* **The stack's end** (`user/tcpip/src/tcp/rings.rs`): `#attach_ring(port)`
+  with the shared buffer and the server's capability; the answer carries
+  a badged capability the server wakes the stack through. A ring replaces
+  listener credit and messages for its port; a full completion queue makes
+  events wait exactly as missing credit does, and `CLOSED` events have a
+  list of their own so none is lost. Small pieces of several connections
+  share a receive chunk, each counted until it is consumed; consuming a
+  piece opens its connection's window again. Every entry the server wrote
+  is copied out once and checked against the arenas and the ring's own
+  connections. A handshake is taken only while 64 receive chunks are free.
+* **`httpd`** (`user/httpd`): one worker, a 24-byte record per connection
+  (reading, sending, closing), `GET` and `HEAD`, HTTP/1.0 and 1.1,
+  keep-alive, 400/404/405/431/505, `/stats`, and files from the disk's
+  `www/` directory (the kernel build puts the repository's `www/` there)
+  read into a file-cache buffer at start. Requests are parsed in place; one
+  split over pieces is put together in one of 128 scratch buffers of 4 KiB.
+  A response goes out in transmit chunks while its connection has under
+  16 KiB unacknowledged, and resumes on `SENT`.
+* The root actor starts `httpd` after `echod`; host port `STAGE_NET_PORT
+  + 1` (5556 by default) is forwarded to port 80. The memory actor answers
+  `#stats` (kernel heap, frames, buffers) and the shell has `mem`;
+  `netstat` shows the rings.
+* The minimum retransmission timeout is now 1 s (RFC 6298) instead of
+  200 ms: with 2,000 connections a round trip grows from about a
+  millisecond to a few hundred within one exchange, faster than the
+  estimate follows, and a 200 ms floor made a spurious retransmission per
+  connection.
+
+The test `demo=net load=http` opens 2,000 connections at once, each sends
+20 keep-alive requests for the index page, and every body is checked
+(about 4,500 to 5,000 requests a second at `-smp 1` and at `-smp 4`, no
+retransmissions, no waits for room); then 8 connections fetch a 20 KB
+file. Afterwards `netstat` shows no connection open and no receive chunk
+in use, and the kernel heap outside the envelope pools (which keep their
+nodes for reuse) is where it was before the load.
+
+```sh
+cargo xtask run --release --args demo=net               # in one terminal
+curl http://127.0.0.1:5556/stats                         # in another
+cargo xtask load --port 5556 --http / --conns 2000 --requests 20
+```
 
 ## Disk and file system (milestone 7)
 

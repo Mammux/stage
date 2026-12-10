@@ -62,6 +62,22 @@ impl Spec {
             deadline: Duration::from_secs(120),
         }
     }
+
+    /// `requests` keep-alive GETs of `path` on each of `conns`
+    /// connections; every body must be `body`.
+    pub fn http(port: u16, conns: usize, requests: usize, path: &str, body: Vec<u8>) -> Spec {
+        Spec { exchange: Exchange::Http { path: path.into(), body: Some(body) }, ..Spec::echo(port, conns, requests, 0) }
+    }
+}
+
+/// One GET on a connection of its own: the whole answer, or why not.
+pub fn get(port: u16, path: &str) -> Result<String, String> {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+    write!(s, "GET {path} HTTP/1.1\r\nHost: stage\r\nConnection: close\r\n\r\n").map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[derive(Default)]
