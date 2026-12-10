@@ -215,8 +215,13 @@ pub mod bank {
     /// `#fault` kinds.
     pub const FAULT: u64 = 1;
     pub const OVERRUN: u64 = 2;
-    /// The time slice of one handler.
+    /// The time slice of one handler, unless the `slice=` boot argument or
+    /// `#domain` (data word 3) names another. An overrun's `#fault` carries
+    /// how long the handler ran, in microseconds, as its third word.
     pub const SLICE_MS: u64 = 20;
+    /// The range a slice is clamped to.
+    pub const SLICE_MIN_MS: u64 = 1;
+    pub const SLICE_MAX_MS: u64 = 1000;
 }
 
 /// Page rights for the memory actor's `#alloc` (data word 2).

@@ -65,6 +65,12 @@ pub struct Hart {
     pub sleeping: AtomicBool,
     /// The last address-space epoch this hart has seen (see `reclaim`).
     pub space_epoch: AtomicU64,
+    /// When the user handler running here must end (timer ticks;
+    /// `u64::MAX` when none runs). The timer is programmed for it, so an
+    /// overrun is caught on time rather than at the next kernel tick.
+    pub slice_end: AtomicU64,
+    /// The deadline last handed to `sbi_set_timer`.
+    pub armed: AtomicU64,
 }
 
 impl Hart {
@@ -88,6 +94,8 @@ impl Hart {
             qs: AtomicU64::new(0),
             sleeping: AtomicBool::new(false),
             space_epoch: AtomicU64::new(0),
+            slice_end: AtomicU64::new(u64::MAX),
+            armed: AtomicU64::new(u64::MAX),
         }
     }
 

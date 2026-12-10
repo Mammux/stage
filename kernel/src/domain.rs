@@ -57,9 +57,15 @@ pub struct Domain {
     pub traced: AtomicBool,
     /// Destroyed (`#kill`): no new actors or mappings.
     pub dead: AtomicBool,
+    /// How long one handler of the domain may run, in timer ticks.
+    pub slice: AtomicU64,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+/// The slice a new domain gets unless `#domain` names one: the `slice=`
+/// boot argument in milliseconds, else `abi::bank::SLICE_MS`.
+pub static DEFAULT_SLICE_MS: AtomicU64 = AtomicU64::new(abi::bank::SLICE_MS);
 
 #[derive(Debug)]
 pub struct OutOfMemory;
@@ -84,6 +90,7 @@ impl Domain {
             actors: Mutex::new(Vec::new()),
             traced: AtomicBool::new(true),
             dead: AtomicBool::new(false),
+            slice: AtomicU64::new(crate::timer::ms_to_ticks(DEFAULT_SLICE_MS.load(Relaxed))),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -303,6 +310,13 @@ impl Domain {
     }
 
     /// An actor of this domain was ended: `#fault(kind, actor, addr)`.
+    /// Set the handler slice to `ms` milliseconds, within
+    /// `abi::bank::SLICE_MIN_MS..=SLICE_MAX_MS`.
+    pub fn set_slice(&self, ms: u64) {
+        let ms = ms.clamp(abi::bank::SLICE_MIN_MS, abi::bank::SLICE_MAX_MS);
+        self.slice.store(crate::timer::ms_to_ticks(ms), Relaxed);
+    }
+
     pub fn fault(self: &Arc<Self>, kind: u64, actor: ActorId, addr: u64) {
         self.tell_banker(abi::tag!("fault"), [kind, actor.index as u64, addr], false);
     }
