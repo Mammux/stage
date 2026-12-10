@@ -44,6 +44,8 @@ pub enum Cap {
     /// through its device: only trusted driver domains get it. Its rights
     /// word holds GRANT or nothing: drivers get it without GRANT.
     Dma(u8),
+    /// A buffer (design review 2, change K).
+    Buf(crate::buf::BufCap),
 }
 
 impl Cap {
@@ -55,6 +57,7 @@ impl Cap {
             &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
             Cap::Domain(d, r) if r & rights::GRANT != 0 => Some(Cap::Domain(d.clone(), *r)),
             &Cap::Dma(r) if r & rights::GRANT != 0 => Some(Cap::Dma(r)),
+            Cap::Buf(b) if b.rights & rights::GRANT != 0 => b.copy(b.rights).map(Cap::Buf),
             _ => None,
         }
     }
@@ -74,6 +77,7 @@ impl Cap {
         match self {
             Cap::Domain(d, have) if want & !have == 0 => Some(Cap::Domain(d.clone(), want)),
             &Cap::Dma(have) if want & !have == 0 => Some(Cap::Dma(want)),
+            Cap::Buf(b) => b.copy(want).map(Cap::Buf),
             _ => None,
         }
     }
@@ -87,6 +91,10 @@ pub struct ReplyCap {
     /// Trace seq of the last send this continuation travelled with: the
     /// request a reply through it answers.
     origin: u64,
+    /// The actor that moved it into its domain's table with `keep`. When
+    /// that actor dies, the kernel breaks it with `HolderDead` (design
+    /// review 2, change H), even though the domain lives on.
+    holder: Option<ActorId>,
 }
 
 // SAFETY: the node is owned exclusively by this capability until delivery.
@@ -97,7 +105,23 @@ impl ReplyCap {
     /// the calling hart's pool and pre-filled with the `#broken` notice.
     pub fn new(target: ActorId, badge: u64) -> ReplyCap {
         let hart = sched::current();
-        let notice = Envelope {
+        // SAFETY: this hart owns its pool.
+        let node = unsafe { sched::pools()[hart.id].alloc(Self::notice(hart, badge, None)) };
+        ReplyCap { target, badge, node, origin: 0, holder: None }
+    }
+
+    /// A continuation for a user actor: the reservation is paid from
+    /// `payer`'s kernel-memory quota until it is used or broken, and
+    /// making it fails (None) rather than panics if the heap is full.
+    pub fn try_new(target: ActorId, badge: u64, payer: Option<(Arc<Domain>, u32)>) -> Option<ReplyCap> {
+        let hart = sched::current();
+        // SAFETY: this hart owns its pool.
+        let node = unsafe { sched::pools()[hart.id].try_alloc(Self::notice(hart, badge, payer)) }.ok()?;
+        Some(ReplyCap { target, badge, node, origin: 0, holder: None })
+    }
+
+    fn notice(hart: &sched::Hart, badge: u64, payer: Option<(Arc<Domain>, u32)>) -> Envelope {
+        Envelope {
             msg: Message::with(abi::tag!("broken"), [BrokenReason::Dropped as u64]),
             badge,
             caps: [None, None],
@@ -105,10 +129,17 @@ impl ReplyCap {
             payload: None,
             trace_seq: hart.next_seq(),
             kind: abi::kind::BROKEN,
-        };
-        // SAFETY: this hart owns its pool.
-        let node = unsafe { sched::pools()[hart.id].alloc(notice) };
-        ReplyCap { target, badge, node, origin: 0 }
+            payer,
+        }
+    }
+
+    /// Record the actor that keeps this continuation in its table.
+    pub fn set_holder(&mut self, a: ActorId) {
+        self.holder = Some(a);
+    }
+
+    pub fn holder(&self) -> Option<ActorId> {
+        self.holder
     }
 
     /// Where the continuation leads.
@@ -124,14 +155,21 @@ impl ReplyCap {
     /// Deliver the reply. Never allocates and never fails: if the asker has
     /// died, the reply is dropped.
     pub fn send(self, msg: Message, caps: [Option<Cap>; 2]) {
-        self.send_with(msg, caps, None, None)
+        self.send_with(msg, caps, None, None, None)
     }
 
     /// Deliver the reply with a continuation of its own.
-    pub fn send_with(self, msg: Message, caps: [Option<Cap>; 2], reply: Option<ReplyCap>, payload: Option<Box<[u8]>>) {
+    pub fn send_with(
+        self,
+        msg: Message,
+        caps: [Option<Cap>; 2],
+        reply: Option<ReplyCap>,
+        payload: Option<Box<[u8]>>,
+        payer: Option<(Arc<Domain>, u32)>,
+    ) {
         let me = ManuallyDrop::new(self);
         let hart = sched::current();
-        let mut env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REPLY };
+        let mut env = Envelope { msg, badge: me.badge, caps, reply, payload, trace_seq: hart.next_seq(), kind: abi::kind::REPLY, payer };
         if crate::trace::on(hart) {
             let r = env.reply.as_ref().map(|r| r.target);
             crate::trace::send(hart, env.trace_seq, me.target, r, env.msg.tag, env.msg.data[0], me.origin);
@@ -139,8 +177,10 @@ impl ReplyCap {
         if let Some(r) = env.reply.as_mut() {
             r.origin = env.trace_seq;
         }
-        // SAFETY: the node is ours and in no queue.
-        unsafe { Node::replace(me.node, env) };
+        // SAFETY: the node is ours and in no queue. The notice it held is
+        // dropped here, which gives its reservation back to the asker.
+        let notice = unsafe { Node::replace(me.node, env) };
+        drop(notice);
         actor::deliver_reserved(hart, me.target, me.node);
     }
 
@@ -176,8 +216,11 @@ impl ReplyCap {
     /// kernel service that delivers it later (the timer's `#after`).
     pub fn into_reserved(self, msg: Message) -> (ActorId, *mut Node<Envelope>) {
         let me = ManuallyDrop::new(self);
-        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0, kind: abi::kind::REPLY };
+        // The timeout keeps paying for the node until it is delivered.
         // SAFETY: the node is ours and in no queue.
+        let payer = unsafe { Node::with_value(me.node, |v| v.as_mut().and_then(|e| e.payer.take())) };
+        let env = Envelope { msg, badge: me.badge, caps: [None, None], reply: None, payload: None, trace_seq: 0, kind: abi::kind::REPLY, payer };
+        // SAFETY: as above.
         unsafe { Node::replace(me.node, env) };
         (me.target, me.node)
     }
@@ -185,7 +228,7 @@ impl ReplyCap {
 
 impl Drop for ReplyCap {
     fn drop(&mut self) {
-        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node, origin: self.origin };
+        let r = ReplyCap { target: self.target, badge: self.badge, node: self.node, origin: self.origin, holder: None };
         r.break_with(BrokenReason::Dropped);
     }
 }
@@ -221,6 +264,18 @@ impl CapTable {
         let c = self.slots.get_mut(s.0 as usize)?.take()?;
         self.free.push(s.0);
         Some(c)
+    }
+
+    /// Take out every capability for which `f` is true.
+    pub fn take_where(&mut self, mut f: impl FnMut(&Cap) -> bool) -> Vec<Cap> {
+        let mut out = Vec::new();
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            if s.as_ref().is_some_and(&mut f) {
+                out.push(s.take().unwrap());
+                self.free.push(i as u32);
+            }
+        }
+        out
     }
 
     /// Put a capability back into the slot it was just taken from.

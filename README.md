@@ -35,8 +35,8 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | notify, 160,000 raises from 8 actors | 2 deliveries | ~50–120 deliveries, all bits seen |
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
-| user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
-| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
+| user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
+| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; crash isolated, `#broken` and `#down` reported | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
@@ -80,11 +80,11 @@ built one pull request at a time, in this order:
 | Step | Change | State |
 |------|--------|-------|
 | 1 | I: replies marked by the kernel, rights on every capability kind, attenuated boot capabilities | done |
-| 2 | H part 1: kept reply capabilities break when their holder dies | next |
-| 3 | G: kernel-memory quota per domain | |
-| 4 | J: `rt` executor, `ask`, named capabilities | |
-| 5 | H parts 2–3: domain teardown and actor reclamation | |
-| 6 | K: buffer capabilities for bulk data | |
+| 2 | H part 1: kept reply capabilities break when their holder dies | done |
+| 3 | G: kernel-memory quota per domain | done |
+| 4 | J: `rt` executor, `ask`, named capabilities | done |
+| 5 | H parts 2–3: domain teardown and actor reclamation | done |
+| 6 | K: buffer capabilities for bulk data | done |
 
 **Step 1 (change I).**
 
@@ -106,6 +106,83 @@ built one pull request at a time, in this order:
   it cannot map memory or raise its budget, and checks that it cannot mint a
   TCP connection's badge from its capability to the stack.
 
+**Step 2 (change H, part 1).** A reply capability moved into a domain's
+table with `keep` remembers the actor that kept it. When that actor dies
+(fault, overrun, `#stop` or `#kill`), the kernel takes every such
+capability out of the table and breaks it with `#broken(HolderDead)`, even
+though the domain lives on. Before this, a driver that crashed with
+requests in flight (blk keeps one continuation per read) left its callers
+waiting forever. The user demo checks it with a second victim that keeps
+the root actor's continuation and then faults.
+
+**Step 3 (change G).** Each domain has a kernel-memory quota in bytes
+(`abi::bank::DEFAULT_KMEM`, 1 MiB, or `#domain`'s data word 2), next to its
+CPU and page budgets. A send pays for its envelope node and payload, and
+`REPLY_NEW` for the node it reserves; every envelope records its payer and
+gives the bytes back when it is dropped, whoever drops it. Over quota,
+`send` fails with `Full` and the banker gets one `#exhausted(KMEM)` until
+memory comes back. Replies never fail: their payload is taken even past
+the quota, as is a `#writable` waiter, of which the kernel now keeps one
+per sender and target; a second `#monitor` of the same actor by the same
+watcher is refused with `#error(Full)`. Node and payload allocation on the
+send path is fallible, so an exhausted heap is a `Full`, not a panic. The
+root domain has no limit. Part 4 of `demo=banker` floods a suspended sink
+with 2 KiB payloads from a domain with 64 KiB: 28 sends succeed, the rest
+get `Full`, the banker hears once, and when the sink drains all 65,536
+bytes come back.
+
+**Step 4 (change J).** `rt::exec` is a per-actor executor with no heap:
+up to N tasks of a fixed size, stored type-erased in slots. An actor hands
+each delivery to `Executor::deliver` first. `ask(target, msg)` sends with
+`REPLY_NEW` at once and returns a future that completes with the `Reply`
+(only a delivery the kernel marks as a reply or `#broken` completes it);
+`join` waits for two at once; `send_when_ready` sends and, on `Full`,
+waits for the one-time `#writable`; `notified(bits)` waits for
+notification bits (it has no user yet). The waker carries a pointer to the
+task's own wait record, so futures need no globals. `rt::names` keeps
+capabilities from `#grant(name0, name1)` messages under their names. The
+shell runs every waiting command as a task and finds its capabilities by
+name: its 12 badge fields and `crash_seen` bookkeeping are gone (55 uses of
+a badge down to 0), and its code is 410 lines instead of 431. The banker
+demo's producer is a 15-line task on `send_when_ready`.
+
+**Step 5 (change H, parts 2 and 3).** Dead actors are freed and their
+slots reused, so the 4,096-slot table bounds live actors, not actors per
+boot. A dead actor is unpublished from its slot once no hart runs it and
+handed to `kernel/src/reclaim.rs`, which frees it after every hart has
+passed a quiescent state: the top of its scheduler loop, where it holds no
+actor reference, or sleep in `wfi`. The slot remembers why its last actor
+died, so a late `#monitor` still gets the real `#down` reason. `#kill` now
+destroys a domain: its actors die, and every capability in its table is
+dropped, kept continuations breaking with `#broken(DomainDestroyed)`. When
+the last reference goes, its page table and frames go back through the
+same reclaimer; a hart that sees a space retired switches to the kernel's
+table at the top of its loop (and before sleeping), so a freed table is
+never in a `satp`. A destroyed domain refuses `#actor` (`Dead`) and memory
+requests, and a full actor table makes `#actor` fail with `Full` instead
+of a panic. `demo=reclaim` creates 100,000 actors in rounds of 1,000 (at
+most about 1,000 live at once) with heap and slots back where they were,
+then destroys 20 domains and gets every frame back.
+
+**Step 6 (change K).** The memory actor's `#alloc_buf(pages)` (with a
+MAP domain capability) takes up to 1,024 frames from the domain's page
+budget and answers `#buf(address, pages)` with a buffer capability
+(`WRITE`). Every buffer has one address in the buffer region
+(`abi::layout::BUF_BASE`), the same in every domain, so pointers into it
+need no translation. A buffer is mapped into a domain while the domain
+holds a capability to it, in its table or in a handler's receive window
+(writable if one has `WRITE`), and `Delivery::cap_addr`/`cap_pages` tell a
+receiver where it is. Sending one moves it: the sender's mapping goes, with
+a remote TLB fence, before the message leaves, and the receiver's appears
+at delivery. `#share(rights)` returns the buffer with a second capability
+to the same frames (with at most its rights, `0` for read-only), for a
+ring between two domains; `#free` drops a capability, and when the last
+one goes the frames return to the frame allocator and the page budget.
+The user demo's root actor fills a two-page buffer, sends it to a peer in
+the other domain (and a kernel probe confirms it is no longer mapped at
+home), gets it back with the peer's sum of every byte and a write of its
+own, shares it read-only, and frees it; no buffer is left alive.
+
 ## Layout
 
 ```
@@ -126,7 +203,9 @@ kernel/     the S-mode kernel binary
   src/user.rs     user actors, U-mode entry, the seven system calls
   src/user.S      enter_user and the U-mode trap path
   src/services.rs the spawn and memory actors
+  src/buf.rs      buffer capabilities: one address per buffer, mapped while held, moved by unmapping
   src/sched.rs    per-hart run queues, stealing, idle/wake
+  src/reclaim.rs  deferred freeing of dead actors and address spaces after quiescent states
   src/trap.S      trap vector (S-mode traps; U-mode traps go to user.S)
   src/trap.rs     trap dispatch: IPI, timer, external interrupt
   src/timer.rs    per-hart timer queues, kernel tick, timer actor (#alarm, #after, #now)
@@ -138,7 +217,8 @@ kernel/     the S-mode kernel binary
                   as ELF files in the initial archive, and target/disk.img
 user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!, proxy.rs (monitor,
-                  intention and scheduler proxies)
+                  intention and scheduler proxies), exec.rs (tasks, ask,
+                  send_when_ready), names.rs (capabilities by name)
   root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
   console/        user-mode NS16550A console driver
   shell/          the shell
@@ -175,7 +255,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=reclaim`, `demo=shell` (with `ls`, `run hello` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -570,4 +650,3 @@ the hart already runs that table with a current ASID.
   `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
-* Actor memory is never freed (the design leaves reclamation out of the first version).

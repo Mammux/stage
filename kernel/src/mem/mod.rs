@@ -57,6 +57,11 @@ unsafe impl GlobalAlloc for KernelHeap {
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap(LockedHeap::empty());
 
+/// Bytes of kernel heap in use.
+pub fn heap_used() -> usize {
+    HEAP.0.lock().used()
+}
+
 extern "C" {
     static __kernel_start: u8;
     static __kernel_end: u8;

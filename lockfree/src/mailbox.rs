@@ -29,6 +29,20 @@ impl<T> Node<T> {
         Box::into_raw(Box::new(Node { next: AtomicPtr::new(ptr::null_mut()), value: UnsafeCell::new(value), home }))
     }
 
+    /// Like `alloc`, but hands the value back instead of failing the whole
+    /// system when the heap is exhausted. Freed like any node (`Box`).
+    pub(crate) fn try_alloc(value: Option<T>, home: u32) -> Result<*mut Node<T>, Option<T>> {
+        let layout = core::alloc::Layout::new::<Node<T>>();
+        // SAFETY: a Node is never zero-sized.
+        let p = unsafe { alloc::alloc::alloc(layout) } as *mut Node<T>;
+        if p.is_null() {
+            return Err(value);
+        }
+        // SAFETY: fresh memory of the right layout; Box::from_raw frees it.
+        unsafe { p.write(Node { next: AtomicPtr::new(ptr::null_mut()), value: UnsafeCell::new(value), home }) };
+        Ok(p)
+    }
+
     /// Replace the value of a reserved node (one from [`Pool::alloc`] that
     /// is in no queue), returning the old one. A reply capability fills its
     /// reserved node with the actual reply this way.
@@ -97,7 +111,14 @@ impl<T> Mailbox<T> {
                 Err(cur) => n = cur,
             }
         }
-        let node = pool.alloc(value);
+        let node = match pool.try_alloc(value) {
+            Ok(n) => n,
+            Err(value) => {
+                // Out of kernel memory: as good as full.
+                self.len.fetch_sub(1, SeqCst);
+                return Err(Full(value));
+            }
+        };
         let prev = self.head.swap(node, AcqRel);
         // `prev` stays alive until the consumer has moved past it, which it
         // cannot do before this link is published.

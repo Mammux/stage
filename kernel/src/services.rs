@@ -14,7 +14,7 @@
 //! buffers); `#sync` just replies, to tell a sender
 //! that everything it sent before has been done.
 //!
-//! Banker (milestone 6): `#domain(cpu_ms, pages)` may carry a banker actor
+//! Banker (milestone 6): `#domain(cpu_ms, pages, kmem_bytes)` may carry a banker actor
 //! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
 //! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
 //!
@@ -53,7 +53,7 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let res = match env.msg.tag {
             t if t == tag!("domain") => match Domain::new() {
                 Ok(dom) => {
-                    budget(&dom, d[0], d[1], &env.caps[0]);
+                    budget(&dom, d[0], d[1], d[2], &env.caps[0]);
                     Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
                 }
                 Err(_) => Err(Error::Full),
@@ -67,7 +67,7 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             },
             t if t == tag!("kill") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
-                    dom.kill_all();
+                    dom.destroy();
                     ok()
                 }
                 _ => Err(Error::BadCap),
@@ -75,7 +75,9 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             t if t == tag!("actor") => match env.caps[0].take() {
                 Some(Cap::Domain(dom, r)) if r & rights::SPAWN != 0 => {
                     let bound = if d[2] == 0 { actor::MAILBOX_CAPACITY } else { d[2] as usize };
-                    let id = user::spawn_bounded(&dom, d[0] as usize, d[1] as usize, bound);
+                    let Some(id) = user::try_spawn(&dom, d[0] as usize, d[1] as usize, bound) else {
+                        return answer(reply, Err(if dom.dead.load(core::sync::atomic::Ordering::SeqCst) { Error::Dead } else { Error::Full }));
+                    };
                     let cap = Cap::Actor { id, rights: rights::SEND | rights::GRANT | rights::KILL, badge: 0 };
                     Ok((Message::new(tag!("actor")), Some(cap)))
                 }
@@ -102,9 +104,13 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
 }
 
 /// Set a new domain's budgets: `cpu_ms` of CPU time and `pages` pages (0
-/// means unlimited), with `banker` (an actor capability) told when either
-/// runs out.
-pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, banker: &Option<Cap>) {
+/// means unlimited) and `kmem` bytes of kernel memory in flight (0 means
+/// the default, `abi::bank::DEFAULT_KMEM`), with `banker` (an actor
+/// capability) told when any runs out.
+pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, banker: &Option<Cap>) {
+    if kmem != 0 {
+        dom.kmem_left.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
+    }
     if let Some(Cap::Actor { id, .. }) = banker {
         *dom.banker.lock() = Some(*id);
     }
@@ -136,12 +142,40 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let d = env.msg.data;
         let dom = match &env.caps[0] {
             // Mapping anything into a domain needs the MAP right.
-            Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 => Some(dom.clone()),
+            Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 && !dom.dead.load(core::sync::atomic::Ordering::SeqCst) => Some(dom.clone()),
             _ => None,
         };
         let va = d[0] as usize;
+        // Buffers (design review 2, change K).
+        if env.msg.tag == tag!("share") {
+            // `#share(rights)` with a buffer: it comes back with a second
+            // capability to the same frames, with at most its rights.
+            return match (env.caps[0].take(), reply) {
+                (Some(Cap::Buf(b)), Some(r)) => match b.copy(d[0] as u8 & b.rights) {
+                    Some(c) => r.send(Message::new(tag!("buf")), [Some(Cap::Buf(b)), Some(Cap::Buf(c))]),
+                    None => r.send(Message::with(tag!("error"), [Error::BadCap.code() as u64]), [Some(Cap::Buf(b)), None]),
+                },
+                (_, r) => answer(r, Err(Error::BadCap)),
+            };
+        }
+        if env.msg.tag == tag!("free") {
+            // `#free` with a buffer: drop the capability; the frames go
+            // back when the last one has gone.
+            let res = match env.caps[0].take() {
+                Some(Cap::Buf(_)) => ok(),
+                _ => Err(Error::BadCap),
+            };
+            return answer(reply, res);
+        }
         let res = match (env.msg.tag, dom) {
             (t, _) if t == tag!("sync") => ok(),
+            (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
+                Some(b) => {
+                    let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);
+                    Ok((m, Some(Cap::Buf(crate::buf::BufCap::new(b, rights::WRITE)))))
+                }
+                None => Err(Error::Full),
+            },
             (t, Some(dom)) if t == tag!("alloc") => {
                 let flags = page_flags(d[2]);
                 if va % PAGE_SIZE != 0 || flags == 0 {

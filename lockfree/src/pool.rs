@@ -63,6 +63,32 @@ impl<T> Pool<T> {
         n
     }
 
+    /// Like `alloc`, but gives the value back if a new node is needed and
+    /// the heap has no room for it.
+    ///
+    /// # Safety
+    /// Only the pool's owner may call this.
+    pub unsafe fn try_alloc(&self, value: T) -> Result<*mut Node<T>, T> {
+        let mut n = self.local.with_mut(|l| *l);
+        if n.is_null() {
+            n = self.remote.swap(ptr::null_mut(), Acquire);
+        }
+        if n.is_null() {
+            return match Node::try_alloc(Some(value), self.id) {
+                Ok(n) => {
+                    self.created.fetch_add(1, Relaxed);
+                    Ok(n)
+                }
+                Err(v) => Err(v.unwrap()),
+            };
+        }
+        let rest = (*n).next.load(Relaxed);
+        self.local.with_mut(|l| *l = rest);
+        (*n).next.store(ptr::null_mut(), Relaxed);
+        (*n).value.with_mut(|v| *v = Some(value));
+        Ok(n)
+    }
+
     /// # Safety
     /// Only the owner may call this; `n` must be an unused node of this pool.
     pub unsafe fn free_local(&self, n: *mut Node<T>) {

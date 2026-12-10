@@ -269,6 +269,12 @@ impl AddressSpace {
         }
     }
 
+    /// Fence every hart's TLB entries for a range of this address space.
+    pub fn fence_range(&self, va: usize, len: usize) {
+        let asid = self.asid() as usize;
+        crate::sbi::remote_sfence_vma_asid(usize::MAX, va, len, asid);
+    }
+
     /// Fence other harts' TLB entries for one page of this address space
     /// after an unmap (this hart included).
     pub fn fence_page(&self, va: usize) {

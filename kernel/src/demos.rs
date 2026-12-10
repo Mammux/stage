@@ -11,7 +11,7 @@ use crate::kprintln;
 use crate::sched::{self, Hart};
 
 /// `echo`, `shell` and `net` are left out of `all` because they wait for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy"];
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench", "banker", "proxy", "reclaim"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -82,6 +82,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
+        "reclaim" => reclaim_demo(cx, done),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -421,6 +422,8 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         return;
     };
     let dom = Domain::new().expect("out of memory");
+    // The root domain has no kernel-memory limit (it loads every program).
+    dom.kmem_left.store(i64::MAX, core::sync::atomic::Ordering::SeqCst);
     let h = dom.load_image(USER_IMAGE).expect("bad user image");
     let archive = &ARCHIVE.0;
     let base = virt_to_phys(archive.as_ptr() as usize);
@@ -527,7 +530,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     // Part 1: spinner in S, a pong server in Q.
     let s = new_domain();
     image(&s);
-    budget(&s, 0, 0, &Some(actor_cap(banker)));
+    budget(&s, 0, 0, 0, &Some(actor_cap(banker)));
     let spinner = user::spawn(&s, e(5), 0);
     let q = new_domain();
     image(&q);
@@ -535,7 +538,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     // Part 2: burner in B with 30 ms of CPU.
     let b = new_domain();
     image(&b);
-    budget(&b, 30, 0, &Some(actor_cap(banker)));
+    budget(&b, 30, 0, 0, &Some(actor_cap(banker)));
     let burner = user::spawn(&b, e(6), 0);
     let _ = b.caps.lock().insert(actor_cap(burner));
     // Part 3: consumer (bound 16) in C, producer in P.
@@ -545,6 +548,20 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let p = new_domain();
     image(&p);
     let producer = user::spawn(&p, e(7), 0);
+    // Part 4 (design review 2, change G): a flooder in F with a 64 KiB
+    // kernel-memory quota, whose banker is the reporter, against a sink in
+    // Z that is not running (its domain is suspended).
+    const FLOOD: u64 = 200;
+    const QUOTA: u64 = 64 * 1024;
+    let f = new_domain();
+    image(&f);
+    budget(&f, 0, 0, QUOTA, &None);
+    let flooder = user::spawn(&f, e(11), 0);
+    let z = new_domain();
+    image(&z);
+    let sink = user::spawn(&z, e(2), 0);
+    let mut flooded = None;
+    let mut kmem_notices = 0u64;
 
     let mut phase = 0u32;
     let mut t_spin = 0u64;
@@ -566,7 +583,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 cx.send(pong, Some(me), Message::new(tag!("ping"))).unwrap();
                 phase = 1;
             }
-            t if t == tag!("pong") => pong_ms = Some(ms(arch::time() - t_spin)),
+            t if t == tag!("pong") && phase == 1 => pong_ms = Some(ms(arch::time() - t_spin)),
             t if t == tag!("down") => down[(env.badge - 1) as usize] = d[0],
             t if t == tag!("saw") => {
                 saw[d[0] as usize] += 1;
@@ -581,9 +598,38 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                     "RESULT banker: flow control: {sent} sent, {consumed} consumed, {fulls} Full -> {writables} #writable, no retries: {good}"
                 );
                 ok &= good;
-                kprintln!("RESULT banker: all three parts pass: {ok}");
-                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                kprintln!("banker: part 4, {FLOOD} messages of {} bytes from a domain with {} KiB of kernel memory", abi::PAYLOAD_MAX, QUOTA / 1024);
+                z.suspended.store(true, core::sync::atomic::Ordering::SeqCst);
+                *f.banker.lock() = Some(me);
+                let m = Message::with(tag!("flood"), [FLOOD]);
+                // The answer comes through a continuation: replies never
+                // fail, even from a domain whose quota is used up.
+                let mut env = actor::envelope(cx.hart, m, Some(me));
+                env.caps[0] = Some(actor_cap(sink));
+                let _ = actor::send(cx.hart, flooder, env);
                 phase = 4;
+                return;
+            }
+            t if t == tag!("exhausted") && phase == 4 && d[0] == abi::bank::KMEM => kmem_notices += 1,
+            t if t == tag!("flooded") && phase == 4 => {
+                flooded = Some((d[0], d[1]));
+                // Let the sink run: it drains, and every byte goes back.
+                z.grant(0);
+                cx.send(sink, Some(me), Message::with(tag!("ping"), [0])).unwrap();
+                phase = 5;
+                return;
+            }
+            t if t == tag!("pong") && phase == 5 => {
+                let (sent, fulls) = flooded.unwrap();
+                let left = f.kmem_left.load(core::sync::atomic::Ordering::SeqCst) as u64;
+                let good = sent > 0 && fulls > 0 && sent + fulls == FLOOD && kmem_notices == 1 && left == QUOTA;
+                kprintln!(
+                    "RESULT banker: kernel memory: {sent} sent, {fulls} Full, {kmem_notices} #exhausted(kmem); after the sink drained, {left} of {QUOTA} bytes back: {good}"
+                );
+                ok &= good;
+                kprintln!("RESULT banker: all four parts pass: {ok}");
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                phase = 6;
                 return;
             }
             _ => {}
@@ -677,6 +723,124 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
 
+/// Design review 2, change H: actors and domains are reclaimed. Part 1
+/// creates 100,000 actors in rounds of 1,000, more than the table's 4,096
+/// slots: half are kernel actors that answer a ping and stop themselves
+/// (freed after dying while running), half user actors in one domain that
+/// are killed before they ever run. Kernel heap and actor slots in use must
+/// come back to where they were after the first round. Part 2 destroys 20
+/// domains, each with three actors and a kept continuation: every
+/// continuation must break with `DomainDestroyed`, and every frame the
+/// domains had (image, stacks, receive pages, page tables) must come back.
+fn reclaim_demo(cx: &mut Ctx, done: ActorId) {
+    use crate::cap::{Cap, ReplyCap};
+    use crate::domain::Domain;
+    use crate::mem::{frame, heap_used};
+    use crate::user;
+    const ROUNDS: u32 = 100;
+    const PER_ROUND: u32 = 500; // of each kind
+    const DOMAINS: u64 = 20;
+
+    let churn = Domain::new().expect("out of memory");
+    let h = churn.load_image(USER_IMAGE).expect("bad user image");
+    let entry = h.entries[2] as usize;
+    let state = h.states[2] as usize;
+    let mut round = 0u32;
+    let mut pongs = 0u32;
+    let mut base = (0usize, 0usize); // heap bytes, actor slots
+    let mut peak_live = 0usize;
+    let mut created = 0u64;
+    // Part 2.
+    let mut frames_before = 0usize;
+    let mut destroyed = 0u64;
+    let mut broken = 0u64;
+    let mut ticks = 0u32;
+    let mut part1 = false;
+    let driver = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        let t = env.msg.tag;
+        // Between rounds, let every hart pass a quiescent state so that
+        // what died is freed, then measure.
+        if t == tag!("pong") && { pongs += 1; pongs == PER_ROUND } || t == tag!("settle") {
+            peak_live = peak_live.max(actor::live());
+            ticks += 1;
+            if crate::reclaim::pending() > 0 && ticks < 100_000 {
+                cx.send(me, None, Message::new(tag!("settle"))).unwrap();
+                return;
+            }
+        }
+        if t == tag!("start") || (t == tag!("settle") || t == tag!("pong")) && pongs == PER_ROUND {
+            ticks = 0;
+            if round == 1 {
+                base = (heap_used(), actor::live());
+            }
+            if round == ROUNDS {
+                let (heap, live) = (heap_used(), actor::live());
+                // Leaking would cost tens of megabytes; per-hart envelope pools
+                // and vectors may still grow a little with more harts.
+                part1 = heap <= base.0 + 64 * 1024 && live <= base.1 + 2;
+                kprintln!(
+                    "RESULT reclaim: {created} actors created in {ROUNDS} rounds (table has {} slots, at most {peak_live} in use); heap {} -> {} bytes, slots in use {} -> {}: {part1}",
+                    actor::MAX_ACTORS, base.0, heap, base.1, live
+                );
+                frames_before = frame::stats().0;
+                cx.send(me, None, Message::new(tag!("domain"))).unwrap();
+                return;
+            }
+            round += 1;
+            pongs = 0;
+            for _ in 0..PER_ROUND {
+                let a = cx.spawn(move |cx, _| {
+                    let _ = cx.send(me, None, Message::new(tag!("pong")));
+                    actor::kill(cx.me, abi::down::STOPPED);
+                });
+                cx.send(a, None, Message::new(tag!("ping"))).unwrap();
+                let u = user::spawn(&churn, entry, state);
+                actor::kill(u, abi::down::KILLED);
+                created += 2;
+            }
+        } else if t == tag!("domain") {
+            // Build a domain, give it actors and a kept continuation (one
+            // whose asker is this driver), then destroy it.
+            let d = Domain::new().expect("out of memory");
+            let h = d.load_image(USER_IMAGE).expect("bad user image");
+            for _ in 0..3 {
+                user::spawn(&d, h.entries[2] as usize, h.states[2] as usize);
+            }
+            let k = ReplyCap::try_new(me, 0xD0 + destroyed, None).expect("out of memory");
+            let _ = d.caps.lock().insert(Cap::Reply(k));
+            // The domain holds a capability to itself, as a root would.
+            let _ = d.caps.lock().insert(Cap::Domain(d.clone(), abi::rights::DOMAIN_ALL));
+            d.destroy();
+            drop(d);
+            destroyed += 1;
+        } else if t == tag!("broken") {
+            if abi::BrokenReason::from_u64(env.msg.data[0]) == Some(abi::BrokenReason::DomainDestroyed) {
+                broken += 1;
+            }
+            if destroyed < DOMAINS {
+                cx.send(me, None, Message::new(tag!("domain"))).unwrap();
+            } else {
+                cx.send(me, None, Message::new(tag!("tick"))).unwrap();
+            }
+        } else if t == tag!("tick") {
+            // Let every hart pass a quiescent state, then count frames.
+            ticks += 1;
+            let after = frame::stats().0;
+            if after > frames_before && ticks < 100_000 {
+                cx.send(me, None, Message::new(tag!("tick"))).unwrap();
+                return;
+            }
+            let good = broken == DOMAINS && after <= frames_before;
+            kprintln!(
+                "RESULT reclaim: {destroyed} domains destroyed, {broken} kept continuations broke with DomainDestroyed; frames in use {frames_before} -> {after} after {ticks} turn(s): {good}"
+            );
+            cx.send(done, None, Message::with(tag!("done"), [(part1 && good) as u64])).unwrap();
+        }
+    });
+    cx.send(driver, None, Message::new(tag!("start"))).unwrap();
+}
+
 /// Milestone 5b: user mode, capabilities and `#broken`. Loads the user
 /// image into two domains: the root actor and an echo server in one, a
 /// victim in the other. The root actor gets capabilities to the timer, a
@@ -696,11 +860,27 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     let root = user::spawn(&root_dom, h.entries[0] as usize, h.states[0] as usize);
     let victim = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
     let echo = user::spawn(&root_dom, h.entries[2] as usize, h.states[2] as usize);
+    // A second victim that keeps a reply capability, then faults (design
+    // review 2, change H): the kept capability must break.
+    let holder = user::spawn(&victim_dom, h.entries[1] as usize, h.states[1] as usize);
+    // Buffers (change K): a peer in the victim's domain, and a probe that
+    // says whether an address is mapped in the root domain.
+    let peer = user::spawn(&victim_dom, h.entries[12] as usize, h.states[12] as usize);
+    let probe_dom = alloc::sync::Arc::downgrade(&root_dom);
+    let map_probe = cx.spawn(move |_, mut env| {
+        if let (Some(k), Some(d)) = (env.reply.take(), probe_dom.upgrade()) {
+            let mapped = d.space.table.lock().translate(env.msg.data[0] as usize).is_some();
+            k.send(Message::with(tag!("mapped"), [mapped as u64]), [None, None]);
+        }
+    });
     let blackhole = cx.spawn(|_, _| {});
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let ok = env.msg.data[0] == 1;
-            let victim_dead = actor::get(victim).is_err();
+            let victim_dead = actor::get(victim).is_err() && actor::get(holder).is_err();
+            let bufs = crate::buf::LIVE.load(core::sync::atomic::Ordering::SeqCst);
+            kprintln!("user: buffers alive at the end: {bufs}");
+            let ok = ok && bufs == 0;
             let root_alive = actor::get(root).is_ok() && actor::get(echo).is_ok();
             kprintln!(
                 "RESULT user: root actor passed all {} steps in U-mode: {}; faulting victim killed: {}, root domain unharmed: {}",
@@ -711,7 +891,13 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     });
     {
         let mut t = root_dom.caps.lock();
-        for id in [svc.timer, reporter, blackhole, victim, echo, root] {
+        for id in [svc.timer, reporter, blackhole, victim, echo, root, holder, svc.memory] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        // Slot 8: MAP only, so it moves when sent and the root domain does
+        // not keep a capability to itself.
+        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP));
+        for id in [peer, map_probe] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
     }

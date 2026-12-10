@@ -1,0 +1,347 @@
+//! A tiny per-actor executor (design review 2, change J): request/reply
+//! code written with `async`/`.await` instead of a badge field per
+//! outstanding request.
+//!
+//! An actor keeps an [`Executor`] in its state and hands every delivery to
+//! [`Executor::deliver`] first. A task is any `Future<Output = ()>` that
+//! fits in `S` bytes; [`Executor::spawn`] stores it in a fixed slot (no
+//! heap) and polls it once. Tasks wait for:
+//!
+//! - an answer: [`ask`] sends with `REPLY_NEW` at once and returns an
+//!   [`Asked`] future, which completes with the [`Reply`] (or the
+//!   `#broken` notice: check its `kind`). Only deliveries the
+//!   kernel marks as replies complete it, so a forged badge cannot.
+//! - room in a mailbox: [`send_when_ready`] sends, and on `Full` waits for
+//!   the kernel's one-time `#writable` before trying again.
+//! - notification bits: [`notified`] completes when a `#notify` carries any
+//!   of the given bits (interrupts and `#alarm`s).
+//!
+//! A task is polled only from `deliver`, inside the handler of the
+//! delivery that woke it, so the receive window and payload of *that*
+//! delivery are valid while the task runs on. Several asks can be in
+//! flight in one task ([`join`]); only the one that completes last can
+//! still read its payload or keep its capabilities.
+//!
+//! The actor rule from the design applies: while a task waits, other
+//! messages run, so actor state can change across an `.await`. Do not hold
+//! references into actor state across one.
+
+use core::future::Future;
+use core::mem::MaybeUninit;
+use core::pin::Pin;
+use core::ptr;
+use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+use abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+
+/// Asks one task can wait for at the same time.
+const ASKS: usize = 4;
+
+/// What a task is waiting for. The task's waker points here.
+struct Wait {
+    badges: [u64; ASKS],
+    got: [Option<Reply>; ASKS],
+    writable: CapSlot,
+    writable_seen: bool,
+    bits: u64,
+    bits_seen: u64,
+}
+
+impl Wait {
+    const fn new() -> Self {
+        Wait { badges: [0; ASKS], got: [None; ASKS], writable: NO_CAP, writable_seen: false, bits: 0, bits_seen: 0 }
+    }
+}
+
+static VTABLE: RawWakerVTable = RawWakerVTable::new(|p| RawWaker::new(p, &VTABLE), |_| {}, |_| {}, |_| {});
+
+/// The `Wait` of the task being polled. Futures from this module only
+/// work inside an `Executor`'s task.
+fn wait<'a>(cx: &Context<'a>) -> &'a mut Wait {
+    let w = cx.waker();
+    assert!(ptr::eq(w.vtable(), &VTABLE), "rt::exec futures must run in an rt::exec::Executor");
+    // SAFETY: the executor made this waker from the task's own Wait, which
+    // outlives the poll and is touched by nothing else during it.
+    unsafe { &mut *(w.data() as *mut Wait) }
+}
+
+/// Room for one task of up to `S` bytes, type-erased.
+struct Task<const S: usize> {
+    live: bool,
+    mem: MaybeUninit<[u128; S]>,
+    poll: unsafe fn(*mut u8, &mut Context) -> Poll<()>,
+    drop: unsafe fn(*mut u8),
+    wait: Wait,
+}
+
+/// Up to `N` tasks of up to `S` × 16 bytes each.
+pub struct Executor<const N: usize, const S: usize> {
+    tasks: [Task<S>; N],
+}
+
+unsafe fn poll_as<F: Future<Output = ()>>(p: *mut u8, cx: &mut Context) -> Poll<()> {
+    // SAFETY: `p` holds an F that never moves while it is live.
+    Pin::new_unchecked(&mut *(p as *mut F)).poll(cx)
+}
+
+unsafe fn drop_as<F>(p: *mut u8) {
+    ptr::drop_in_place(p as *mut F);
+}
+
+unsafe fn no_poll(_: *mut u8, _: &mut Context) -> Poll<()> {
+    Poll::Ready(())
+}
+
+unsafe fn no_drop(_: *mut u8) {}
+
+impl<const N: usize, const S: usize> Executor<N, S> {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
+        Executor {
+            tasks: [const { Task { live: false, mem: MaybeUninit::uninit(), poll: no_poll, drop: no_drop, wait: Wait::new() } }; N],
+        }
+    }
+
+    /// No task is running.
+    pub fn idle(&self) -> bool {
+        self.tasks.iter().all(|t| !t.live)
+    }
+
+    /// Start a task and run it until it first waits. Gives the future back
+    /// if every slot is taken.
+    ///
+    /// Panics if the future is bigger than a slot (`S` × 16 bytes).
+    pub fn spawn<F: Future<Output = ()>>(&mut self, f: F) -> Result<(), F> {
+        assert!(core::mem::size_of::<F>() <= core::mem::size_of::<[u128; S]>(), "task too big for the executor");
+        assert!(core::mem::align_of::<F>() <= 16);
+        let Some(i) = self.tasks.iter().position(|t| !t.live) else { return Err(f) };
+        let t = &mut self.tasks[i];
+        // SAFETY: size and alignment checked; the slot is free.
+        unsafe { (t.mem.as_mut_ptr() as *mut F).write(f) };
+        t.poll = poll_as::<F>;
+        t.drop = drop_as::<F>;
+        t.wait = Wait::new();
+        t.live = true;
+        self.run(i);
+        Ok(())
+    }
+
+    fn run(&mut self, i: usize) {
+        let t = &mut self.tasks[i];
+        let waker = unsafe { Waker::from_raw(RawWaker::new(&mut t.wait as *mut Wait as *const (), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+        // SAFETY: the slot is live and holds the type `poll` was made for.
+        if let Poll::Ready(()) = unsafe { (t.poll)(t.mem.as_mut_ptr() as *mut u8, &mut cx) } {
+            unsafe { (t.drop)(t.mem.as_mut_ptr() as *mut u8) };
+            t.live = false;
+        }
+    }
+
+    /// Hand a delivery to the task waiting for it, and run that task on.
+    /// False if no task was waiting for it: the actor's own handler deals
+    /// with it then.
+    pub fn deliver(&mut self, d: &'static Delivery) -> bool {
+        let mut woke = false;
+        for i in 0..N {
+            let t = &mut self.tasks[i];
+            if !t.live {
+                continue;
+            }
+            let w = &mut t.wait;
+            let hit = match d.kind {
+                kind::REPLY | kind::BROKEN => {
+                    if let Some(k) = w.badges.iter().position(|&b| b != 0 && b == d.badge) {
+                        w.badges[k] = 0;
+                        w.got[k] = Some(Reply { d: *d, page: d });
+                        true
+                    } else if d.kind == kind::REPLY && d.tag == tag!("writable") && w.writable != NO_CAP && d.data[0] == w.writable.0 as u64 {
+                        w.writable = NO_CAP;
+                        w.writable_seen = true;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                kind::NOTIFY if w.bits & d.data[0] != 0 => {
+                    w.bits_seen |= d.data[0] & w.bits;
+                    true
+                }
+                _ => false,
+            };
+            if hit {
+                woke = true;
+                self.run(i);
+                // An answer belongs to one task; a #writable or #notify may
+                // concern several.
+                if d.kind != kind::NOTIFY && d.tag != tag!("writable") {
+                    break;
+                }
+            }
+        }
+        woke
+    }
+}
+
+/// An answer: a copy of the reply's [`Delivery`] (it derefs to one), plus
+/// access to its payload while it is still in the receive page.
+#[derive(Clone, Copy)]
+pub struct Reply {
+    d: Delivery,
+    page: &'static Delivery,
+}
+
+impl core::ops::Deref for Reply {
+    type Target = Delivery;
+    fn deref(&self) -> &Delivery {
+        &self.d
+    }
+}
+
+impl Reply {
+    /// The payload copied with the reply. Empty if a later delivery has
+    /// replaced it in the receive page (the earlier answer of a [`join`]).
+    pub fn payload(&self) -> &'static [u8] {
+        let p = self.page;
+        if p.badge == self.d.badge && p.tag == self.d.tag && p.kind == self.d.kind {
+            // SAFETY: the receive page holds this delivery's payload.
+            unsafe { p.payload() }
+        } else {
+            &[]
+        }
+    }
+}
+
+/// An ask in flight: completes with the reply (or `#broken`).
+pub struct Asked {
+    badge: u64,
+}
+
+impl Asked {
+    /// The badge of the reply capability (to recognise the answer by hand).
+    pub fn badge(&self) -> u64 {
+        self.badge
+    }
+}
+
+impl Future for Asked {
+    type Output = Reply;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Reply> {
+        let w = wait(cx);
+        // Already answered?
+        for k in 0..ASKS {
+            if let Some(d) = w.got[k] {
+                if d.badge == self.badge {
+                    w.got[k] = None;
+                    return Poll::Ready(d);
+                }
+            }
+        }
+        if !w.badges.contains(&self.badge) {
+            let k = w.badges.iter().position(|&b| b == 0).expect("too many asks in flight in one task");
+            w.badges[k] = self.badge;
+        }
+        Poll::Pending
+    }
+}
+
+/// Ask `target` with a fresh reply capability. The request goes out now;
+/// await the result for the answer.
+pub fn ask(target: CapSlot, m: &Message) -> Result<Asked, Error> {
+    ask_buf(target, m, &[])
+}
+
+/// [`ask`] with a payload.
+pub fn ask_buf(target: CapSlot, m: &Message, buf: &[u8]) -> Result<Asked, Error> {
+    crate::send_buf(target, REPLY_NEW, m, buf).map(|badge| Asked { badge })
+}
+
+/// Send `m` (with `buf`) to `target`; if its mailbox is full, wait for the
+/// kernel's `#writable` and try again, instead of a retry loop. Returns how
+/// many times it had to wait.
+pub async fn send_when_ready(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Result<u32, Error> {
+    let mut waits = 0;
+    loop {
+        match crate::send_buf_or_wait(target, reply, m, buf) {
+            Err(Error::Full) => {
+                waits += 1;
+                Writable(target).await
+            }
+            r => return r.map(|_| waits),
+        }
+    }
+}
+
+struct Writable(CapSlot);
+
+impl Future for Writable {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        let w = wait(cx);
+        if w.writable_seen {
+            w.writable_seen = false;
+            return Poll::Ready(());
+        }
+        w.writable = self.0;
+        Poll::Pending
+    }
+}
+
+/// Wait until a `#notify` carries any of `bits`; returns the ones that did.
+pub fn notified(bits: u64) -> impl Future<Output = u64> {
+    Notified(bits)
+}
+
+struct Notified(u64);
+
+impl Future for Notified {
+    type Output = u64;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<u64> {
+        let w = wait(cx);
+        if w.bits_seen & self.0 != 0 {
+            let seen = w.bits_seen & self.0;
+            w.bits_seen &= !seen;
+            w.bits &= !seen;
+            return Poll::Ready(seen);
+        }
+        w.bits |= self.0;
+        Poll::Pending
+    }
+}
+
+/// Wait for two futures at once; completes when both have.
+pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+    Join { a: Some(a), b: Some(b), ra: None, rb: None }.await
+}
+
+struct Join<A: Future, B: Future> {
+    a: Option<A>,
+    b: Option<B>,
+    ra: Option<A::Output>,
+    rb: Option<B::Output>,
+}
+
+impl<A: Future, B: Future> Future for Join<A, B> {
+    type Output = (A::Output, B::Output);
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        // SAFETY: the inner futures are never moved out while pinned; they
+        // are dropped in place by setting the Option to None.
+        let me = unsafe { self.get_unchecked_mut() };
+        if let Some(a) = me.a.as_mut() {
+            if let Poll::Ready(r) = unsafe { Pin::new_unchecked(a) }.poll(cx) {
+                me.ra = Some(r);
+                me.a = None;
+            }
+        }
+        if let Some(b) = me.b.as_mut() {
+            if let Poll::Ready(r) = unsafe { Pin::new_unchecked(b) }.poll(cx) {
+                me.rb = Some(r);
+                me.b = None;
+            }
+        }
+        if me.a.is_none() && me.b.is_none() {
+            Poll::Ready((me.ra.take().unwrap(), me.rb.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    }
+}

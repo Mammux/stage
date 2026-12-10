@@ -96,6 +96,10 @@ pub mod rights {
     pub const MAP: u8 = 1 << 5;
     pub const BANK: u8 = 1 << 6;
     pub const DOMAIN_ALL: u8 = GRANT | SPAWN | MAP | BANK;
+
+    /// Rights of a buffer capability (with `GRANT`, which lets it be
+    /// copied): `WRITE` maps it writable. Every holder may read.
+    pub const WRITE: u8 = 1 << 7;
 }
 
 /// How a message reached its receiver (`Delivery::kind`). Set by the
@@ -169,6 +173,12 @@ pub mod bank {
     /// `#exhausted` kinds.
     pub const CPU: u64 = 1;
     pub const PAGES: u64 = 2;
+    /// Kernel memory: envelopes, payloads and reservations in flight
+    /// (design review 2, change G).
+    pub const KMEM: u64 = 3;
+    /// A new domain's kernel-memory quota in bytes, unless `#domain` names
+    /// another (data word 2).
+    pub const DEFAULT_KMEM: u64 = 1 << 20;
     /// `#fault` kinds.
     pub const FAULT: u64 = 1;
     pub const OVERRUN: u64 = 2;
@@ -204,6 +214,10 @@ pub struct Delivery {
     pub buf_len: u32,
     /// How the message arrived (a `kind` constant), set by the kernel.
     pub kind: u32,
+    /// For a buffer capability in `caps[i]`: its address and its length
+    /// in pages (both 0 for any other capability).
+    pub cap_addr: [u64; 2],
+    pub cap_pages: [u32; 2],
 }
 
 impl Delivery {
@@ -242,6 +256,10 @@ pub mod layout {
     pub const STACK_STRIDE: usize = 64 * 1024;
     /// The initial archive, mapped read-only into the root domain.
     pub const ARCHIVE_BASE: usize = 0x20_0000_0000;
+    /// Buffers (memory `#alloc_buf`): each has one address here, the same
+    /// in every domain it is mapped into.
+    pub const BUF_BASE: usize = 0x30_0000_0000;
+    pub const BUF_SIZE: usize = 0x8_0000_0000;
 }
 
 /// The initial archive of programs: a header, `count` entries, then the
@@ -270,9 +288,9 @@ pub const ARCHIVE_MAGIC: u64 = u64::from_le_bytes(*b"STAGEARC");
 pub struct ImageHeader {
     pub magic: u64,
     /// Handler entry points, by role (0 = unused).
-    pub entries: [u64; 12],
+    pub entries: [u64; 16],
     /// State pointers for those actors.
-    pub states: [u64; 12],
+    pub states: [u64; 16],
     /// End of the image's memory (bss included), as an address.
     pub end: u64,
 }

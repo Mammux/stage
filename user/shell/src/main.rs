@@ -1,66 +1,58 @@
 //! The Stage shell (milestone 5c), a user actor in its own domain.
 //!
-//! The root actor sends `#start(timebase_hz)` and `#grant` messages whose
-//! capabilities the shell keeps in arrival order (console, reporter, timer,
-//! spawn, its own domain, the root actor and the trace service), then
-//! `#ready(disk)`. Input arrives as `#byte(b)` from the console driver;
+//! The root actor sends `#start(timebase_hz)`, then `#grant` messages that
+//! name the capabilities they carry (console, report, timer, spawn, domain,
+//! root, tracer and, with a network card, net), then `#ready(disk)`. The
+//! shell keeps them in an `rt::names` table, so the order of the grants
+//! does not matter. Input arrives as `#byte(b)` from the console driver;
 //! output goes to it as `#write` with a payload.
+//!
+//! Every command that waits for an answer runs as a task on an
+//! `rt::exec` executor (design review 2, change J): it `ask`s and
+//! `.await`s instead of keeping a badge per request. While a command runs,
+//! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
 //! `run <program>`, `trace on|off|dump`, `ping [address]`, `netstat`,
-//! `netloss <n>`, `exit`. With a network card the root actor sends `#net`
-//! with the TCP/IP stack, which `ping`, `netstat` and `netloss` ask.
-//! `ls` and `run` ask the root actor, which reads
-//! the disk through the file system actor; a program started by `run`
-//! answers the shell itself with `#exited(code)`. `trace` drives the
-//! kernel event trace; `trace dump` waits until the console has written
-//! everything, so the dump does not mix with shell output. `crash` spawns
-//! a helper actor in the shell's own domain, monitors it and asks it to
-//! fault: the shell gets `#broken(HolderDead)` and `#down(faulted)` and
-//! keeps running.
+//! `netloss <n>`, `exit`. `ping`, `netstat` and `netloss` ask the TCP/IP
+//! stack. `ls` and `run` ask the root actor, which reads the disk through
+//! the file system actor; a program started by `run` answers the shell
+//! itself with `#exited(code)`. `trace` drives the kernel event trace;
+//! `trace dump` waits until the console has written everything, so the
+//! dump does not mix with shell output. `crash` spawns a helper actor in
+//! the shell's own domain, monitors it and asks it to fault: the shell
+//! gets `#broken(HolderDead)` and `#down(faulted)` and keeps running.
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 
-use rt::abi::{down, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
+use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP};
+use rt::exec::{ask, ask_buf, join, Executor};
+use rt::names::Names;
 
-const CONSOLE: CapSlot = CapSlot(0);
-const REPORT: CapSlot = CapSlot(1);
-const TIMER: CapSlot = CapSlot(2);
-const SPAWN: CapSlot = CapSlot(3);
-const DOMAIN: CapSlot = CapSlot(4);
-const ROOT: CapSlot = CapSlot(5);
-const TRACER: CapSlot = CapSlot(6);
+/// What runs when the current task ends.
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Prompt,
+    Replay,
+    Nothing,
+}
 
 struct Shell {
     line: [u8; 128],
     len: usize,
     timebase: u64,
     commands: u64,
-    time_badge: u64,
-    spawn_badge: u64,
-    monitor_badge: u64,
-    crash_badge: u64,
-    /// Bit 0: #broken seen, bit 1: #down seen.
-    crash_seen: u8,
-    crash_ok: bool,
-    exit_pending: bool,
-    spin_badge: u64,
-    spin_monitor: u64,
+    /// All checks so far passed (crash isolated and reported, no forged
+    /// connection badge).
+    ok: bool,
     disk: bool,
-    trace_badge: u64,
-    dump_flush: u64,
-    ls_badge: u64,
-    run_badge: u64,
-    net: CapSlot,
-    ping_badge: u64,
-    stats_badge: u64,
-    flush_badge: u64,
-    prompt_badge: u64,
-    /// Set while a command waits for an answer; input typed meanwhile
-    /// queues in `ahead`.
+    caps: Names<12>,
+    exec: Executor<2, 64>,
+    /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
+    after: After,
     replaying: bool,
     ahead: [u8; AHEAD],
     ahead_head: usize,
@@ -74,31 +66,27 @@ static mut SH: Shell = Shell {
     len: 0,
     timebase: 10_000_000,
     commands: 0,
-    time_badge: 0,
-    spawn_badge: 0,
-    monitor_badge: 0,
-    crash_badge: 0,
-    crash_seen: 0,
-    crash_ok: true,
-    exit_pending: false,
-    spin_badge: 0,
-    spin_monitor: 0,
+    ok: true,
     disk: false,
-    trace_badge: 0,
-    dump_flush: 0,
-    ls_badge: 0,
-    run_badge: 0,
-    net: NO_CAP,
-    ping_badge: 0,
-    stats_badge: 0,
-    flush_badge: 0,
-    prompt_badge: 0,
+    caps: Names::new(),
+    exec: Executor::new(),
     busy: false,
+    after: After::Nothing,
     replaying: false,
     ahead: [0; AHEAD],
     ahead_head: 0,
     ahead_tail: 0,
 };
+
+/// The shell's state. Tasks call this afresh after every `.await` and
+/// never hold the reference across one.
+fn sh() -> &'static mut Shell {
+    unsafe { &mut *core::ptr::addr_of_mut!(SH) }
+}
+
+fn cap(name: u64) -> CapSlot {
+    sh().caps.get(name)
+}
 
 /// Console output collects here and goes out as one `#write` per handler
 /// (or per full buffer), so echoing typed-ahead input cannot flood the
@@ -129,7 +117,7 @@ fn send_out() {
     if *len == 0 || unsafe { OUT_BLOCKED } {
         return;
     }
-    match rt::send_buf_or_wait(CONSOLE, NO_CAP, &Message::new(tag!("write")), &out[..*len]) {
+    match rt::send_buf_or_wait(cap(tag!("console")), NO_CAP, &Message::new(tag!("write")), &out[..*len]) {
         // The console's mailbox is full: keep the text until `#writable`.
         Err(rt::abi::Error::Full) => unsafe { OUT_BLOCKED = true },
         _ => *len = 0,
@@ -160,311 +148,320 @@ macro_rules! say {
     }};
 }
 
+/// Run `f` as the shell's current task; `after` runs when it ends.
+fn start(f: impl core::future::Future<Output = ()>, after: After) {
+    send_out(); // anything said before goes first
+    let s = sh();
+    s.busy = true;
+    s.after = after;
+    if s.exec.spawn(f).is_err() {
+        say!("shell: busy");
+        s.busy = false;
+    }
+}
+
 /// Show the prompt: the last command is finished. Typed-ahead input that
 /// waited for it runs once the console has written everything so far, so
 /// the output of one command never mixes with what the next one causes.
-fn prompt(sh: &mut Shell) {
+fn prompt() {
     write(b"stage> ");
-    if sh.ahead_head != sh.ahead_tail {
-        sh.busy = true;
-        sh.prompt_badge = ask(CONSOLE, &Message::new(tag!("flush")));
-        return;
+    let s = sh();
+    if s.ahead_head != s.ahead_tail {
+        start(flush(), After::Replay);
     }
-    sh.busy = false;
+}
+
+async fn flush() {
+    if let Ok(a) = ask(cap(tag!("console")), &Message::new(tag!("flush"))) {
+        a.await;
+    }
 }
 
 /// Run the typed-ahead input, up to the next command that has to wait.
-fn replay(sh: &mut Shell) {
-    sh.busy = false;
-    if sh.replaying {
+fn replay() {
+    let s = sh();
+    if s.replaying {
         return; // the loop below goes on
     }
-    sh.replaying = true;
-    while !sh.busy && sh.ahead_head != sh.ahead_tail {
-        let b = sh.ahead[sh.ahead_head % AHEAD];
-        sh.ahead_head += 1;
-        input(sh, b);
+    s.replaying = true;
+    while !sh().busy && sh().ahead_head != sh().ahead_tail {
+        let s = sh();
+        let b = s.ahead[s.ahead_head % AHEAD];
+        s.ahead_head += 1;
+        input(b);
     }
-    sh.replaying = false;
+    sh().replaying = false;
 }
 
-fn ask(target: CapSlot, m: &Message) -> u64 {
-    send_out(); // anything said before goes first
-    rt::send(target, REPLY_NEW, m).unwrap_or(0)
+/// Ask and wait; `None` if the request could not be sent.
+async fn answer(target: CapSlot, m: Message) -> Option<rt::exec::Reply> {
+    match ask(target, &m) {
+        Ok(a) => Some(a.await),
+        Err(_) => None,
+    }
 }
 
-/// Run a command line; true if the prompt can be shown now (otherwise it
-/// comes with the answer the command waits for).
-fn run(sh: &mut Shell, cmd: &str) -> bool {
+async fn trace(t: u64) {
+    if let Some(d) = answer(cap(tag!("tracer")), Message::new(t)).await {
+        say!("trace: done ({} events dumped)", d.data[0]);
+    }
+}
+
+async fn trace_dump() {
+    // Let the console catch up first.
+    flush().await;
+    trace(tag!("dump")).await;
+}
+
+async fn ls() {
+    let Some(d) = answer(cap(tag!("root")), Message::new(tag!("ls"))).await else { return };
+    if d.tag == tag!("files") {
+        let list = d.payload();
+        for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            write(b"  ");
+            write(line);
+            write(b"\r\n");
+        }
+        say!("{} file(s)", d.data[0]);
+    } else {
+        say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" });
+    }
+}
+
+async fn run_program(name: [u8; 128], len: usize) {
+    let Ok(a) = ask_buf(cap(tag!("root")), &Message::new(tag!("run")), &name[..len]) else { return };
+    let d = a.await;
+    match d.tag {
+        t if t == tag!("exited") => say!("run: the program exited with code {}", d.data[0]),
+        t if t == tag!("failed") => say!("run: {}", core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        t => say!("run: no answer (#{})", if t == tag!("error") { "error" } else { "broken" }),
+    }
+}
+
+async fn ping(ip: u32) {
+    let Some(d) = answer(cap(tag!("net")), Message::with(tag!("ping"), [ip as u64])).await else { return };
+    if d.tag == tag!("pong") {
+        let us = d.data[1];
+        say!("ping: reply from {}, seq {}, time {}.{:03} ms", Ip(d.data[2] as u32), d.data[0], us / 1000, us % 1000);
+    } else {
+        say!("ping: no reply");
+    }
+}
+
+async fn netstat() {
+    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("stats"))).await else { return };
+    let x = d.data;
+    say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
+    say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
+}
+
+async fn time() {
+    if let Some(d) = answer(cap(tag!("timer")), Message::new(tag!("now"))).await {
+        say!("time: {} ms since boot", d.data[0] * 1000 / sh().timebase.max(1));
+    }
+}
+
+/// Spawn a helper in the shell's own domain running `entry`.
+async fn spawn_helper(entry: u64) -> Option<CapSlot> {
+    let mut m = Message::with(tag!("actor"), [entry, 0]);
+    m.caps[0] = cap(tag!("domain"));
+    let d = answer(cap(tag!("spawn")), m).await?;
+    if d.tag != tag!("actor") {
+        return None;
+    }
+    rt::keep(d.caps[0]).ok()
+}
+
+fn monitor(helper: CapSlot) -> Option<rt::exec::Asked> {
+    let mut m = Message::new(tag!("monitor"));
+    m.caps[0] = helper;
+    ask(cap(tag!("spawn")), &m).ok()
+}
+
+async fn spin() {
+    let Some(h) = spawn_helper(spinner_main as *const () as usize as u64).await else { return };
+    let Some(watch) = monitor(h) else { return };
+    let _ = rt::send(h, NO_CAP, &Message::new(tag!("spin")));
+    let _ = rt::drop_cap(h);
+    let d = watch.await;
+    let overrun = d.data[0] == down::OVERRUN;
+    say!("spin: the kernel ended the helper after its time slice: #down({})", if overrun { "overrun" } else { "?" });
+}
+
+async fn crash() {
+    let Some(h) = spawn_helper(helper_main as *const () as usize as u64).await else {
+        sh().ok = false;
+        return;
+    };
+    // Watch the helper and ask it to fault; wait for both answers.
+    let (Some(watch), Ok(req)) = (monitor(h), ask(h, &Message::new(tag!("crash")))) else {
+        sh().ok = false;
+        return;
+    };
+    let _ = rt::drop_cap(h);
+    let (broken, down) = join(req, watch).await;
+    let holder_dead = broken.kind == kind::BROKEN && broken.data[0] == BrokenReason::HolderDead as u64;
+    say!("crash: our request came back as #broken({})", BrokenReason::from_u64(broken.data[0]).map_or("?", |r| r.name()));
+    let faulted = down.data[0] == down::FAULTED;
+    say!("crash: monitor got #down({})", if faulted { "faulted" } else { "stopped" });
+    sh().ok &= holder_dead && faulted;
+    say!("crash: the shell is still here");
+}
+
+async fn exit() {
+    say!("bye ({} commands)", sh().commands);
+    // Report once the console has written everything.
+    flush().await;
+    let s = sh();
+    let _ = rt::send(cap(tag!("report")), NO_CAP, &Message::with(tag!("done"), [s.ok as u64, s.commands]));
+}
+
+/// Run a command line. Commands that wait start a task; the prompt comes
+/// back when it ends.
+fn run(cmd: &str) {
     let cmd = cmd.trim();
     let (word, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
     if word.is_empty() {
-        return true;
+        return prompt();
     }
-    sh.commands += 1;
+    let s = sh();
+    s.commands += 1;
+    let net = s.caps.has(tag!("net"));
     match word {
         "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
-        "ls" | "run" if !sh.disk => say!("{}: no disk", word),
+        "ls" | "run" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
-            "on" | "off" => {
-                let t = if rest.trim() == "on" { tag!("start") } else { tag!("stop") };
-                sh.trace_badge = ask(TRACER, &Message::new(t));
-                return false;
-            }
-            "" | "dump" => {
-                // Let the console catch up first.
-                sh.dump_flush = ask(CONSOLE, &Message::new(tag!("flush")));
-                return false;
-            }
+            "on" => return start(trace(tag!("start")), After::Prompt),
+            "off" => return start(trace(tag!("stop")), After::Prompt),
+            "" | "dump" => return start(trace_dump(), After::Prompt),
             _ => say!("usage: trace on|off|dump"),
         },
-        "ls" => {
-            sh.ls_badge = ask(ROOT, &Message::new(tag!("ls")));
-            return false;
-        }
+        "ls" => return start(ls(), After::Prompt),
         "run" => {
-            let name = rest.trim();
-            sh.run_badge = rt::send_buf(ROOT, REPLY_NEW, &Message::new(tag!("run")), name.as_bytes()).unwrap_or(0);
-            return false;
+            let name = rest.trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(buf.len());
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(run_program(buf, n), After::Prompt);
         }
-        "ping" | "netstat" | "netloss" if sh.net == NO_CAP => say!("{}: no network", word),
+        "ping" | "netstat" | "netloss" if !net => say!("{}: no network", word),
         "ping" => {
             let addr = if rest.trim().is_empty() { "10.0.2.2" } else { rest.trim() };
-            let Some(ip) = parse_ip(addr) else {
-                say!("ping: not an IPv4 address: {}", addr);
-                return true;
-            };
-            say!("ping: echo request to {}", addr);
-            sh.ping_badge = ask(sh.net, &Message::with(tag!("ping"), [ip as u64]));
-            return false;
+            match parse_ip(addr) {
+                Some(ip) => {
+                    say!("ping: echo request to {}", addr);
+                    return start(ping(ip), After::Prompt);
+                }
+                None => say!("ping: not an IPv4 address: {}", addr),
+            }
         }
         "netloss" => {
             let n = rest.trim().parse::<u64>().unwrap_or(0);
-            let _ = rt::send(sh.net, NO_CAP, &Message::with(tag!("lossy"), [n]));
+            let _ = rt::send(cap(tag!("net")), NO_CAP, &Message::with(tag!("lossy"), [n]));
             if n == 0 {
                 say!("netloss: off");
             } else {
                 say!("netloss: dropping every {}th tcp data segment the stack sends", n);
             }
         }
-        "netstat" => {
-            sh.stats_badge = ask(sh.net, &Message::new(tag!("stats")));
-            return false;
-        }
+        "netstat" => return start(netstat(), After::Prompt),
         "spin" => {
-            let mut m = Message::with(tag!("actor"), [spinner_main as *const () as usize as u64, 0]);
-            m.caps[0] = DOMAIN;
-            sh.spin_badge = ask(SPAWN, &m);
             say!("spin: starting a helper that never returns from its handler");
-            return false;
+            return start(spin(), After::Prompt);
         }
         "echo" => say!("{}", rest),
-        "time" => {
-            sh.time_badge = ask(TIMER, &Message::new(tag!("now")));
-            return false;
-        }
+        "time" => return start(time(), After::Prompt),
         "crash" => {
-            let mut m = Message::with(tag!("actor"), [helper_main as *const () as usize as u64, 0]);
-            m.caps[0] = DOMAIN;
-            sh.crash_seen = 0;
-            sh.spawn_badge = ask(SPAWN, &m);
             say!("crash: spawning a helper in this domain and asking it to fault");
-            return false;
+            return start(crash(), After::Prompt);
         }
-        "exit" => {
-            if sh.spawn_badge != 0 && sh.crash_seen != 3 {
-                sh.exit_pending = true; // finish the crash report first
-            } else {
-                exit(sh);
-            }
-            return false;
-        }
+        "exit" => return start(exit(), After::Nothing),
         _ => say!("unknown command: {}", word),
     }
-    true
+    prompt()
 }
 
-fn exit(sh: &mut Shell) {
-    say!("bye ({} commands)", sh.commands);
-    // Report once the console has written everything.
-    sh.flush_badge = ask(CONSOLE, &Message::new(tag!("flush")));
-}
-
-fn crash_progress(sh: &mut Shell, bit: u8) {
-    sh.crash_seen |= bit;
-    if sh.crash_seen == 3 {
-        say!("crash: the shell is still here");
-        if sh.exit_pending {
-            exit(sh);
-        } else {
-            prompt(sh);
-        }
-    }
-}
-
-fn input(sh: &mut Shell, b: u8) {
+fn input(b: u8) {
+    let s = sh();
     match b {
         b'\r' | b'\n' => {
             write(b"\r\n");
-            let n = sh.len;
-            sh.len = 0;
+            let n = s.len;
+            s.len = 0;
             let mut copy = [0u8; 128];
-            copy[..n].copy_from_slice(&sh.line[..n]);
-            if run(sh, core::str::from_utf8(&copy[..n]).unwrap_or("")) {
-                prompt(sh);
-            } else {
-                sh.busy = true;
-            }
+            copy[..n].copy_from_slice(&s.line[..n]);
+            run(core::str::from_utf8(&copy[..n]).unwrap_or(""));
         }
         0x7f | 0x08 => {
-            if sh.len > 0 {
-                sh.len -= 1;
+            if s.len > 0 {
+                s.len -= 1;
                 write(b"\x08 \x08");
             }
         }
-        b if (0x20..0x7f).contains(&b) && sh.len < sh.line.len() => {
-            sh.line[sh.len] = b;
-            sh.len += 1;
+        b if (0x20..0x7f).contains(&b) && s.len < s.line.len() => {
+            s.line[s.len] = b;
+            s.len += 1;
             write(&[b]);
         }
         _ => {}
     }
 }
 
-fn shell(state: usize, d: &Delivery) {
+fn shell(state: usize, d: &'static Delivery) {
     handle(state, d);
+    // A task that just ended hands over to what comes after it.
+    let s = sh();
+    if s.busy && s.exec.idle() {
+        s.busy = false;
+        match core::mem::replace(&mut s.after, After::Nothing) {
+            After::Prompt => prompt(),
+            After::Replay => replay(),
+            After::Nothing => {}
+        }
+    }
     send_out();
 }
 
-fn handle(_state: usize, d: &Delivery) {
-    let sh = unsafe { &mut *core::ptr::addr_of_mut!(SH) };
-    match d.tag {
-        t if t == tag!("start") || t == tag!("grant") => {
-            if t == tag!("start") {
-                rt::println!("shell: started");
-                sh.timebase = d.data[0];
-            }
-            for c in d.caps {
-                if c != NO_CAP {
-                    rt::keep(c).expect("keep");
-                }
-            }
-        }
-        t if t == tag!("net") => {
-            sh.net = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+fn handle(_state: usize, d: &'static Delivery) {
+    let s = sh();
+    if s.exec.deliver(d) {
+        return;
+    }
+    if s.caps.grant(d) {
+        if d.data.contains(&tag!("net")) {
             // Our capability to the stack is badged and SEND-only: we
             // cannot mint a connection's badge (bit 63) from it, so we
             // cannot write to or close anyone else's connection.
-            let forged = rt::mint(sh.net, 1 << 63, rt::abi::rights::SEND);
-            sh.crash_ok &= forged.is_err();
+            let forged = rt::mint(cap(tag!("net")), 1 << 63, rt::abi::rights::SEND);
+            s.ok &= forged.is_err();
             if forged.is_ok() {
                 say!("shell: FAIL minted a connection badge from the stack capability");
             }
         }
-        t if t == tag!("pong") && d.is_reply(sh.ping_badge) => {
-            let us = d.data[1];
-            say!("ping: reply from {}, seq {}, time {}.{:03} ms", Ip(d.data[2] as u32), d.data[0], us / 1000, us % 1000);
-            prompt(sh);
-        }
-        t if (t == tag!("timeout") || t == tag!("error") || t == tag!("broken")) && d.is_reply(sh.ping_badge) => {
-            say!("ping: no reply");
-            prompt(sh);
-        }
-        t if t == tag!("netstats") && d.is_reply(sh.stats_badge) => {
-            let x = d.data;
-            say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
-            say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
-            prompt(sh);
-        }
-        t if t == tag!("ok") && d.is_reply(sh.dump_flush) => {
-            sh.trace_badge = ask(TRACER, &Message::new(tag!("dump")));
-        }
-        t if t == tag!("ok") && d.is_reply(sh.trace_badge) => {
-            say!("trace: done ({} events dumped)", d.data[0]);
-            prompt(sh);
+        return;
+    }
+    match d.tag {
+        t if t == tag!("start") => {
+            rt::println!("shell: started");
+            s.timebase = d.data[0];
         }
         t if t == tag!("ready") => {
-            sh.disk = d.data[0] != 0;
+            s.disk = d.data[0] != 0;
             say!("Stage shell, running in its own domain. Type help.");
-            prompt(sh);
+            prompt();
         }
         t if t == tag!("byte") => {
-            if sh.busy || sh.ahead_head != sh.ahead_tail {
+            if s.busy || s.ahead_head != s.ahead_tail {
                 // A command is still running: keep the input for later.
-                if sh.ahead_tail - sh.ahead_head < AHEAD {
-                    sh.ahead[sh.ahead_tail % AHEAD] = d.data[0] as u8;
-                    sh.ahead_tail += 1;
+                if s.ahead_tail - s.ahead_head < AHEAD {
+                    s.ahead[s.ahead_tail % AHEAD] = d.data[0] as u8;
+                    s.ahead_tail += 1;
                 }
             } else {
-                input(sh, d.data[0] as u8);
+                input(d.data[0] as u8);
             }
-        }
-        t if t == tag!("now") && d.is_reply(sh.time_badge) => {
-            say!("time: {} ms since boot", d.data[0] * 1000 / sh.timebase.max(1));
-            prompt(sh);
-        }
-        t if t == tag!("actor") && d.is_reply(sh.spawn_badge) => {
-            let helper = rt::keep(d.caps[0]).expect("helper cap");
-            let mut m = Message::new(tag!("monitor"));
-            m.caps[0] = helper;
-            sh.monitor_badge = ask(SPAWN, &m);
-            sh.crash_badge = ask(helper, &Message::new(tag!("crash")));
-            let _ = rt::drop_cap(helper);
-        }
-        t if t == tag!("actor") && d.is_reply(sh.spin_badge) => {
-            let helper = rt::keep(d.caps[0]).expect("helper cap");
-            let mut m = Message::new(tag!("monitor"));
-            m.caps[0] = helper;
-            sh.spin_monitor = ask(SPAWN, &m);
-            let _ = rt::send(helper, NO_CAP, &Message::new(tag!("spin")));
-            let _ = rt::drop_cap(helper);
         }
         t if t == tag!("writable") => unsafe { OUT_BLOCKED = false },
-        t if t == tag!("ok") && d.is_reply(sh.flush_badge) => {
-            // `crash`, if it ran, must have been isolated and reported.
-            let ok = sh.crash_ok && (sh.spawn_badge == 0 || sh.crash_seen == 3);
-            let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, sh.commands]));
-        }
-        t if t == tag!("ok") && d.is_reply(sh.prompt_badge) => replay(sh),
-        t if t == tag!("files") && d.is_reply(sh.ls_badge) => {
-            let list = unsafe { d.payload() };
-            for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                write(b"  ");
-                write(line);
-                write(b"\r\n");
-            }
-            say!("{} file(s)", d.data[0]);
-            prompt(sh);
-        }
-        t if t == tag!("exited") && d.is_reply(sh.run_badge) => {
-            say!("run: the program exited with code {}", d.data[0]);
-            prompt(sh);
-        }
-        t if t == tag!("failed") && d.is_reply(sh.run_badge) => {
-            say!("run: {}", core::str::from_utf8(unsafe { d.payload() }).unwrap_or("failed"));
-            prompt(sh);
-        }
-        t if (t == tag!("broken") || t == tag!("error")) && (d.is_reply(sh.run_badge) || d.is_reply(sh.ls_badge)) => {
-            say!("{}: no answer (#{})", if d.is_reply(sh.ls_badge) { "ls" } else { "run" }, if t == tag!("error") { "error" } else { "broken" });
-            prompt(sh);
-        }
-        t if t == tag!("down") && d.is_reply(sh.spin_monitor) => {
-            let overrun = d.data[0] == down::OVERRUN;
-            say!("spin: the kernel ended the helper after its time slice: #down({})", if overrun { "overrun" } else { "?" });
-            prompt(sh);
-        }
-        t if t == tag!("broken") && d.is_reply(sh.crash_badge) => {
-            let holder_dead = d.data[0] == BrokenReason::HolderDead as u64;
-            sh.crash_ok &= holder_dead;
-            say!("crash: our request came back as #broken({})", BrokenReason::from_u64(d.data[0]).map_or("?", |r| r.name()));
-            crash_progress(sh, 1);
-        }
-        t if t == tag!("down") && d.is_reply(sh.monitor_badge) => {
-            let faulted = d.data[0] == down::FAULTED;
-            sh.crash_ok &= faulted;
-            say!("crash: monitor got #down({})", if faulted { "faulted" } else { "stopped" });
-            crash_progress(sh, 2);
-        }
         _ => {}
     }
 }

@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod actor;
 mod arch;
+mod buf;
 mod cap;
 mod console;
 mod demos;
@@ -15,6 +16,7 @@ mod domain;
 mod dtb;
 mod irq;
 mod mem;
+mod reclaim;
 mod sbi;
 mod sched;
 mod services;

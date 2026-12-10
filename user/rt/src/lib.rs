@@ -9,6 +9,8 @@
 
 pub use abi;
 
+pub mod exec;
+pub mod names;
 pub mod proxy;
 
 use abi::{syscall, CapSlot, Error, Message};

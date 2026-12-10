@@ -70,7 +70,21 @@ pub struct Envelope {
     /// capability, a reply capability, as notification bits or as a
     /// `#broken` notice. Shown to the receiver in `Delivery::kind`.
     pub kind: u32,
+    /// The domain whose kernel-memory quota paid for this envelope, and how
+    /// much; given back when the envelope is dropped (change G).
+    pub payer: Option<(Arc<Domain>, u32)>,
 }
+
+impl Drop for Envelope {
+    fn drop(&mut self) {
+        if let Some((d, n)) = self.payer.take() {
+            d.credit_kmem(n as u64);
+        }
+    }
+}
+
+/// What one envelope costs a domain's kernel-memory quota, before payload.
+pub const ENVELOPE_COST: u32 = core::mem::size_of::<lockfree::mailbox::Node<Envelope>>() as u32;
 
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
 
@@ -85,6 +99,8 @@ pub struct Actor {
     pub notify: AtomicU64,
     /// Set while a hart throws away a dead actor's mailbox.
     draining: AtomicBool,
+    /// Handed to the reclaimer (once).
+    retired: AtomicBool,
     /// Continuations that get `#down(reason)` when the actor dies (`#monitor`).
     monitors: Mutex<Vec<ReplyCap>>,
     /// Why the actor died (an `abi::down` value), once it has.
@@ -130,7 +146,7 @@ impl Actor {
             let msg = Message::with(abi::tag!("notify"), [bits]);
             let seq = hart.next_seq();
             crate::trace::notify(hart, seq, self.id, bits);
-            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY });
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY, payer: None });
         }
         let env = self.mailbox.pop(pools, hart.id);
         if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
@@ -184,6 +200,9 @@ fn drain(hart: &Hart, a: &Actor) {
 struct Slot {
     gen: AtomicU32,
     actor: AtomicPtr<Actor>,
+    /// Why the slot's last actor died, for a `#monitor` that comes after
+    /// the actor has been freed (valid while `gen` is one past its id's).
+    death: AtomicU64,
 }
 
 struct Table {
@@ -195,7 +214,7 @@ static TABLE: Once<Table> = Once::new();
 
 pub fn init() {
     TABLE.call_once(|| Table {
-        slots: (0..MAX_ACTORS).map(|_| Slot { gen: AtomicU32::new(0), actor: AtomicPtr::new(ptr::null_mut()) }).collect(),
+        slots: (0..MAX_ACTORS).map(|_| Slot { gen: AtomicU32::new(0), actor: AtomicPtr::new(ptr::null_mut()), death: AtomicU64::new(0) }).collect(),
         free: Mutex::new((0..MAX_ACTORS as u32).rev().collect()),
     });
 }
@@ -214,8 +233,10 @@ pub fn get(id: ActorId) -> Result<&'static Actor, Error> {
     if p.is_null() {
         return Err(Error::Dead);
     }
-    // Actor memory is never freed while ids may refer to it (reclamation is
-    // out of scope in the design's first version), so this stays valid.
+    // A dead actor is freed only after every hart has passed a quiescent
+    // state (the top of its scheduler loop, or sleep) since it was
+    // unpublished, and callers use the reference only within one pass of
+    // their loop, so it stays valid for as long as it is used.
     Ok(unsafe { &*p })
 }
 
@@ -231,8 +252,17 @@ pub fn spawn_in(
     domain: Option<Arc<Domain>>,
     bound: usize,
 ) -> ActorId {
+    try_spawn_in(behaviour, domain, bound).expect("out of actor slots")
+}
+
+/// Like `spawn_in`, but None if every actor slot is taken.
+pub fn try_spawn_in(
+    behaviour: impl FnMut(&mut Ctx, Envelope) + Send + 'static,
+    domain: Option<Arc<Domain>>,
+    bound: usize,
+) -> Option<ActorId> {
     let t = table();
-    let index = t.free.lock().pop().expect("out of actor slots");
+    let index = t.free.lock().pop()?;
     let slot = &t.slots[index as usize];
     let gen = slot.gen.load(Relaxed);
     let id = ActorId { index, gen };
@@ -242,6 +272,7 @@ pub fn spawn_in(
         mailbox: Mailbox::new(bound.clamp(1, MAILBOX_CAPACITY)),
         notify: AtomicU64::new(0),
         draining: AtomicBool::new(false),
+        retired: AtomicBool::new(false),
         monitors: Mutex::new(Vec::new()),
         death: AtomicU64::new(0),
         writable: Mutex::new(Vec::new()),
@@ -250,12 +281,12 @@ pub fn spawn_in(
         behaviour: UnsafeCell::new(Box::new(behaviour)),
     });
     slot.actor.store(Box::into_raw(actor), Release);
-    id
+    Some(id)
 }
 
 /// Mark an actor dead. Pending and future sends to it fail with `Dead`.
-/// The slot's generation is bumped so old ids stay harmless; the slot itself
-/// is not reused yet because the memory is not reclaimed.
+/// The slot's generation is bumped so old ids stay harmless; once no hart
+/// can still hold the actor, it is freed and the slot reused (`collect`).
 ///
 /// Messages already in the mailbox are thrown away and their continuations
 /// break with `Undeliverable`: by the killer if the actor is not running,
@@ -265,7 +296,10 @@ pub fn spawn_in(
 pub fn kill(id: ActorId, reason: u64) {
     let Ok(a) = get(id) else { return };
     let _ = a.death.compare_exchange(0, reason, SeqCst, SeqCst);
-    table().slots[id.index as usize].gen.fetch_add(1, AcqRel);
+    let slot = &table().slots[id.index as usize];
+    slot.death.store(a.death.load(SeqCst), SeqCst);
+    // Only the first of two racing kills moves the generation on.
+    let _ = slot.gen.compare_exchange(id.gen, id.gen.wrapping_add(1), AcqRel, Acquire);
     loop {
         let s = a.status.load(SeqCst);
         if s == Status::Dead as u8 {
@@ -276,8 +310,13 @@ pub fn kill(id: ActorId, reason: u64) {
             for m in monitors {
                 m.send(Message::with(abi::tag!("down"), [reason]), [None, None]);
             }
+            // Continuations it kept in its domain's table break now.
+            if let Some(d) = &a.domain {
+                d.break_kept(id);
+            }
             if s != Status::Running as u8 {
                 drain(sched::current(), a);
+                retire(a);
             }
             return;
         }
@@ -289,7 +328,15 @@ pub fn kill(id: ActorId, reason: u64) {
 pub fn want_writable(id: ActorId, k: ReplyCap, slot: u64) {
     match get(id) {
         Ok(a) if a.status() != Status::Dead => {
-            a.writable.lock().push((k, slot));
+            let mut w = a.writable.lock();
+            // One waiter per sending actor and target is enough.
+            if w.iter().any(|(old, _)| old.target() == k.target()) {
+                drop(w);
+                k.into_target();
+                return;
+            }
+            w.push((k, slot));
+            drop(w);
             a.has_writable.store(true, SeqCst);
             if a.mailbox.len() <= a.mailbox.capacity() / 2 {
                 a.fire_writable();
@@ -303,14 +350,28 @@ pub fn want_writable(id: ActorId, k: ReplyCap, slot: u64) {
 /// at once if it is already gone.
 pub fn monitor(id: ActorId, k: ReplyCap) {
     // Look the actor up even if it is dead (its id is then stale), to
-    // report why it died. Slots are not reused, so the id check suffices.
-    let a = table().slots.get(id.index as usize).map(|s| s.actor.load(Acquire)).filter(|p| !p.is_null());
-    // SAFETY: actor memory is never freed.
+    // report why it died. Once it has been freed, the slot remembers why
+    // its last actor died.
+    let Some(slot) = table().slots.get(id.index as usize) else {
+        return drop(k);
+    };
+    let a = Some(slot.actor.load(Acquire)).filter(|p| !p.is_null());
+    // SAFETY: published actors are freed only after a quiescent state (see `get`).
     let a = a.map(|p| unsafe { &*p }).filter(|a| a.id == id);
-    let mut reason = abi::down::STOPPED;
+    let mut reason = match slot.death.load(SeqCst) {
+        r if r != 0 && slot.gen.load(Acquire) == id.gen.wrapping_add(1) => r,
+        _ => abi::down::STOPPED,
+    };
     if let Some(a) = a {
         let mut m = a.monitors.lock();
         if a.status() != Status::Dead {
+            // One #monitor per watcher and target (change G): a second one
+            // is refused, so they cannot pile up kernel memory.
+            if m.iter().any(|old| old.target() == k.target()) {
+                drop(m);
+                k.send(Message::with(abi::tag!("error"), [Error::Full.code() as u64]), [None, None]);
+                return;
+            }
             m.push(k);
             return;
         }
@@ -325,6 +386,46 @@ pub fn monitor(id: ActorId, k: ReplyCap) {
 /// Called by the scheduler when an actor it was running turned out dead.
 pub fn reap(hart: &Hart, a: &Actor) {
     drain(hart, a);
+    retire(a);
+}
+
+/// Unpublish a dead, stopped actor (no hart runs it any more) and hand it
+/// to the reclaimer (design review 2, change H). Its slot's generation was
+/// bumped when it was killed, so old capabilities already fail with Dead.
+fn retire(a: &Actor) {
+    if a.retired.swap(true, SeqCst) {
+        return;
+    }
+    let slot = &table().slots[a.id.index as usize];
+    let p = slot.actor.swap(ptr::null_mut(), SeqCst);
+    if !p.is_null() {
+        crate::reclaim::retire(crate::reclaim::Garbage::Actor(ActorBox(p)));
+    }
+}
+
+/// A retired actor, owned by the reclaimer.
+pub struct ActorBox(*mut Actor);
+
+// SAFETY: unpublished; only the reclaimer touches it.
+unsafe impl Send for ActorBox {}
+
+impl ActorBox {
+    /// Free the actor and put its slot back on the free list.
+    ///
+    /// # Safety
+    /// No hart may still hold a reference to it (a quiescent state has
+    /// passed on every hart since it was retired).
+    pub unsafe fn free(self) {
+        let a = Box::from_raw(self.0);
+        let index = a.id.index;
+        drop(a);
+        table().free.lock().push(index);
+    }
+}
+
+/// Actor slots in use, freed ones excluded (for the reclamation demo).
+pub fn live() -> usize {
+    MAX_ACTORS - table().free.lock().len()
 }
 
 /// Enqueue a message. Never blocks and never runs the receiver directly.
@@ -374,6 +475,7 @@ pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
         payload: None,
         trace_seq: hart.next_seq(),
         kind: abi::kind::REQUEST,
+        payer: None,
     }
 }
 

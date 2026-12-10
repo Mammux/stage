@@ -10,6 +10,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
 
 use abi::layout::{IMAGE_BASE, RECV_BASE, STACK_BASE, STACK_SIZE, STACK_STRIDE};
@@ -25,7 +26,8 @@ use crate::sched;
 
 pub struct Domain {
     pub id: u32,
-    pub space: AddressSpace,
+    /// Freed through the reclaimer when the domain goes (see `Drop`).
+    pub space: ManuallyDrop<AddressSpace>,
     pub caps: Mutex<CapTable>,
     /// Physical address of each hart's receive page.
     recv: Vec<usize>,
@@ -40,6 +42,12 @@ pub struct Domain {
     pub cpu_used: AtomicU64,
     /// Pages the memory actor may still map (`i64::MAX`: unlimited).
     pub pages_left: AtomicI64,
+    /// Kernel memory the domain may still hold in flight, in bytes
+    /// (`i64::MAX`: unlimited): envelopes, payloads, reservations.
+    pub kmem_left: AtomicI64,
+    /// Set once the banker has been told about the quota running out;
+    /// cleared when memory comes back.
+    kmem_warned: AtomicBool,
     /// Out of CPU: the domain's actors are parked instead of run.
     pub suspended: AtomicBool,
     parked: Mutex<Vec<ActorId>>,
@@ -47,6 +55,8 @@ pub struct Domain {
     pub actors: Mutex<Vec<ActorId>>,
     /// Whether the event trace records this domain's sends (milestone 8).
     pub traced: AtomicBool,
+    /// Destroyed (`#kill`): no new actors or mappings.
+    pub dead: AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -59,7 +69,7 @@ impl Domain {
         let space = AddressSpace::new().ok_or(OutOfMemory)?;
         let mut d = Domain {
             id: NEXT_ID.fetch_add(1, Relaxed),
-            space,
+            space: ManuallyDrop::new(space),
             caps: Mutex::new(CapTable::new()),
             recv: Vec::new(),
             frames: Mutex::new(Vec::new()),
@@ -67,10 +77,13 @@ impl Domain {
             cpu_left: AtomicI64::new(i64::MAX),
             cpu_used: AtomicU64::new(0),
             pages_left: AtomicI64::new(i64::MAX),
+            kmem_left: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
+            kmem_warned: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             actors: Mutex::new(Vec::new()),
             traced: AtomicBool::new(true),
+            dead: AtomicBool::new(false),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -249,6 +262,46 @@ impl Domain {
         true
     }
 
+    /// Give `n` pages back to the page budget (a freed buffer).
+    pub fn credit_pages(&self, n: u64) {
+        if self.pages_left.load(Relaxed) != i64::MAX {
+            self.pages_left.fetch_add(n as i64, SeqCst);
+        }
+    }
+
+    /// Take `n` bytes of the kernel-memory quota (design review 2, change
+    /// G). False if they are not there: the send fails with `Full`, and
+    /// the banker hears `#exhausted(KMEM)` once until memory comes back.
+    pub fn charge_kmem(self: &Arc<Self>, n: u64) -> bool {
+        if self.kmem_left.load(Relaxed) == i64::MAX {
+            return true;
+        }
+        if self.kmem_left.fetch_sub(n as i64, SeqCst) - (n as i64) < 0 {
+            self.kmem_left.fetch_add(n as i64, SeqCst);
+            if !self.kmem_warned.swap(true, SeqCst) {
+                self.tell_banker(abi::tag!("exhausted"), [abi::bank::KMEM, n, 0], true);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Take `n` bytes even past the quota, for things that must not fail
+    /// (a reply's payload, a `#writable` waiter, of which there is one per
+    /// sender and target).
+    pub fn force_kmem(&self, n: u64) {
+        if self.kmem_left.load(Relaxed) != i64::MAX {
+            self.kmem_left.fetch_sub(n as i64, SeqCst);
+        }
+    }
+
+    /// Give back `n` bytes when what they paid for is delivered or dropped.
+    pub fn credit_kmem(&self, n: u64) {
+        if self.kmem_left.load(Relaxed) != i64::MAX && self.kmem_left.fetch_add(n as i64, SeqCst) + n as i64 > 0 {
+            self.kmem_warned.store(false, Relaxed);
+        }
+    }
+
     /// An actor of this domain was ended: `#fault(kind, actor, addr)`.
     pub fn fault(self: &Arc<Self>, kind: u64, actor: ActorId, addr: u64) {
         self.tell_banker(abi::tag!("fault"), [kind, actor.index as u64, addr], false);
@@ -301,7 +354,36 @@ impl Domain {
         true
     }
 
-    /// `#kill` from the banker: end every actor of the domain.
+    /// Break the reply capabilities that the dead actor `a` kept in this
+    /// domain's table: their askers get `#broken(HolderDead)` instead of
+    /// waiting forever (design review 2, change H).
+    pub fn break_kept(&self, a: ActorId) {
+        let kept = self.caps.lock().take_where(|c| matches!(c, Cap::Reply(r) if r.holder() == Some(a)));
+        for c in kept {
+            if let Cap::Reply(r) = c {
+                r.break_with(abi::BrokenReason::HolderDead);
+            }
+        }
+    }
+
+    /// `#kill` from the banker: destroy the domain (design review 2,
+    /// change H). Its actors die, and every capability in its table is
+    /// dropped, kept continuations breaking with `DomainDestroyed`. That
+    /// also drops any capability the domain held to itself, so once its
+    /// actors are freed and nobody else holds a domain capability to it,
+    /// its memory and page table go back too (`Drop`).
+    pub fn destroy(&self) {
+        self.dead.store(true, SeqCst);
+        self.kill_all();
+        let caps = self.caps.lock().take_where(|_| true);
+        for c in caps {
+            if let Cap::Reply(r) = c {
+                r.break_with(abi::BrokenReason::DomainDestroyed);
+            }
+        }
+    }
+
+    /// End every actor of the domain.
     pub fn kill_all(&self) {
         let ids = core::mem::take(&mut *self.actors.lock());
         for id in ids {
@@ -314,9 +396,12 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
-        // The page-table pages go with `space`; the mapped frames are ours.
-        for &pa in self.frames.lock().iter() {
-            frame::free(pa);
-        }
+        // Another hart may still have the page table in its satp, so the
+        // table and the frames the domain owns are freed only after every
+        // hart has passed a quiescent state (see `reclaim`).
+        // SAFETY: `space` is not used again.
+        let space = unsafe { ManuallyDrop::take(&mut self.space) };
+        let frames = core::mem::take(&mut *self.frames.lock());
+        crate::reclaim::retire(crate::reclaim::Garbage::Space(space, frames));
     }
 }
