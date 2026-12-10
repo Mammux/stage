@@ -66,6 +66,10 @@ pub struct Envelope {
     pub payload: Option<Box<[u8]>>,
     /// `(hart << 56) | per-hart counter`, unique without a global clock.
     pub trace_seq: u64,
+    /// How the message travels (an `abi::kind` value): through an actor
+    /// capability, a reply capability, as notification bits or as a
+    /// `#broken` notice. Shown to the receiver in `Delivery::kind`.
+    pub kind: u32,
 }
 
 pub type Behaviour = Box<dyn FnMut(&mut Ctx, Envelope) + Send>;
@@ -126,7 +130,7 @@ impl Actor {
             let msg = Message::with(abi::tag!("notify"), [bits]);
             let seq = hart.next_seq();
             crate::trace::notify(hart, seq, self.id, bits);
-            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq });
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq, kind: abi::kind::NOTIFY });
         }
         let env = self.mailbox.pop(pools, hart.id);
         if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
@@ -369,6 +373,7 @@ pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
         reply: reply.map(|k| ReplyCap::new(k, 0)),
         payload: None,
         trace_seq: hart.next_seq(),
+        kind: abi::kind::REQUEST,
     }
 }
 

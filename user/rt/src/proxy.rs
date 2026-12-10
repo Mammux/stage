@@ -186,7 +186,7 @@ impl<const N: usize> Proxy for Scheduler<N> {
         // SAFETY: the payload belongs to this delivery.
         let payload = unsafe { d.payload() };
         // An answer from the target: pass it to the client it belongs to.
-        if let Some(i) = self.out[..self.outstanding].iter().position(|&(b, _)| b == d.badge) {
+        if let Some(i) = self.out[..self.outstanding].iter().position(|&(b, _)| d.is_reply(b)) {
             let client = self.out[i].1;
             self.out[i] = self.out[self.outstanding - 1];
             self.outstanding -= 1;

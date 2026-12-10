@@ -259,7 +259,7 @@ impl Domain {
         let hart = sched::current();
         let mut env = actor::envelope(hart, abi::Message::with(tag, data), None);
         if with_domain {
-            env.caps[0] = Some(Cap::Domain(self.clone()));
+            env.caps[0] = Some(Cap::Domain(self.clone(), abi::rights::BANK));
         }
         // A banker whose mailbox is full misses the notice; the domain stays
         // suspended until it acts.

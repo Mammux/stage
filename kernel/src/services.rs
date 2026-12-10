@@ -18,6 +18,10 @@
 //! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
 //! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
 //!
+//! Domain capabilities carry rights (design review 2, change I): `#actor`
+//! needs SPAWN, `#grant` and `#kill` need BANK, and every memory request
+//! that names a domain needs MAP.
+//!
 //! Every request with a continuation gets `#ok`, the requested reply, or
 //! `#error(code)`.
 
@@ -50,26 +54,26 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             t if t == tag!("domain") => match Domain::new() {
                 Ok(dom) => {
                     budget(&dom, d[0], d[1], &env.caps[0]);
-                    Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom))))
+                    Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
                 }
                 Err(_) => Err(Error::Full),
             },
             t if t == tag!("grant") => match &env.caps[0] {
-                Some(Cap::Domain(dom)) => {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
                     dom.grant(crate::timer::ms_to_ticks(d[0]));
                     ok()
                 }
                 _ => Err(Error::BadCap),
             },
             t if t == tag!("kill") => match &env.caps[0] {
-                Some(Cap::Domain(dom)) => {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
                     dom.kill_all();
                     ok()
                 }
                 _ => Err(Error::BadCap),
             },
             t if t == tag!("actor") => match env.caps[0].take() {
-                Some(Cap::Domain(dom)) => {
+                Some(Cap::Domain(dom, r)) if r & rights::SPAWN != 0 => {
                     let bound = if d[2] == 0 { actor::MAILBOX_CAPACITY } else { d[2] as usize };
                     let id = user::spawn_bounded(&dom, d[0] as usize, d[1] as usize, bound);
                     let cap = Cap::Actor { id, rights: rights::SEND | rights::GRANT | rights::KILL, badge: 0 };
@@ -131,7 +135,8 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let reply = env.reply.take();
         let d = env.msg.data;
         let dom = match &env.caps[0] {
-            Some(Cap::Domain(dom)) => Some(dom.clone()),
+            // Mapping anything into a domain needs the MAP right.
+            Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 => Some(dom.clone()),
             _ => None,
         };
         let va = d[0] as usize;
@@ -155,7 +160,7 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 dom.write_user(va, data).and_then(|_| ok())
             }
             (t, Some(dom)) if t == tag!("phys") => match env.caps[1] {
-                Some(Cap::Dma) => match dom.space.table.lock().translate(va) {
+                Some(Cap::Dma(_)) => match dom.space.table.lock().translate(va) {
                     Some((pa, _)) => Ok((Message::with(tag!("phys"), [pa as u64]), None)),
                     None => Err(Error::BadAddr),
                 },

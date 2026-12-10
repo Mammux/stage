@@ -26,7 +26,7 @@
 //! does the shell get `#ready`.
 
 use rt::abi::layout::ARCHIVE_BASE;
-use rt::abi::{prot, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
+use rt::abi::{prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::println;
 
 // Slots the kernel fills before `#boot`.
@@ -227,6 +227,29 @@ fn start_program(b: &mut Boot) {
     ask(b, SPAWN, &Message::new(tag!("domain")), Phase::Domain);
 }
 
+/// Badges of the SEND-only capabilities root hands to clients (design
+/// review 2, change I). The top bit is free for a server's own badges
+/// (tcpip's connections); these use bit 62 plus a client number.
+pub const CLIENT: u64 = 1 << 62;
+
+/// A badged, SEND-only copy of `slot` for a client: it can neither pass
+/// the capability on, re-badge it, nor kill the actor behind it.
+pub fn client(slot: CapSlot, n: u64) -> CapSlot {
+    rt::mint(slot, CLIENT | n, rights::SEND).unwrap_or_else(|_| {
+        fail("mint client cap");
+        NO_CAP
+    })
+}
+
+/// A copy of `slot` with only `r` (for kernel services, which ignore
+/// badges, and for domain and DMA capabilities, which have none).
+fn only(slot: CapSlot, r: u8) -> CapSlot {
+    rt::mint(slot, 0, r).unwrap_or_else(|_| {
+        fail("mint attenuated cap");
+        NO_CAP
+    })
+}
+
 fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) {
     let mut m = Message::with(tag, [data]);
     m.caps = caps;
@@ -238,15 +261,20 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) {
 /// Start the console driver and the shell and connect them.
 fn wire(b: &mut Boot) {
     let (console, shell) = (b.actors[CONSOLE], b.actors[SHELL]);
-    grant(console, tag!("start"), UART_VA, [UART_LINE, shell]);
-    grant(shell, tag!("start"), b.timebase, [console, REPORT]);
-    grant(shell, tag!("grant"), 0, [TIMER, SPAWN]);
-    grant(shell, tag!("grant"), 0, [b.domains[SHELL], NO_CAP]);
+    // Every client gets a badged SEND-only capability: it can neither copy
+    // it, re-badge it, nor kill the actor behind it. Capabilities a
+    // program passes along as arguments (domains, its own) keep GRANT.
+    // The shell holds its own domain for spawning only, so it can neither
+    // map memory nor raise its own budget.
+    grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), client(shell, 1)]);
+    grant(shell, tag!("start"), b.timebase, [client(console, 3), only(REPORT, rights::SEND)]);
+    grant(shell, tag!("grant"), 0, [only(TIMER, rights::SEND), only(SPAWN, rights::SEND)]);
+    grant(shell, tag!("grant"), 0, [only(b.domains[SHELL], rights::SPAWN | rights::GRANT), NO_CAP]);
     // `ls` and `run` go to the root actor, `trace` to the trace service.
-    grant(shell, tag!("grant"), 0, [SELF, TRACER]);
+    grant(shell, tag!("grant"), 0, [client(SELF, 4), only(TRACER, rights::SEND)]);
     if b.net {
         // `ping`, `netstat` and `netloss` go to the stack.
-        grant(shell, tag!("net"), 0, [b.actors[TCPIP], NO_CAP]);
+        grant(shell, tag!("net"), 0, [client(b.actors[TCPIP], 5), NO_CAP]);
     }
     grant(shell, tag!("ready"), b.disk as u64, [NO_CAP, NO_CAP]);
     println!("root: console driver and shell wired up");
@@ -281,7 +309,7 @@ pub fn handle(d: &Delivery) {
         );
         return start_program(b);
     }
-    if d.badge != b.expect {
+    if !d.is_reply(b.expect) {
         return;
     }
     if d.tag == tag!("error") {
@@ -331,13 +359,13 @@ pub fn handle(d: &Delivery) {
         }
         (Phase::BlkMmio, t) if t == tag!("ok") => {
             let blk = b.actors[BLK];
-            grant(blk, tag!("start"), BLK_VA, [MEMORY, b.domains[BLK]]);
-            grant(blk, tag!("grant"), 0, [DMA, BLK_LINE]);
+            grant(blk, tag!("start"), BLK_VA, [only(MEMORY, rights::SEND), only(b.domains[BLK], rights::MAP | rights::GRANT)]);
+            grant(blk, tag!("grant"), 0, [only(DMA, rights::GRANT), only(BLK_LINE, rights::SEND)]);
             ask(b, blk, &Message::new(tag!("init")), Phase::BlkInit);
         }
         (Phase::BlkInit, t) if t == tag!("ok") => {
             let mut m = Message::new(tag!("start"));
-            m.caps[0] = b.actors[BLK];
+            m.caps[0] = client(b.actors[BLK], 6);
             ask(b, b.actors[FS], &m, Phase::FsStart);
         }
         (Phase::FsStart, t) if t == tag!("ok") => {
@@ -351,9 +379,9 @@ pub fn handle(d: &Delivery) {
         (Phase::Buffer, t) if t == tag!("ok") => start_net(b),
         (Phase::NetMmio, t) if t == tag!("ok") => {
             let (net, stack) = (b.actors[NET], b.actors[TCPIP]);
-            grant(net, tag!("start"), NET_VA, [MEMORY, b.domains[NET]]);
-            grant(net, tag!("grant"), 0, [DMA, b.net_slots().1]);
-            grant(net, tag!("attach"), 0, [stack, NO_CAP]);
+            grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(b.domains[NET], rights::MAP | rights::GRANT)]);
+            grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(b.net_slots().1, rights::SEND)]);
+            grant(net, tag!("attach"), 0, [client(stack, 7), NO_CAP]);
             ask(b, net, &Message::new(tag!("init")), Phase::NetInit);
         }
         (Phase::NetInit, t) if t == tag!("ok") => {
@@ -362,17 +390,21 @@ pub fn handle(d: &Delivery) {
             // subscribed raised no interrupt: let it look once.
             grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP]);
             let mut m = Message::with(tag!("start"), [b.timebase, d.data[0]]);
-            m.caps = [net, TIMER];
+            m.caps = [client(net, 8), only(TIMER, rights::SEND)];
             if rt::send(stack, NO_CAP, &m).is_err() {
                 return fail("start stack");
             }
+            // The stack's own capability, unbadged, to mint connection
+            // capabilities from; without KILL.
             let mut m = Message::new(tag!("grant"));
-            m.caps[0] = stack;
+            m.caps[0] = only(stack, rights::SEND | rights::GRANT);
             ask(b, stack, &m, Phase::StackUp);
         }
         (Phase::StackUp, t) if t == tag!("ok") => {
             let mut m = Message::new(tag!("start"));
-            m.caps = [b.actors[TCPIP], b.actors[ECHOD]];
+            // The echo service passes its own capability to the stack as
+            // the listener, so that one keeps GRANT.
+            m.caps = [client(b.actors[TCPIP], 9), only(b.actors[ECHOD], rights::SEND | rights::GRANT)];
             ask(b, b.actors[ECHOD], &m, Phase::EchoUp);
         }
         // Wait until the echo service listens, so nothing it prints mixes

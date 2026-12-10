@@ -316,7 +316,7 @@ fn net(_state: usize, d: &Delivery) {
             }
         }
         t if t == tag!("phys") => {
-            let Some(i) = n.phys_badges.iter().position(|&x| x == d.badge && x != 0) else {
+            let Some(i) = n.phys_badges.iter().position(|&x| d.is_reply(x) && x != 0) else {
                 return;
             };
             n.phys[i] = d.data[0];
@@ -337,7 +337,7 @@ fn net(_state: usize, d: &Delivery) {
             };
             let _ = rt::send(n.init, NO_CAP, &reply);
         }
-        t if t == tag!("error") && n.phys_badges.contains(&d.badge) => {
+        t if t == tag!("error") && n.phys_badges.iter().any(|&x| d.is_reply(x)) => {
             rt::println!("net: #phys failed");
             let _ = rt::send(n.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }

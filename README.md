@@ -71,6 +71,41 @@ and `#monitor` (B) and the register ABI with `send_done` and direct handoff
 (A) in milestone 5; `#writable` (E) and kill-on-overrun in milestone 6; proxy
 actors instead of a kernel meta layer (F) in milestone 8.
 
+## Design review 2 changes
+
+The second design review ("Stage design review 2: after milestone 8")
+proposed changes G to M; the recommended ones were adopted and are being
+built one pull request at a time, in this order:
+
+| Step | Change | State |
+|------|--------|-------|
+| 1 | I: replies marked by the kernel, rights on every capability kind, attenuated boot capabilities | done |
+| 2 | H part 1: kept reply capabilities break when their holder dies | next |
+| 3 | G: kernel-memory quota per domain | |
+| 4 | J: `rt` executor, `ask`, named capabilities | |
+| 5 | H parts 2–3: domain teardown and actor reclamation | |
+| 6 | K: buffer capabilities for bulk data | |
+
+**Step 1 (change I).**
+
+* `Delivery::kind` says how a message arrived: `REQUEST` (an actor
+  capability), `REPLY` (a reply capability, including `#down`, `#writable`
+  and `#after`), `NOTIFY` or `BROKEN`. The kernel sets it, so a capability
+  minted with a pending ask's badge can no longer pass for the answer.
+  Programs match answers with `d.is_reply(badge)`; the user demo checks
+  that a forged `#now` arrives as a request.
+* GRANT is the right to copy. A capability with GRANT is copied when sent
+  and can be minted; one without GRANT can still be handed over, but it
+  moves, and it cannot be minted. Reply and MMIO capabilities always move.
+* Domain capabilities carry rights: SPAWN (`#actor`), MAP (every memory
+  request) and BANK (`#grant`, `#kill`). A banker's `#exhausted` brings a
+  BANK-only capability. DMA capabilities carry GRANT or nothing.
+* The root actor gives every client a badged SEND-only capability
+  (`boot.rs` `client`), and kernel services and devices with only what the
+  client needs (`only`). The shell holds its own domain with SPAWN only, so
+  it cannot map memory or raise its budget, and checks that it cannot mint a
+  TCP connection's badge from its capability to the stack.
+
 ## Layout
 
 ```

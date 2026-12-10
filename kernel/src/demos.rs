@@ -444,13 +444,13 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         // Milestone 7: the root actor itself and its domain, then, with a
         // disk, the DMA right and the block device's registers and line.
         let _ = t.insert(Cap::Actor { id: root, rights: abi::rights::ALL, badge: 0 });
-        let _ = t.insert(Cap::Domain(dom.clone()));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
         // Milestone 8: the trace service.
         let _ = t.insert(Cap::Actor { id: svc.trace.expect("trace service"), rights: abi::rights::ALL, badge: 0 });
         // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
         if svc.blk.is_some() || svc.net.is_some() {
-            let _ = t.insert(Cap::Dma);
+            let _ = t.insert(Cap::Dma(abi::rights::GRANT));
         }
         for (regs, line) in [svc.blk, svc.net].into_iter().flatten() {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
@@ -488,7 +488,7 @@ fn proxy_demo(cx: &mut Ctx, done: ActorId) {
         for id in [svc.spawn, reporter, demo] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
-        let _ = t.insert(Cap::Domain(dom.clone()));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
     }
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
@@ -711,7 +711,7 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     });
     {
         let mut t = root_dom.caps.lock();
-        for id in [svc.timer, reporter, blackhole, victim, echo] {
+        for id in [svc.timer, reporter, blackhole, victim, echo, root] {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
     }

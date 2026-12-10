@@ -87,6 +87,29 @@ pub mod rights {
     pub const ONCE: u8 = 1 << 2;
     pub const KILL: u8 = 1 << 3;
     pub const ALL: u8 = SEND | GRANT | KILL;
+
+    /// Rights of a domain capability (with `GRANT`, which lets it be passed
+    /// on). `SPAWN`: create actors in the domain (spawn `#actor`). `MAP`:
+    /// map memory into it (memory `#alloc`, `#load`, `#map_mmio`, `#phys`).
+    /// `BANK`: change its budget or end it (spawn `#grant`, `#kill`).
+    pub const SPAWN: u8 = 1 << 4;
+    pub const MAP: u8 = 1 << 5;
+    pub const BANK: u8 = 1 << 6;
+    pub const DOMAIN_ALL: u8 = GRANT | SPAWN | MAP | BANK;
+}
+
+/// How a message reached its receiver (`Delivery::kind`). Set by the
+/// kernel, so a sender cannot pass a request off as a reply.
+pub mod kind {
+    /// Sent through an actor capability.
+    pub const REQUEST: u32 = 0;
+    /// Sent through a reply capability: the answer to an ask, or a notice
+    /// that answers a registration (`#down`, `#writable`, `#after`).
+    pub const REPLY: u32 = 1;
+    /// Pending notification bits, as `#notify(bits)`.
+    pub const NOTIFY: u32 = 2;
+    /// A reply capability broke unused: `#broken(reason)`.
+    pub const BROKEN: u32 = 3;
 }
 
 /// Why a reply capability broke (`#broken(reason)`), or why an actor went
@@ -179,9 +202,23 @@ pub struct Delivery {
     pub reply: CapSlot,
     /// Length of the copied payload at `PAYLOAD_OFFSET` in the receive page (0 if none).
     pub buf_len: u32,
+    /// How the message arrived (a `kind` constant), set by the kernel.
+    pub kind: u32,
 }
 
 impl Delivery {
+    /// True if this is the answer (or the `#broken` notice) for the ask
+    /// whose reply badge is `badge`. Only the kernel marks a delivery as a
+    /// reply, so a badge minted by a client cannot pass for one.
+    pub fn is_reply(&self, badge: u64) -> bool {
+        (self.kind == kind::REPLY || self.kind == kind::BROKEN) && self.badge == badge
+    }
+
+    /// True for a request sent through an actor capability.
+    pub fn is_request(&self) -> bool {
+        self.kind == kind::REQUEST
+    }
+
     /// The payload copied with the message.
     ///
     /// # Safety
