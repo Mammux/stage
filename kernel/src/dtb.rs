@@ -23,6 +23,8 @@ pub struct BootInfo {
     pub test_device: Option<Region>,
     pub plic: Option<Region>,
     pub virtio: [Option<Region>; MAX_VIRTIO],
+    /// PLIC source of each virtio-mmio slot.
+    pub virtio_irq: [Option<usize>; MAX_VIRTIO],
     pub bootargs: [u8; 128],
     pub bootargs_len: usize,
 }
@@ -66,6 +68,7 @@ pub unsafe fn parse(dtb: usize) -> BootInfo {
         uart_irq: fdt.find_compatible(&["ns16550a"]).and_then(|n| n.interrupts()).and_then(|mut i| i.next()),
         plic: reg(fdt.find_compatible(&["riscv,plic0", "sifive,plic-1.0.0"])),
         virtio: [None; MAX_VIRTIO],
+        virtio_irq: [None; MAX_VIRTIO],
         bootargs: [0; 128],
         bootargs_len: 0,
     };
@@ -87,6 +90,7 @@ pub unsafe fn parse(dtb: usize) -> BootInfo {
     for node in fdt.all_nodes() {
         if n < MAX_VIRTIO && node.compatible().is_some_and(|c| c.all().any(|s| s == "virtio,mmio")) {
             info.virtio[n] = reg(Some(node));
+            info.virtio_irq[n] = node.interrupts().and_then(|mut i| i.next());
             n += 1;
         }
     }

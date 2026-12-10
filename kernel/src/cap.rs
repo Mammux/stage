@@ -34,7 +34,14 @@ pub enum Cap {
     /// in it and map memory into it.
     Domain(Arc<Domain>),
     /// One device's register range (physical base and length).
-    Mmio { base: usize, len: usize },
+    Mmio {
+        base: usize,
+        len: usize,
+    },
+    /// The right to learn physical addresses for DMA (memory `#phys`).
+    /// QEMU's virt machine has no IOMMU, so a holder can reach any memory
+    /// through its device: only trusted driver domains get it.
+    Dma,
 }
 
 impl Cap {
@@ -45,6 +52,7 @@ impl Cap {
             &Cap::Actor { id, rights: r, badge } if r & rights::GRANT != 0 => Some(Cap::Actor { id, rights: r, badge }),
             Cap::Domain(d) => Some(Cap::Domain(d.clone())),
             &Cap::Mmio { base, len } => Some(Cap::Mmio { base, len }),
+            Cap::Dma => Some(Cap::Dma),
             _ => None,
         }
     }

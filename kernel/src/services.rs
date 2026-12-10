@@ -9,7 +9,9 @@
 //! Memory: `#alloc(va, pages, prot)` maps zeroed pages into the domain of
 //! caps[0]; `#load(va)` copies the message payload there (the user-space ELF
 //! loader's way of filling segments); `#map_mmio(va)` maps the register
-//! range of the MMIO cap in caps[1]; `#sync` just replies, to tell a sender
+//! range of the MMIO cap in caps[1]; `#phys(va)` with a DMA cap in caps[1]
+//! replies with the physical address behind `va` (for virtqueues and DMA
+//! buffers); `#sync` just replies, to tell a sender
 //! that everything it sent before has been done.
 //!
 //! Banker (milestone 6): `#domain(cpu_ms, pages)` may carry a banker actor
@@ -152,6 +154,13 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let data = env.payload.as_deref().unwrap_or(&[]);
                 dom.write_user(va, data).and_then(|_| ok())
             }
+            (t, Some(dom)) if t == tag!("phys") => match env.caps[1] {
+                Some(Cap::Dma) => match dom.space.table.lock().translate(va) {
+                    Some((pa, _)) => Ok((Message::with(tag!("phys"), [pa as u64]), None)),
+                    None => Err(Error::BadAddr),
+                },
+                _ => Err(Error::BadCap),
+            },
             (t, Some(dom)) if t == tag!("map_mmio") => match env.caps[1] {
                 Some(Cap::Mmio { base, len }) if va % PAGE_SIZE == 0 => (0..len.div_ceil(PAGE_SIZE))
                     .try_for_each(|i| dom.map_phys(va + i * PAGE_SIZE, base + i * PAGE_SIZE, PTE_R | PTE_W))

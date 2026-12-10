@@ -1,0 +1,180 @@
+//! Running programs from the disk (milestone 7).
+//!
+//! The shell sends `#run` with a file name as payload and a continuation,
+//! or `#ls` with a continuation. `#ls` goes straight on to the file system
+//! actor with the shell's continuation. For `#run` the root actor:
+//!
+//! 1. asks the file system to `#open` the file;
+//! 2. reads it 2 KiB at a time with `#read(index, offset)`; the file system
+//!    passes each request on to the block driver, which answers here with
+//!    `#done` and the data, and copies it into its load buffer;
+//! 3. loads the ELF into a fresh domain like the boot loader does
+//!    (`#domain`, `#alloc` + `#load`, `#sync`, `#actor`);
+//! 4. sends the program `#start` with the console driver in caps[0] and
+//!    the shell's continuation as its continuation, so the program answers
+//!    the shell itself (`#exited`, or `#broken` if it dies first).
+//!
+//! Failures answer the shell with `#failed` and a reason as payload. One
+//! `#run` at a time; another while one is in progress fails with "busy".
+
+use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
+use rt::println;
+
+/// Where programs are read to before they are loaded: 128 KiB in the root
+/// domain, allocated at boot.
+pub const BUF_VA: u64 = 0x30_0000_0000;
+pub const BUF_PAGES: u64 = 32;
+const BUF_LEN: u64 = BUF_PAGES * 4096;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Idle,
+    Open,
+    Read,
+    Domain,
+    Synced,
+    Actor,
+}
+
+struct Run {
+    phase: Phase,
+    expect: u64,
+    cont: CapSlot,
+    index: u64,
+    size: u64,
+    offset: u64,
+    domain: CapSlot,
+    entry: u64,
+    name: [u8; 16],
+    name_len: usize,
+}
+
+static mut R: Run =
+    Run { phase: Phase::Idle, expect: 0, cont: NO_CAP, index: 0, size: 0, offset: 0, domain: NO_CAP, entry: 0, name: [0; 16], name_len: 0 };
+
+fn name(r: &Run) -> &str {
+    core::str::from_utf8(&r.name[..r.name_len]).unwrap_or("?")
+}
+
+/// Answer the shell with `#failed(reason)` and forget the request.
+fn fail(r: &mut Run, why: &str) {
+    println!("root: run {}: {}", name(r), why);
+    let _ = rt::send_buf(r.cont, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
+    if r.domain != NO_CAP {
+        let _ = rt::drop_cap(r.domain);
+        r.domain = NO_CAP;
+    }
+    r.phase = Phase::Idle;
+}
+
+fn ask(r: &mut Run, target: CapSlot, m: &Message, payload: &[u8], next: Phase) {
+    match rt::send_buf(target, REPLY_NEW, m, payload) {
+        Ok(badge) => {
+            r.expect = badge;
+            r.phase = next;
+        }
+        Err(_) => fail(r, "a service is unreachable"),
+    }
+}
+
+fn read_next(r: &mut Run, fs: CapSlot) {
+    ask(r, fs, &Message::with(tag!("read"), [r.index, r.offset]), &[], Phase::Read);
+}
+
+pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, fs: CapSlot) {
+    let r = unsafe { &mut *core::ptr::addr_of_mut!(R) };
+    match d.tag {
+        t if t == tag!("ls") => {
+            let _ = rt::send(fs, d.reply, &Message::new(tag!("list")));
+            return;
+        }
+        t if t == tag!("run") => {
+            if r.phase != Phase::Idle {
+                let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"busy");
+                return;
+            }
+            let Ok(cont) = rt::keep(d.reply) else { return };
+            let n = unsafe { d.payload() };
+            r.name_len = n.len().min(16);
+            r.name[..r.name_len].copy_from_slice(&n[..r.name_len]);
+            r.cont = cont;
+            r.domain = NO_CAP;
+            println!("root: run {}: reading it from disk", name(r));
+            let (name, len) = (r.name, r.name_len);
+            ask(r, fs, &Message::new(tag!("open")), &name[..len], Phase::Open);
+            return;
+        }
+        _ => {}
+    }
+    if r.phase == Phase::Idle || d.badge != r.expect {
+        return;
+    }
+    if d.tag == tag!("error") {
+        let why = match r.phase {
+            Phase::Open => "no such file",
+            Phase::Read => "disk read failed",
+            _ => "a service returned #error",
+        };
+        return fail(r, why);
+    }
+    match (r.phase, d.tag) {
+        (Phase::Open, t) if t == tag!("file") => {
+            (r.index, r.size, r.offset) = (d.data[0], d.data[1], 0);
+            if r.size > BUF_LEN {
+                return fail(r, "too big");
+            }
+            if r.size == 0 {
+                return fail(r, "empty file");
+            }
+            read_next(r, fs);
+        }
+        (Phase::Read, t) if t == tag!("done") => {
+            let data = unsafe { d.payload() };
+            if d.data[0] != 0 || data.is_empty() {
+                return fail(r, "disk read failed");
+            }
+            let n = (data.len() as u64).min(r.size - r.offset) as usize;
+            let buf = unsafe { core::slice::from_raw_parts_mut((BUF_VA + r.offset) as *mut u8, n) };
+            buf.copy_from_slice(&data[..n]);
+            r.offset += n as u64;
+            if r.offset < r.size {
+                return read_next(r, fs);
+            }
+            ask(r, spawn, &Message::new(tag!("domain")), &[], Phase::Domain);
+        }
+        (Phase::Domain, t) if t == tag!("domain") => {
+            let Ok(dom) = rt::keep(d.caps[0]) else {
+                return fail(r, "keep domain");
+            };
+            r.domain = dom;
+            let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, r.size as usize) };
+            match crate::boot::load(elf, dom) {
+                Ok(entry) => r.entry = entry,
+                Err(e) => return fail(r, e),
+            }
+            ask(r, memory, &Message::new(tag!("sync")), &[], Phase::Synced);
+        }
+        (Phase::Synced, t) if t == tag!("ok") => {
+            let mut m = Message::with(tag!("actor"), [r.entry, 0]);
+            m.caps[0] = r.domain;
+            ask(r, spawn, &m, &[], Phase::Actor);
+        }
+        (Phase::Actor, t) if t == tag!("actor") => {
+            let Ok(actor) = rt::keep(d.caps[0]) else {
+                return fail(r, "keep actor");
+            };
+            println!("root: run {}: {} bytes from disk, started at entry {:#x}", name(r), r.size, r.entry);
+            let mut m = Message::new(tag!("start"));
+            m.caps[0] = console;
+            // The shell's continuation goes to the program.
+            if rt::send(actor, r.cont, &m).is_err() {
+                fail(r, "start");
+            }
+            let _ = rt::drop_cap(actor);
+            let _ = rt::drop_cap(r.domain);
+            r.domain = NO_CAP;
+            r.phase = Phase::Idle;
+        }
+        _ => {}
+    }
+}
