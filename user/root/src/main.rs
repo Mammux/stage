@@ -452,7 +452,9 @@ fn producer(_state: usize, d: &'static Delivery) {
 /// `#exhausted(kind, used)` with the domain cap: grant `grant_ms` more the
 /// first `max_grants` times, then kill the domain. `#fault(kind, actor)`:
 /// pass it on. Every decision is reported to the reporter (slot 0) as
-/// `#saw(event, kind)`; event 1 = exhausted, 2 = fault, 3 = granted, 4 = killed.
+/// `#saw(event, kind, actor, word)`; event 1 = exhausted, 2 = fault,
+/// 3 = granted, 4 = killed. For an overrun `word` is how long the handler
+/// ran, in microseconds.
 static mut GRANT_MS: u64 = 0;
 static mut MAX_GRANTS: u64 = 0;
 static mut GRANTS: u64 = 0;
@@ -461,7 +463,7 @@ fn banker(_state: usize, d: &Delivery) {
     const REPORTER: CapSlot = CapSlot(0);
     const SPAWN: CapSlot = CapSlot(1);
     let saw = |event: u64, kind: u64| {
-        let _ = rt::send(REPORTER, NO_CAP, &Message::with(tag!("saw"), [event, kind, d.data[1]]));
+        let _ = rt::send(REPORTER, NO_CAP, &Message::with(tag!("saw"), [event, kind, d.data[1], d.data[2]]));
     };
     unsafe {
         match d.tag {

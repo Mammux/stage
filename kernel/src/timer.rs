@@ -8,8 +8,10 @@
 //!   is made, so the timeout can neither allocate nor fail with `Full`.
 //! * `#now`: replies `#now(time)`.
 //!
-//! The kernel's own tick (every 10 ms) is one more entry; milestone 6 uses
-//! it to detect handlers that overrun their slice.
+//! The kernel's own tick (every 10 ms) is one more entry. A user handler's
+//! slice is not an entry: while one runs, the hart's timer is programmed
+//! for whichever comes first, the queue's next deadline or the end of the
+//! slice (`Hart::slice_end`), so an overrun is caught when it happens.
 //!
 //! The queue is a binary heap rather than a hashed timer wheel: simpler,
 //! O(log n), and plenty for the number of timers a small system has.
@@ -111,7 +113,31 @@ impl TimerQueue {
 pub fn init_hart(hart: &Hart) {
     let mut q = hart.timers.lock();
     q.insert(arch::time() + tick_period(), Entry::Tick);
-    sbi::set_timer(q.next_deadline().unwrap());
+    program(hart, &q);
+}
+
+/// Program the hart's timer for its next event: the queue's first deadline
+/// or the end of the running handler's slice.
+fn program(hart: &Hart, q: &TimerQueue) {
+    let at = q.next_deadline().unwrap_or(u64::MAX).min(hart.slice_end.load(Relaxed));
+    hart.armed.store(at, Relaxed);
+    sbi::set_timer(at);
+}
+
+/// A user handler starts on this hart and must end by `end`. Costs an SBI
+/// call only when the timer is not already due earlier (usually the kernel
+/// tick is, and the slice is armed when it fires).
+pub fn start_slice(hart: &Hart, end: u64) {
+    hart.slice_end.store(end, Relaxed);
+    if end < hart.armed.load(Relaxed) {
+        program(hart, &hart.timers.lock());
+    }
+}
+
+/// The handler is over. The timer may still fire at the old slice end; that
+/// interrupt finds nothing due and reprograms.
+pub fn end_slice(hart: &Hart) {
+    hart.slice_end.store(u64::MAX, Relaxed);
 }
 
 /// Supervisor timer interrupt: fire everything that is due, then program
@@ -139,14 +165,14 @@ pub fn on_interrupt(hart: &Hart) {
         }
     }
     // Also clears the pending timer interrupt.
-    sbi::set_timer(q.next_deadline().unwrap_or(u64::MAX));
+    program(hart, &q);
 }
 
 fn schedule(hart: &Hart, deadline: u64, entry: Entry) {
     let mut q = hart.timers.lock();
     q.insert(deadline, entry);
-    if q.next_deadline() == Some(deadline) {
-        sbi::set_timer(deadline);
+    if deadline < hart.armed.load(Relaxed) {
+        program(hart, &q);
     }
 }
 

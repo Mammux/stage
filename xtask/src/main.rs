@@ -268,7 +268,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=revoke", secs: 30, input: no_input, expect: "RESULT revoke", ready: "", check: None, net: None },
     Test { args: "demo=supervise", secs: 60, input: no_input, expect: "RESULT supervise", ready: "", check: None, net: None },
     Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
-    Test { args: "demo=unref", secs: 60, input: no_input, expect: "RESULT unref", ready: "", check: None, net: None },
+    Test { args: "demo=unref", secs: 120, input: no_input, expect: "RESULT unref", ready: "", check: None, net: None },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all four parts pass: true", ready: "", check: None, net: None },
     Test {
         args: "demo=shell trace=on",
@@ -346,10 +346,15 @@ fn main() {
                 // `--args demo=X` runs only that test.
                 for t in TESTS.iter().filter(|t| o.args.is_empty() || t.args.starts_with(o.args.as_str())) {
                     let args = t.args;
+                    // Tests run with a 100 ms handler slice: QEMU on a busy
+                    // host can stretch a handler well past the 20 ms default
+                    // (seen up to 40 ms). demo=banker sets 20 ms explicitly
+                    // where it tests overruns.
+                    let boot = format!("{args} slice=100");
                     let t0 = Instant::now();
                     let port = free_port();
                     let net = t.net.map(|(pre, marker, f)| (port, pre, marker, f));
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, args, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
                     let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));

@@ -649,10 +649,12 @@ fn unref_demo(cx: &mut Ctx, done: ActorId) {
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each
 /// with user actors from the root image and a user-mode banker.
 ///
-/// 1. Overrun: a spinner loops forever in its handler. The kernel ends it
-///    after its 20 ms slice: `#down(overrun)` to a monitor, `#fault` to the
-///    banker. A ping sent to a server in another domain right after the
-///    spin still gets answered, and quickly.
+/// 1. Overrun: two spinners loop forever in their handlers, one in a domain
+///    with a 20 ms slice and one with 60 ms (both set explicitly, whatever
+///    the boot default). The kernel ends each when its slice runs out, to
+///    within a few milliseconds: `#down(overrun)` to a monitor, `#fault`
+///    with the time it ran to the banker. A ping sent to a server in
+///    another domain right after the spin still gets answered, and quickly.
 /// 2. Budget: a burner in a domain with 30 ms of CPU keeps itself busy with
 ///    short handlers. Each time the budget runs out the domain is suspended
 ///    and the banker gets `#exhausted`; it grants 30 ms twice, then kills
@@ -666,6 +668,8 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     use crate::services::budget;
     use crate::user;
     const STORM: u64 = 2000;
+    /// The two spinners' slices, in milliseconds.
+    const SLICE: [u64; 2] = [20, 60];
 
     let svc = crate::SERVICES.get().unwrap();
     let image = |d: &alloc::sync::Arc<Domain>| d.load_image(USER_IMAGE).expect("bad user image");
@@ -680,15 +684,19 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     // Part 1: spinner in S, a pong server in Q.
     let s = new_domain();
     image(&s);
-    budget(&s, 0, 0, 0, &Some(actor_cap(banker)));
+    budget(&s, 0, 0, 0, SLICE[0], &Some(actor_cap(banker)));
     let spinner = user::spawn(&s, e(5), 0);
+    let s2 = new_domain();
+    image(&s2);
+    budget(&s2, 0, 0, 0, SLICE[1], &Some(actor_cap(banker)));
+    let spinner2 = user::spawn(&s2, e(5), 0);
     let q = new_domain();
     image(&q);
     let pong = user::spawn(&q, e(4), 0);
     // Part 2: burner in B with 30 ms of CPU.
     let b = new_domain();
     image(&b);
-    budget(&b, 30, 0, 0, &Some(actor_cap(banker)));
+    budget(&b, 30, 0, 0, 0, &Some(actor_cap(banker)));
     let burner = user::spawn(&b, e(6), 0);
     let _ = b.caps.lock().insert(actor_cap(burner));
     // Part 3: consumer (bound 16) in C, producer in P.
@@ -705,7 +713,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     const QUOTA: u64 = 64 * 1024;
     let f = new_domain();
     image(&f);
-    budget(&f, 0, 0, QUOTA, &None);
+    budget(&f, 0, 0, QUOTA, 0, &None);
     let flooder = user::spawn(&f, e(11), 0);
     let z = new_domain();
     image(&z);
@@ -716,9 +724,10 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let mut phase = 0u32;
     let mut t_spin = 0u64;
     let mut pong_ms = None;
-    let mut down = [0u64; 2];
+    let mut down = [0u64; 3]; // by monitor badge: spinner, burner, spinner2
     let mut saw = [0u64; 5]; // by event: exhausted, fault, granted, killed
-    let mut fault_kind = 0;
+    let mut fault_kind = [0u64; 2];
+    let mut ran_us = [0u64; 2]; // how long each spinner ran, from #fault
     let mut ok = true;
     let ms = move |ticks: u64| ticks * 1000 / tb;
     let reporter = cx.spawn(move |cx, env| {
@@ -728,7 +737,9 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             t if t == tag!("start") => {
                 kprintln!("banker: part 1, an actor that never returns from its handler");
                 actor::monitor(spinner, ReplyCap::new(me, 1));
+                actor::monitor(spinner2, ReplyCap::new(me, 3));
                 cx.send(spinner, None, Message::new(tag!("spin"))).unwrap();
+                cx.send(spinner2, None, Message::new(tag!("spin"))).unwrap();
                 t_spin = arch::time();
                 cx.send(pong, Some(me), Message::new(tag!("ping"))).unwrap();
                 phase = 1;
@@ -738,7 +749,9 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             t if t == tag!("saw") => {
                 saw[d[0] as usize] += 1;
                 if d[0] == 2 {
-                    fault_kind = d[1];
+                    let i = (d[2] == spinner2.index as u64) as usize;
+                    fault_kind[i] = d[1];
+                    ran_us[i] = d[3];
                 }
             }
             t if t == tag!("done") && phase == 3 => {
@@ -784,13 +797,14 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             }
             _ => {}
         }
-        if phase == 1 && down[0] != 0 && pong_ms.is_some() && saw[2] > 0 {
-            let good = down[0] == abi::down::OVERRUN && fault_kind == abi::bank::OVERRUN && pong_ms.unwrap() < 200;
+        if phase == 1 && down[0] != 0 && down[2] != 0 && pong_ms.is_some() && saw[2] >= 2 {
+            let over = |i: usize| down[[0, 2][i]] == abi::down::OVERRUN && fault_kind[i] == abi::bank::OVERRUN;
+            // Ended at the slice, not a kernel tick (10 ms) later.
+            let on_time = |i: usize| ran_us[i] >= SLICE[i] * 1000 && ran_us[i] < SLICE[i] * 1000 + 5000;
+            let good = over(0) && over(1) && on_time(0) && on_time(1) && pong_ms.unwrap() < 200;
             kprintln!(
-                "RESULT banker: overrun: spinner ended with #down({}), banker got #fault({}), another domain answered a ping after {} ms: {good}",
-                if down[0] == abi::down::OVERRUN { "overrun" } else { "?" },
-                if fault_kind == abi::bank::OVERRUN { "overrun" } else { "?" },
-                pong_ms.unwrap()
+                "RESULT banker: overrun: spinners with {} and {} ms slices ended with #down(overrun) and #fault(overrun) after {} and {} us; another domain answered a ping after {} ms: {good}",
+                SLICE[0], SLICE[1], ran_us[0], ran_us[1], pong_ms.unwrap()
             );
             ok &= good;
             kprintln!("banker: part 2, a domain with 30 ms of CPU and a banker that grants twice");

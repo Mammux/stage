@@ -209,28 +209,35 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         }
     }
     let start = arch::time();
-    unsafe { (*u).deadline = start + crate::timer::ms_to_ticks(abi::bank::SLICE_MS) };
+    let deadline = start + dom.slice.load(Relaxed);
+    unsafe { (*u).deadline = deadline };
+    crate::timer::start_slice(hart, deadline);
     // SAFETY: the frame is set up; interrupts are off in S-mode.
     let verdict = unsafe { enter_user(&mut (*u).frame) };
+    crate::timer::end_slice(hart);
     // Exact CPU accounting: the handler pays for the time it ran, syscalls
     // and interrupts taken while it ran included.
     dom.charge_cpu(arch::time() - start);
     let window = unsafe { core::mem::replace(&mut (*u).window, [None, None, None]) };
     if verdict == FAULT || verdict == OVERRUN {
         let (scause, sepc, stval) = unsafe { (*u).fault };
-        let (reason, kind) = if verdict == OVERRUN {
-            kprintln!("actor {} (domain {}) overran its {} ms slice at sepc={:#x}; actor killed", cx.me.index, dom.id, abi::bank::SLICE_MS, sepc);
-            (abi::down::OVERRUN, abi::bank::OVERRUN)
+        let (reason, kind, word) = if verdict == OVERRUN {
+            let ran = crate::timer::ticks_to_us(arch::time() - start);
+            kprintln!(
+                "actor {} (domain {}) overran its {} ms slice (ran {} us) at sepc={:#x}; actor killed",
+                cx.me.index, dom.id, crate::timer::ticks_to_us(dom.slice.load(Relaxed)) / 1000, ran, sepc
+            );
+            (abi::down::OVERRUN, abi::bank::OVERRUN, ran)
         } else {
             kprintln!(
                 "user fault in actor {} (domain {}): scause={} sepc={:#x} stval={:#x}; actor killed",
                 cx.me.index, dom.id, scause, sepc, stval
             );
-            (abi::down::FAULTED, abi::bank::FAULT)
+            (abi::down::FAULTED, abi::bank::FAULT, stval as u64)
         };
         // Kill first, so an asker woken by #broken already finds it Dead.
         actor::kill(cx.me, reason);
-        dom.fault(kind, cx.me, stval as u64);
+        dom.fault(kind, cx.me, word);
         for c in window.into_iter().flatten() {
             if let Cap::Reply(r) = c {
                 r.break_with(BrokenReason::HolderDead);
@@ -259,7 +266,7 @@ extern "C" fn user_trap(frame: *mut UserFrame) -> usize {
         // run past its slice.
         let u = frame as *mut UserCtx;
         // SAFETY: this hart's context.
-        if arch::time() > unsafe { (*u).deadline } {
+        if arch::time() >= unsafe { (*u).deadline } {
             unsafe { (*u).fault = (scause, (*u).frame.sepc, 0) };
             return OVERRUN;
         }
