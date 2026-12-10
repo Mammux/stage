@@ -200,6 +200,8 @@ impl AsidAllocator {
 
 static ASIDS: Mutex<AsidAllocator> = Mutex::new(AsidAllocator::new(0));
 static ASID_BITS: AtomicUsize = AtomicUsize::new(0);
+/// Mirror of the allocator's generation, for `activate`'s lock-free fast path.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Probe the ASID width. Boot hart, before any domain exists.
 pub fn init() -> u32 {
@@ -241,10 +243,23 @@ impl AddressSpace {
     /// Switch this hart to the address space. `hart_gen` is the hart's
     /// record of the last ASID generation it flushed for.
     pub fn activate(&self, hart_gen: &AtomicU64) {
+        // Fast path: this hart already runs on this table with a current
+        // ASID (the common case for actors of one domain talking).
+        let slot = self.asid.load(Relaxed);
+        let gen = GENERATION.load(Relaxed);
+        if ASID_BITS.load(Relaxed) != 0 && slot >> 16 == gen && hart_gen.load(Relaxed) == gen {
+            let want = SATP_SV39 | (((slot & 0xffff) as usize) << 44) | (self.root >> 12);
+            let now: usize;
+            unsafe { asm!("csrr {}, satp", out(reg) now) };
+            if now == want {
+                return;
+            }
+        }
         let (slot, gen, flush_all) = {
             let mut a = ASIDS.lock();
             let slot = a.assign(self.asid.load(Relaxed));
             self.asid.store(slot, Relaxed);
+            GENERATION.store(a.generation, Relaxed);
             (slot, a.generation, a.max == 0)
         };
         let asid = (slot & 0xffff) as usize;

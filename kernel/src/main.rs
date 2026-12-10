@@ -17,6 +17,7 @@ mod irq;
 mod mem;
 mod sbi;
 mod sched;
+mod services;
 mod timer;
 mod trap;
 mod uart;
@@ -35,7 +36,14 @@ global_asm!(include_str!("user.S"));
 /// Kernel-implemented service actors created at boot.
 pub struct Services {
     pub timer: actor::ActorId,
+    /// The kernel console actor (not started when a user-mode console
+    /// driver owns the UART).
     pub console: Option<actor::ActorId>,
+    pub spawn: actor::ActorId,
+    pub memory: actor::ActorId,
+    /// The UART's IRQ line actor, and its register range.
+    pub uart_line: Option<actor::ActorId>,
+    pub uart: Option<dtb::Region>,
 }
 
 pub static SERVICES: spin::Once<Services> = spin::Once::new();
@@ -96,18 +104,26 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
 
     // Hardware actors. Interrupts are routed to the boot hart.
     let timer_actor = actor::spawn(timer::behaviour());
+    let demo = info.arg("demo").unwrap_or("all");
+    // demo=shell runs the console driver in user mode instead.
+    let kernel_console = demo != "shell";
     let mut console = None;
+    let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
         irq::init(mem::phys_to_virt(plic.base), hartid);
         let line = actor::spawn(irq::line(uirq));
-        let c = actor::spawn(uart::behaviour(mem::phys_to_virt(uart.base)));
-        actor::post(hart, c, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()])).unwrap();
-        console = Some(c);
-        kprintln!("console: uart irq {uirq} -> notification bit 0");
+        uart_line = Some(line);
+        if kernel_console {
+            let c = actor::spawn(uart::behaviour(mem::phys_to_virt(uart.base)));
+            actor::post(hart, c, abi::Message::with(abi::tag!("start"), [line.pack(), timer_actor.pack()])).unwrap();
+            console = Some(c);
+            kprintln!("console: uart irq {uirq} -> notification bit 0");
+        }
     }
-    SERVICES.call_once(|| Services { timer: timer_actor, console });
+    let spawn = actor::spawn(services::spawn_behaviour());
+    let memory = actor::spawn(services::memory_behaviour());
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart });
 
-    let demo = info.arg("demo").unwrap_or("all");
     demos::start(hart, demo, info.timebase_hz);
 
     // Start the other harts; they go straight into their scheduler loops.

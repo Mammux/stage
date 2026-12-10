@@ -13,6 +13,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicU64, Ordering::*};
 
 use abi::{rights, syscall, window, window_index, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
 use spin::Once;
@@ -27,6 +28,7 @@ use crate::{arch, kprintln, trap};
 const SP: usize = 2;
 const T0: usize = 5;
 const T1: usize = 6;
+const T2: usize = 7;
 const T3: usize = 28;
 const A0: usize = 10;
 const A1: usize = 11;
@@ -62,7 +64,13 @@ struct UserCtx {
     me: ActorId,
     /// scause/sepc/stval of the fault that ended the handler.
     fault: (usize, usize, usize),
+    /// Last value of CODE_GEN this hart synchronised its instruction cache for.
+    code_gen: u64,
 }
+
+/// Bumped whenever code may have been written into a domain; each hart
+/// runs fence.i before its next user handler if it has not seen the bump.
+pub static CODE_GEN: AtomicU64 = AtomicU64::new(0);
 
 struct PerHart(UnsafeCell<UserCtx>);
 // SAFETY: each entry is only touched by its own hart.
@@ -86,6 +94,7 @@ pub fn init(harts: usize) {
                     domain: core::ptr::null(),
                     me: ActorId { index: 0, gen: 0 },
                     fault: (0, 0, 0),
+                    code_gen: 0,
                 }))
             })
             .collect()
@@ -121,9 +130,9 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         badge: env.badge,
         caps: [slot_or_none(c0.is_some(), window(0)), slot_or_none(c1.is_some(), window(1))],
         reply: slot_or_none(reply.is_some(), window(2)),
-        buf_len: 0,
+        buf_len: env.payload.as_ref().map_or(0, |p| p.len() as u32),
     };
-    dom.write_delivery(hart.id, &d);
+    dom.write_delivery(hart.id, &d, env.payload.as_deref());
     // SAFETY: this hart's context; no reference to it outlives a statement,
     // because user_trap reaches it through the frame pointer.
     unsafe {
@@ -138,6 +147,13 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
         f.sepc = entry;
     }
     dom.space.activate(&hart.asid_gen);
+    let gen = CODE_GEN.load(Acquire);
+    unsafe {
+        if (*u).code_gen != gen {
+            (*u).code_gen = gen;
+            core::arch::asm!("fence.i");
+        }
+    }
     // SAFETY: the frame is set up; interrupts are off in S-mode.
     let verdict = unsafe { enter_user(&mut (*u).frame) };
     let window = unsafe { core::mem::replace(&mut (*u).window, [None, None, None]) };
@@ -148,7 +164,7 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
             cx.me.index, dom.id, scause, sepc, stval
         );
         // Kill first, so an asker woken by #broken already finds it Dead.
-        actor::kill(cx.me);
+        actor::kill(cx.me, abi::down::FAULTED);
         for c in window.into_iter().flatten() {
             if let Cap::Reply(r) = c {
                 r.break_with(BrokenReason::HolderDead);
@@ -252,14 +268,22 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
         caps: [NO_CAP; 2],
     };
     let cap_slots = [CapSlot(r[T1] as u32), CapSlot((r[T1] >> 32) as u32)];
-    if r[T3] != 0 {
-        return Err(Error::BadAddr); // buffers arrive with milestone 5c
-    }
+    // A payload is copied now, so the sender may reuse its buffer at once.
+    let payload = match r[T3] {
+        0 => None,
+        n if n > abi::PAYLOAD_MAX => return Err(Error::BadAddr),
+        n => {
+            let mut b = alloc::vec![0u8; n].into_boxed_slice();
+            dom.read_user(r[T2], &mut b)?;
+            Some(b)
+        }
+    };
 
     let dest = u
         .with(dom, target, |c| match *c {
             Cap::Actor { id, rights: rt, badge } => require(rt, rights::SEND).map(|_| Dest::Actor(id, badge)),
             Cap::Reply(_) => Ok(Dest::Reply),
+            _ => Err(Error::BadCap),
         })
         .ok_or(Error::BadCap)??;
     // Slots whose capability moves (reply capabilities) must be distinct.
@@ -322,11 +346,11 @@ fn sys_send(u: &mut UserCtx, hart: &Hart, dom: &Domain, r: &[usize; 32]) -> Resu
     match dest {
         Dest::Reply => {
             let Some(Cap::Reply(rc)) = u.take(dom, target) else { unreachable!("checked above") };
-            rc.send_with(msg, caps, reply);
+            rc.send_with(msg, caps, reply, payload);
             Ok(badge_out)
         }
         Dest::Actor(id, badge) => {
-            let env = Envelope { msg, badge, caps, reply, trace_seq: hart.next_seq() };
+            let env = Envelope { msg, badge, caps, reply, payload, trace_seq: hart.next_seq() };
             match actor::send(hart, id, env) {
                 Ok(()) => Ok(badge_out),
                 Err((e, mut env)) => {
@@ -373,7 +397,7 @@ fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> 
                     Ok(Cap::Actor { id, rights: want, badge: if badge != 0 { badge } else { old } })
                 }
             }
-            Cap::Reply(_) => Err(Error::BadCap),
+            _ => Err(Error::BadCap),
         })
         .ok_or(Error::BadCap)??;
     dom.caps.lock().insert(new).map_err(|_| Error::Full)

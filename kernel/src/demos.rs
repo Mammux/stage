@@ -10,8 +10,8 @@ use crate::arch;
 use crate::kprintln;
 use crate::sched::{self, Hart};
 
-/// `echo` is left out of `all` because it waits for keyboard input.
-pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user"];
+/// `echo` and `shell` are left out of `all` because they wait for keyboard input.
+pub const ALL: &[&str] = &["hello", "pingpong", "fanout", "notify", "timer", "paging", "user", "bench"];
 
 /// Start the demos named in `names` (comma separated, or "all").
 pub fn start(hart: &Hart, names: &'static str, timebase_hz: u64) {
@@ -78,6 +78,8 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
+        "shell" => shell_demo(cx, done, tb),
+        "bench" => bench_demo(cx, done, tb),
         "paging" => {
             let ok = paging_demo(cx);
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -115,7 +117,7 @@ fn pingpong(cx: &mut Ctx, done: ActorId, tb: u64) {
                     kprintln!("RESULT pingpong: {MESSAGES} messages in {ms} ms, {rate} msg/s");
                     cx.send(done, None, Message::with(tag!("done"), [1])).unwrap();
                     cx.stop();
-                    actor::kill(pong);
+                    actor::kill(pong, abi::down::STOPPED);
                 }
             }
             _ => {}
@@ -392,6 +394,110 @@ fn echo(cx: &mut Ctx, done: ActorId) {
 /// The user image built from ../user by build.rs.
 static USER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/root.img"));
 
+#[repr(C, align(4096))]
+struct PageAligned<T: ?Sized>(T);
+
+/// The initial archive (console driver and shell ELF files), page aligned
+/// so its pages can be mapped into the root domain as they are.
+static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("OUT_DIR"), "/archive.img")));
+
+/// Milestone 5c: boot a user-mode system. The root actor gets the initial
+/// archive (mapped read-only at `ARCHIVE_BASE`) and capabilities to the
+/// timer, a reporter, the spawn and memory actors, the UART's IRQ line and
+/// the UART's register range. Its ELF loader starts the console driver and
+/// the shell in domains of their own; the shell reports `#done` on `exit`.
+fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::mem::{paging::PTE_R, virt_to_phys, PAGE_SIZE};
+    use crate::user;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let (Some(line), Some(uart)) = (svc.uart_line, svc.uart) else {
+        kprintln!("shell: no UART");
+        cx.send(done, None, Message::with(tag!("done"), [0])).unwrap();
+        return;
+    };
+    let dom = Domain::new().expect("out of memory");
+    let h = dom.load_image(USER_IMAGE).expect("bad user image");
+    let archive = &ARCHIVE.0;
+    let base = virt_to_phys(archive.as_ptr() as usize);
+    for i in 0..archive.len().div_ceil(PAGE_SIZE) {
+        dom.map_phys(abi::layout::ARCHIVE_BASE + i * PAGE_SIZE, base + i * PAGE_SIZE, PTE_R).expect("map archive");
+    }
+    let root = user::spawn(&dom, h.entries[0] as usize, h.states[0] as usize);
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("done") {
+            let ok = env.msg.data[0] == 1;
+            kprintln!("RESULT shell: user-mode shell ran {} command(s), crash isolated and reported: {}", env.msg.data[1], ok);
+            cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+        }
+    });
+    {
+        let mut t = dom.caps.lock();
+        for id in [svc.timer, reporter, svc.spawn, svc.memory, line] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+        let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
+    }
+    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb])).unwrap();
+}
+
+/// Milestone 5d: ask round trips between user actors, in one domain and
+/// across two. A client in domain A asks a server `ROUNDS` times, one ask
+/// at a time (`send_done` with `REPLY_NEW`; the server answers with
+/// `send_done` to the reply capability): first a server in its own domain,
+/// then one in domain B. The kernel times each run.
+fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::Cap;
+    use crate::domain::Domain;
+    use crate::user;
+    const ROUNDS: u64 = 20_000;
+
+    let a = Domain::new().expect("out of memory");
+    let h = a.load_image(USER_IMAGE).expect("bad user image");
+    let b = Domain::new().expect("out of memory");
+    b.load_image(USER_IMAGE).expect("bad user image");
+    let client = user::spawn(&a, h.entries[3] as usize, 0);
+    let local = user::spawn(&a, h.entries[4] as usize, 0);
+    let remote = user::spawn(&b, h.entries[4] as usize, 0);
+
+    let mut phase = 0;
+    let mut t0 = 0;
+    let mut us = [0u64; 2];
+    let reporter = cx.spawn(move |cx, env| {
+        if env.msg.tag == tag!("start") || env.msg.tag == tag!("done") {
+            let now = arch::time();
+            if phase > 0 {
+                us[phase - 1] = (now - t0) * 1_000_000 / tb;
+            }
+            if phase < 2 {
+                phase += 1;
+                t0 = arch::time();
+                // Slot 1: the in-domain server; slot 2: the other domain's.
+                cx.send(client, None, Message::with(tag!("start"), [ROUNDS, phase as u64])).unwrap();
+            } else {
+                let per = |u: u64| u as f64 / ROUNDS as f64;
+                kprintln!(
+                    "RESULT bench: ask round trip in one domain {:.2} us, across domains {:.2} us ({} rounds each, {} ASID bits)",
+                    per(us[0]),
+                    per(us[1]),
+                    ROUNDS,
+                    crate::mem::paging::asid_bits()
+                );
+                cx.send(done, None, Message::with(tag!("done"), [1])).unwrap();
+            }
+        }
+    });
+    {
+        let mut t = a.caps.lock();
+        for id in [reporter, local, remote] {
+            let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
+        }
+    }
+    cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
+}
+
 /// Milestone 5b: user mode, capabilities and `#broken`. Loads the user
 /// image into two domains: the root actor and an echo server in one, a
 /// victim in the other. The root actor gets capabilities to the timer, a
@@ -440,7 +546,7 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
         if env.msg.tag == tag!("start") {
             let me = cx.me;
             cx.send(server, Some(me), Message::new(tag!("ask"))).unwrap();
-            actor::kill(server);
+            actor::kill(server, abi::down::STOPPED);
         } else if env.msg.tag == tag!("broken") {
             let reason = abi::BrokenReason::from_u64(env.msg.data[0]);
             let ok = matches!(reason, Some(abi::BrokenReason::Undeliverable | abi::BrokenReason::Dropped));

@@ -17,7 +17,7 @@ were adopted. This repository follows the milestones in order.
 | 2 | Kernel actors on one hart: mailbox, envelope pools, FIFO run queue with LIFO slot, ping-pong of 1,000,000 messages | done |
 | 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote envelope free lists, Idle/Queued/Running protocol | done |
 | 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
-| 5 | User mode and capabilities (in progress; 5a paging and 5b user mode, syscalls and capabilities done): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
+| 5 | User mode and capabilities (5a paging, 5b user mode and capabilities, 5c spawn/memory actors, ELF loader and shell, 5d round-trip benchmark): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | |
 | 7 | virtio-blk and a read-only file system | |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
@@ -32,6 +32,8 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
+| bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
+| shell, typed `help`, `echo`, `time`, `crash`, `exit` into a user-mode shell behind a user-mode console driver | crash isolated, `#broken` and `#down` reported | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
@@ -81,6 +83,7 @@ kernel/     the S-mode kernel binary
   src/domain.rs   domains: address space, cap table, receive pages, handler stacks, image loading
   src/user.rs     user actors, U-mode entry, the seven system calls
   src/user.S      enter_user and the U-mode trap path
+  src/services.rs the spawn and memory actors
   src/sched.rs    per-hart run queues, stealing, idle/wake
   src/trap.S      trap vector (S-mode traps; U-mode traps go to user.S)
   src/trap.rs     trap dispatch: IPI, timer, external interrupt
@@ -88,10 +91,14 @@ kernel/     the S-mode kernel binary
   src/irq.rs      PLIC claim/complete/disable, IRQ line actors (#subscribe, #ack, #mask, #unmask)
   src/uart.rs     console driver actor for the NS16550A
   src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, paging, user, echo)
-  build.rs        builds ../user and embeds it as a flat image
+  build.rs        builds ../user: the root actor as a flat image, the other programs
+                  as ELF files in the initial archive
 user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!
-  root/           the first image: root actor, echo server, victim
+  root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
+  console/        user-mode NS16550A console driver
+  shell/          the shell
+  prog.ld         link script for programs the loader starts
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
 ```
 
@@ -115,8 +122,9 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=echo`, a comma-separated list,
-or `demo=all` (the default; everything except `echo`, which waits for typing).
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=shell`, `demo=echo`,
+a comma-separated list, or `demo=all` (the default; everything except `shell` and `echo`,
+which wait for typing). Try `cargo xtask run --args demo=shell`.
 Try `cargo xtask run --args demo=echo` and type; `q` ends it.
 
 `cargo xtask test` types into the console for `demo=echo` once the kernel prints
@@ -157,8 +165,54 @@ that it is ready, and every run fails if the trap handler ever allocated.
   `HolderDead` (the holder faulted while holding it), `Undeliverable` (the
   request was still queued when the receiver died). A fault kills only the
   faulting actor; its queued requests break, its domain stays.
-* Not yet: buffers in `t2`/`t3` (return `BadAddr`), `#monitor`/`#down`,
-  spawn and memory actors, per-segment permissions; these come in 5c.
+
+## Round trips and direct handoff (milestone 5d)
+
+`demo=bench` measures an ask round trip between user actors: the client
+sends `#ping` with `REPLY_NEW` in a `send_done`, and the server answers with
+`send_done` on the reply capability. That is two user handlers, two
+syscalls and two deliveries per round trip. On QEMU (TCG) the results are
+about 6–9 µs within one domain and 18–27 µs across two. For comparison,
+kernel actors in `pingpong` take about 2–4 µs.
+
+The design review asked for direct handoff on `send_done` only if a
+benchmark justified it. A handoff variant ran the actor woken by the tail
+send straight away, skipping the scheduler loop, the interrupt window and
+the queue. Across five runs each at `-smp 1` and `-smp 4` it was within
+the noise of the normal path, because the LIFO slot already runs the woken
+actor next on the same hart. So `send_done` stays send-then-done, and there
+is no separate handoff path.
+
+The cross-domain gap comes from switching `satp`. QEMU flushes its software
+TLB whenever `satp` changes, even with ASIDs, so the gap should be smaller
+on hardware. Switching between actors of one domain no longer touches
+`satp` or the global ASID lock: `AddressSpace::activate` returns early when
+the hart already runs that table with a current ASID.
+
+## Booting a user-mode system (milestone 5c)
+
+* **Payloads**: `send` with `t2`/`t3` copies up to 2 KiB into the envelope;
+  the receiver finds it at `PAYLOAD_OFFSET` in its receive page
+  (`Delivery::payload`).
+* **The spawn actor**: `#domain` (replies with a domain capability),
+  `#actor(entry, state)` with a domain cap (replies with an actor cap with
+  SEND, GRANT and KILL), `#stop` (needs KILL), and `#monitor`: the
+  continuation gets `#down(stopped|faulted)` when the actor dies, at once if
+  it already has.
+* **The memory actor**: `#alloc(va, pages, prot)`, `#load(va)` + payload,
+  `#map_mmio(va)` with a domain cap and an MMIO region cap, and `#sync`.
+* **Boot** (`demo=shell`): the kernel loads the root actor's flat image, maps
+  the initial archive read-only at `ARCHIVE_BASE`, gives the root actor
+  capabilities to the timer, spawn and memory actors, the UART's IRQ line
+  and register range, and sends `#boot`. The root actor's ELF loader
+  (`user/root/src/boot.rs`) creates a domain per program, `#alloc`s and
+  `#load`s its segments, and spawns it; then it maps the UART into the
+  console driver's domain and wires driver and shell together. The kernel
+  console actor is not started in this mode.
+* **The shell** reads `#byte`s from the user-mode console driver and writes
+  through it. `crash` spawns a helper in the shell's domain, monitors it and
+  asks it to fault: the shell gets `#broken(HolderDead)` and
+  `#down(faulted)` and keeps running.
 
 ## Paging (milestone 5a)
 
@@ -223,11 +277,13 @@ that it is ready, and every run fails if the trap handler ever allocated.
 
 * Kernel actors are closures in S-mode, addressed by `ActorId`; only user
   actors go through capabilities.
-* The user image is one RWX region, the kernel always runs with the
-  domain's table of the last user handler loaded, and domains are never
-  destroyed (5c).
-* `send_done` is `send` followed by `done`; direct handoff is decided by the
-  5d benchmark.
+* The root actor's flat image is one RWX region; programs it loads get
+  per-segment permissions. The loader fills segments with `#load` payloads
+  rather than shared buffer capabilities (buffers and `#share` come with
+  the virtio driver, which needs them for DMA).
+* The kernel keeps the page table of the last user handler loaded, and
+  domains are never destroyed.
+* `send_done` is `send` followed by `done` (see the 5d benchmark).
 * The kernel and direct map use 1 GiB pages from the boot table, so the per-hart
   kernel stacks have no guard pages yet.
 * Kernel actors take interrupts only between actors (see above); user

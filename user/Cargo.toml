@@ -3,7 +3,7 @@
 # them) by the kernel's build script, which embeds the result.
 [workspace]
 resolver = "2"
-members = ["rt", "root"]
+members = ["rt", "root", "console", "shell"]
 
 [workspace.package]
 edition = "2021"
@@ -15,3 +15,4 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 opt-level = "s"
+strip = true
