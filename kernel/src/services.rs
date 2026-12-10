@@ -54,7 +54,7 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let res = match env.msg.tag {
             t if t == tag!("domain") => match Domain::new() {
                 Ok(dom) => {
-                    budget(&dom, d[0], d[1], d[2], &env.caps[0]);
+                    budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
                     Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
                 }
                 Err(_) => Err(Error::Full),
@@ -107,8 +107,12 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
 /// Set a new domain's budgets: `cpu_ms` of CPU time and `pages` pages (0
 /// means unlimited) and `kmem` bytes of kernel memory in flight (0 means
 /// the default, `abi::bank::DEFAULT_KMEM`), with `banker` (an actor
-/// capability) told when any runs out.
-pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, banker: &Option<Cap>) {
+/// capability) told when any runs out; and a handler slice of `slice_ms`
+/// (0 means the boot default).
+pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, slice_ms: u64, banker: &Option<Cap>) {
+    if slice_ms != 0 {
+        dom.set_slice(slice_ms);
+    }
     if kmem != 0 {
         dom.kmem_left.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
     }

@@ -115,6 +115,11 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     }
     let virtio = info.virtio.iter().flatten().count();
     kprintln!("virtio: {virtio} mmio slot(s); bootargs: \"{}\"", info.bootargs());
+    if let Some(ms) = info.arg("slice").and_then(|v| v.parse::<u64>().ok()) {
+        let ms = ms.clamp(abi::bank::SLICE_MIN_MS, abi::bank::SLICE_MAX_MS);
+        domain::DEFAULT_SLICE_MS.store(ms, core::sync::atomic::Ordering::Relaxed);
+    }
+    kprintln!("slice:  {} ms per user handler", domain::DEFAULT_SLICE_MS.load(core::sync::atomic::Ordering::Relaxed));
 
     // Self-check of the frame allocator before anything depends on it.
     let a = mem::frame::alloc().expect("no frames");

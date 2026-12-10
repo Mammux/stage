@@ -41,7 +41,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | timer, five `#after` timeouts and an `#alarm` | in order, < 2 ms late, never early | same |
 | paging, two address spaces at one VA, unmap, ASID rollover | pass | pass |
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
-| banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
+| banker, endless handlers with 20 and 60 ms slices, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after 20.1 and 60.1 ms; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains, ~5–6 µs more through a caretaker | same |
 | shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash blk`, `ls`, `run hello`, `crash fs`, `ls`, `run hello`, `names`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `crash blk` and `crash fs` the supervisor restarts the service in a fresh domain and `ls` and `run hello` work without a reboot; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
 | revoke, caretakers in front of two servers in one domain | 12 of 12 checks: forwarding, clients cannot revoke, `#ok` once the caretaker is dead, `#down(stopped)`, nothing reaches the server afterwards, `Dead` after, the other caretaker unaffected, a request in flight still answered | same |
@@ -258,7 +258,7 @@ On Ubuntu: `apt install qemu-system-misc opensbi gdb-multiarch`.
 ```sh
 cargo run                         # boot all demos on 4 harts (the runner is QEMU)
 cargo xtask run --smp 2 --args "demo=fanout"
-cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code
+cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code (boots with slice=100)
 cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
 cargo xtask trace                 # trace `run hello` in the shell: target/trace*.dot, target/trace.json
@@ -663,12 +663,27 @@ run: the program exited with code 0
   difference between its start and its end. Syscalls and the interrupts
   taken while it ran are included, so finishing just before a tick avoids
   nothing.
-* **Overrun**: a handler has a 20 ms slice (`abi::bank::SLICE_MS`). The
-  10 ms kernel tick traps into the kernel even while a handler runs in
-  U-mode. If the deadline has passed, the handler is ended and the actor
-  killed. Monitors get `#down(overrun)`, the banker gets `#fault(overrun)`,
-  and reply capabilities the actor held break. An endless loop costs its
-  hart 20–30 ms, no more.
+* **Overrun**: a handler has a slice, 20 ms by default
+  (`abi::bank::SLICE_MS`). The boot argument `slice=N` changes the default
+  for every domain, and `#domain` sets one domain's slice in data word 3
+  (0 means the default; clamped to 1–1000 ms). While a handler runs, the
+  hart's timer is programmed for whichever comes first, the next timer
+  queue entry or the end of the slice, so the timer interrupt arrives on
+  time even in U-mode; usually the kernel tick is due first and arms the
+  slice when it fires, so starting a handler rarely costs an SBI call.
+  Past the deadline the handler is ended and the actor killed. Monitors get
+  `#down(overrun)`, the banker gets `#fault(overrun, actor, ran_us)` with
+  how long it ran, and reply capabilities the actor held break. An endless
+  loop costs its hart its slice and a fraction of a millisecond more
+  (20.1 ms measured).
+* **Choosing a slice**: the slice bounds how long one stuck handler holds a
+  hart, and so how late everything queued behind it on that hart can be.
+  Shorten it for a domain sharing harts with latency-sensitive actors;
+  lengthen it for one that does long computations in one handler, or when
+  the hart itself is slow or stolen from (QEMU under load stretched
+  handlers to 40 ms). `cargo xtask test` boots with `slice=100` for that
+  reason; `demo=banker` sets 20 ms and 60 ms on its spinners' domains
+  explicitly and checks both end on time.
 * **Budgets and the banker**: a domain can have a CPU budget, a page
   budget (charged by the memory actor's `#alloc`) and a banker actor,
   through spawn `#domain(cpu_ms, pages)` with the banker cap. When the CPU
