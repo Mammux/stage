@@ -19,7 +19,7 @@ were adopted. This repository follows the milestones in order.
 | 4 | Traps, timer and notifications: trap vector, PLIC claim with disable and `#ack`, `#alarm` and `#after`, console actor | done |
 | 5 | User mode and capabilities (5a paging, 5b user mode and capabilities, 5c spawn/memory actors, ELF loader and shell, 5d round-trip benchmark): Sv39 domains, ASID probing and recycling, seven syscalls with messages in registers, receive windows and `keep`, reply caps with reserved envelopes, `#broken` and `#monitor`, `send_done` with direct handoff, MMIO mapping, flat-binary root actor | done |
 | 6 | Banker and overrun: exact CPU charging, `#exhausted`, killing overrunning handlers, `WANT_WRITABLE` / `#writable` | done |
-| 7 | virtio-blk and a read-only file system | |
+| 7 | virtio-blk and a read-only file system: user-mode block driver with DMA via `#phys`, file system actor over a flat archive on disk, `ls` and `run` in the shell | done |
 | 8 | Interposition and tracing: monitor, intention and scheduler proxies in `rt`, trace rings | |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
@@ -34,7 +34,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server | all checks pass, victim killed, root unharmed | same |
 | banker, an endless handler, a domain out of CPU, a 2,000-message storm at a mailbox of 16 | ended after its slice; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable` | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains | same |
-| shell, typed `help`, `echo`, `time`, `crash`, `exit` into a user-mode shell behind a user-mode console driver | crash isolated, `#broken` and `#down` reported | same |
+| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `crash`, `exit` into a user-mode shell behind a user-mode console driver | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; crash isolated, `#broken` and `#down` reported | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
@@ -93,12 +93,15 @@ kernel/     the S-mode kernel binary
   src/uart.rs     console driver actor for the NS16550A
   src/demos.rs    milestone demos (hello, pingpong, fanout, notify, timer, paging, user, echo)
   build.rs        builds ../user: the root actor as a flat image, the other programs
-                  as ELF files in the initial archive
+                  as ELF files in the initial archive, and target/disk.img
 user/       user-mode crates, a separate workspace built for riscv64imac
   rt/             system calls, handler entry!, println!
   root/           the root actor (5b checks; boot.rs: the ELF loader), echo server, victim
   console/        user-mode NS16550A console driver
   shell/          the shell
+  blk/            user-mode virtio-blk driver (milestone 7)
+  fs/             read-only file system actor over the disk archive
+  hello/          a program that lives on the disk image
   prog.ld         link script for programs the loader starts
 xtask/      host helper: build, run QEMU, run demos as tests, attach GDB
 ```
@@ -117,13 +120,14 @@ On Ubuntu: `apt install qemu-system-misc opensbi gdb-multiarch`.
 cargo run                         # boot all demos on 4 harts (the runner is QEMU)
 cargo xtask run --smp 2 --args "demo=fanout"
 cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code
+cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
 cargo test-host                   # host unit tests for abi and lockfree
 RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release   # loom
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=shell`, `demo=echo`,
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=shell` (with `ls` and `run hello`), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
 Try `cargo xtask run --args demo=echo` and type; `q` ends it.
@@ -166,6 +170,61 @@ that it is ready, and every run fails if the trap handler ever allocated.
   `HolderDead` (the holder faulted while holding it), `Undeliverable` (the
   request was still queued when the receiver died). A fault kills only the
   faulting actor; its queued requests break, its domain stays.
+
+## Disk and file system (milestone 7)
+
+The shell can list the disk and start a program from it:
+
+```
+stage> ls
+  hello 13512
+  readme 66
+2 file(s)
+stage> run hello
+hello: I was loaded from the disk image. The first primes: 2 3 5 7 11 13 17 19 23 29
+run: the program exited with code 0
+```
+
+* **Disk image**: the kernel build writes `target/disk.img`, a `STAGEARC`
+  archive (the initial archive's format) with every file on a 512-byte
+  sector. `cargo xtask` and `cargo run` attach it read-only as a modern
+  (virtio 1.0) virtio-mmio block device. The kernel finds the device by
+  probing the virtio-mmio slots for device ID 2 and spawns an IRQ line actor
+  for its interrupt.
+* **DMA**: a new `Dma` capability lets its holder ask the memory actor for
+  `#phys(va)`, the physical address behind a page of a domain. Only the root
+  actor gets it and it hands it to the block driver alone: QEMU's virt
+  machine has no IOMMU, so a DMA-capable driver can reach any memory.
+* **Block driver** (`user/blk`, its own domain): `#alloc`s three pages
+  (queue, request headers, data buffers), learns their physical addresses
+  with `#phys`, negotiates `VIRTIO_F_VERSION_1`, sets up queue 0 and binds its
+  IRQ line to notification bit 0. `#read(sector, count)` keeps the caller's
+  continuation, notes descriptor chain to request, notifies the device and
+  returns. On `#notify` it walks the used ring and answers each continuation
+  with `#done(status, sector)` and up to 2 KiB of data as payload, then
+  `#ack`s the line. Four requests can be in flight.
+* **File system** (`user/fs`, its own domain): reads the archive directory
+  at start; `#open(name)` answers `#file(index, size)`, `#list` a listing.
+  `#read(index, offset)` is turned into a block read and the caller's
+  continuation is passed along, so the driver answers the caller directly:
+  the file system keeps no state per read.
+* **Running a program**: the shell sends the root actor `#run` with the
+  name. The root actor reads the file 2 KiB at a time into a buffer in its
+  own domain, loads the ELF into a fresh domain with the same code that boots
+  the console and shell, and sends the program `#start` with the console
+  driver and, as its continuation, the shell's. The program answers the
+  shell itself with `#exited(code)`, or the shell gets `#broken` if it dies.
+* Fixes found on the way: a page fault on a page another hart has just
+  mapped (a buffer `#alloc`ed into a running domain) is retried after
+  flushing that address; PLIC enable bits are kept in a shadow word, so line
+  actors on different harts no longer lose each other's updates; and after
+  enabling a source the kernel rewrites the PLIC threshold, because QEMU's
+  PLIC does not notice an enable change and a device that finished before
+  its driver subscribed would never interrupt. The shell now queues typed-
+  ahead input until the running command finishes and sends its output as one
+  `#write` per handler, waiting for `#writable` if the console is full.
+* Not done: writing to the disk, `#share`d buffers (data is copied through
+  payloads), and more than one disk.
 
 ## Banker, overrun and flow control (milestone 6)
 
@@ -311,8 +370,8 @@ the hart already runs that table with a current ASID.
   actors go through capabilities.
 * The root actor's flat image is one RWX region; programs it loads get
   per-segment permissions. The loader fills segments with `#load` payloads
-  rather than shared buffer capabilities (buffers and `#share` come with
-  the virtio driver, which needs them for DMA).
+  rather than shared buffer capabilities, and disk data reaches its reader
+  as message payloads copied out of the driver's DMA buffers.
 * The kernel keeps the page table of the last user handler loaded, and
   domains are never destroyed.
 * `send_done` is `send` followed by `done` (see the 5d benchmark).

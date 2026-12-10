@@ -10,6 +10,7 @@ use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Messa
 use rt::println;
 
 mod boot;
+mod run;
 
 // The image header the kernel reads: handler entries by role, then state
 // pointers, then the end of the image's memory.

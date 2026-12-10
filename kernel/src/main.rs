@@ -44,6 +44,19 @@ pub struct Services {
     /// The UART's IRQ line actor, and its register range.
     pub uart_line: Option<actor::ActorId>,
     pub uart: Option<dtb::Region>,
+    /// The first virtio block device: its register range and IRQ line
+    /// actor (milestone 7).
+    pub blk: Option<(dtb::Region, actor::ActorId)>,
+}
+
+/// Find the first virtio-mmio slot with a block device behind it (magic
+/// "virt", device ID 2). Empty slots report device ID 0.
+fn find_blk(info: &dtb::BootInfo) -> Option<(dtb::Region, usize)> {
+    info.virtio.iter().zip(info.virtio_irq.iter()).find_map(|(r, irq)| {
+        let (r, irq) = ((*r)?, (*irq)?);
+        let regs = mem::phys_to_virt(r.base);
+        (arch::read32(regs) == 0x7472_6976 && arch::read32(regs + 8) == 2).then_some((r, irq))
+    })
 }
 
 pub static SERVICES: spin::Once<Services> = spin::Once::new();
@@ -120,9 +133,14 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
             kprintln!("console: uart irq {uirq} -> notification bit 0");
         }
     }
+    let mut blk = None;
+    if let (Some(_), Some((r, irq))) = (info.plic, find_blk(&info)) {
+        kprintln!("virtio: block device @ {:#x}, irq {irq}", r.base);
+        blk = Some((r, actor::spawn(irq::line(irq))));
+    }
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk });
 
     demos::start(hart, demo, info.timebase_hz);
 

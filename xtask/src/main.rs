@@ -56,7 +56,12 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str) -> Command {
     c.args(["-machine", "virt", "-m", "128M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
-        .arg(kernel);
+        .arg(kernel)
+        // Milestone 7: the disk image the kernel build writes, as a modern
+        // (virtio 1.0) virtio-mmio block device.
+        .args(["-global", "virtio-mmio.force-legacy=false", "-drive"])
+        .arg(format!("file={},if=none,format=raw,id=hd0,readonly=on", root().join("target/disk.img").display()))
+        .args(["-device", "virtio-blk-device,drive=hd0"]);
     if !args.is_empty() {
         c.args(["-append", args]);
     }
@@ -68,7 +73,8 @@ struct Test {
     secs: u64,
     /// Bytes typed into the console (QEMU's stdin).
     input: fn() -> Vec<u8>,
-    /// Text that must appear in the output besides PASS.
+    /// Texts, separated by `|`, that must all appear in the output besides
+    /// PASS.
     expect: &'static str,
     /// Output that means the kernel is ready for `input`.
     ready: &'static str,
@@ -87,7 +93,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\recho still responsive\rcrash\rexit\r".to_vec()
+    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\recho still responsive\rcrash\rexit\r".to_vec()
 }
 
 const TESTS: &[Test] = &[
@@ -100,7 +106,13 @@ const TESTS: &[Test] = &[
     Test { args: "demo=user", secs: 30, input: no_input, expect: "RESULT user", ready: "" },
     Test { args: "demo=bench", secs: 120, input: no_input, expect: "RESULT bench", ready: "" },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all three parts pass: true", ready: "" },
-    Test { args: "demo=shell", secs: 60, input: shell_input, expect: "still responsive", ready: "stage> " },
+    Test {
+        args: "demo=shell",
+        secs: 60,
+        input: shell_input,
+        expect: "still responsive|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
+        ready: "stage> ",
+    },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q" },
 ];
 
@@ -135,16 +147,13 @@ fn main() {
             let k = build_kernel(o.release);
             let mut failed = 0;
             for smp in [1, 4] {
-                for t in TESTS {
+                // `--args demo=X` runs only that test.
+                for t in TESTS.iter().filter(|t| o.args.is_empty() || t.args == o.args) {
                     let args = t.args;
                     let t0 = Instant::now();
                     let (ok, out) = run_with_timeout(qemu(&k, smp, args), Duration::from_secs(t.secs), &(t.input)(), t.ready);
-                    let pass = ok && out.contains("PASS") && out.contains(t.expect);
-                    println!(
-                        "{} {args:<16} -smp {smp}  ({:.1}s)",
-                        if pass { "ok  " } else { "FAIL" },
-                        t0.elapsed().as_secs_f64()
-                    );
+                    let pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
+                    println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
                     for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic")) {
                         println!("       {line}");
                     }
@@ -181,24 +190,21 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
         .spawn()
         .expect("run qemu");
     let out = Arc::new(Mutex::new(Vec::<u8>::new()));
-    let readers: Vec<_> = [
-        Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-        Box::new(child.stderr.take().unwrap()),
-    ]
-    .into_iter()
-    .map(|mut r| {
-        let out = out.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = r.read(&mut buf) {
-                if n == 0 {
-                    break;
+    let readers: Vec<_> = [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())]
+        .into_iter()
+        .map(|mut r| {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.lock().unwrap().extend_from_slice(&buf[..n]);
                 }
-                out.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
+            })
         })
-    })
-    .collect();
+        .collect();
     if let Some(mut stdin) = child.stdin.take() {
         let (input, ready, out) = (input.to_vec(), ready.as_bytes().to_vec(), out.clone());
         std::thread::spawn(move || {

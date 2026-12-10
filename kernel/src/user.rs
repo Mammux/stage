@@ -222,6 +222,9 @@ extern "C" fn user_trap(frame: *mut UserFrame) -> usize {
     }
     let u = frame as *mut UserCtx;
     if scause != ECALL_FROM_U {
+        if stale_tlb(u, scause) {
+            return RESUME;
+        }
         return fault(u, scause);
     }
     // SAFETY: this hart's context, set up by run_handler.
@@ -255,6 +258,31 @@ extern "C" fn user_trap(frame: *mut UserFrame) -> usize {
         Err(e) => u.frame.regs[A0] = e.code() as usize,
     }
     RESUME
+}
+
+/// A page fault on a page that is mapped by now, with the needed
+/// permission: the memory actor mapped it from another hart (for example a
+/// buffer `#alloc`ed into a running domain), and this hart's TLB may still
+/// hold the old invalid entry. Flush that address and retry the access.
+fn stale_tlb(u: *mut UserCtx, scause: usize) -> bool {
+    use crate::mem::paging::{PTE_R, PTE_U, PTE_W, PTE_X};
+    let need = match scause {
+        12 => PTE_X,
+        13 => PTE_R,
+        15 => PTE_W,
+        _ => return false,
+    };
+    let va = arch::stval();
+    // SAFETY: this hart's context; run_handler holds the domain.
+    let dom = unsafe { &*(*u).domain };
+    let Some((_, flags)) = dom.space.table.lock().translate(va) else {
+        return false;
+    };
+    if flags & (PTE_U | need) != PTE_U | need {
+        return false;
+    }
+    unsafe { core::arch::asm!("sfence.vma {}", in(reg) va) };
+    true
 }
 
 fn fault(u: *mut UserCtx, scause: usize) -> usize {

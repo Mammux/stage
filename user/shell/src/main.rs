@@ -2,10 +2,13 @@
 //!
 //! The root actor sends `#start(timebase_hz)` and `#grant` messages whose
 //! capabilities the shell keeps in arrival order (console, reporter, timer,
-//! spawn, its own domain), then `#ready`. Input arrives as `#byte(b)` from
+//! spawn, its own domain and, with a disk, the root actor), then `#ready`. Input arrives as `#byte(b)` from
 //! the console driver; output goes to it as `#write` with a payload.
 //!
-//! Commands: `help`, `echo <text>`, `time`, `crash`, `exit`. `crash` spawns
+//! Commands: `help`, `echo <text>`, `time`, `crash`, `spin`, `ls`,
+//! `run <program>`, `exit`. `ls` and `run` ask the root actor, which reads
+//! the disk through the file system actor; a program started by `run`
+//! answers the shell itself with `#exited(code)`. `crash` spawns
 //! a helper actor in the shell's own domain, monitors it and asks it to
 //! fault: the shell gets `#broken(HolderDead)` and `#down(faulted)` and
 //! keeps running.
@@ -21,6 +24,7 @@ const REPORT: CapSlot = CapSlot(1);
 const TIMER: CapSlot = CapSlot(2);
 const SPAWN: CapSlot = CapSlot(3);
 const DOMAIN: CapSlot = CapSlot(4);
+const ROOT: CapSlot = CapSlot(5);
 
 struct Shell {
     line: [u8; 128],
@@ -37,7 +41,21 @@ struct Shell {
     exit_pending: bool,
     spin_badge: u64,
     spin_monitor: u64,
+    caps: u32,
+    ls_badge: u64,
+    run_badge: u64,
+    flush_badge: u64,
+    prompt_badge: u64,
+    /// Set while a command waits for an answer; input typed meanwhile
+    /// queues in `ahead`.
+    busy: bool,
+    replaying: bool,
+    ahead: [u8; AHEAD],
+    ahead_head: usize,
+    ahead_tail: usize,
 }
+
+const AHEAD: usize = 512;
 
 static mut SH: Shell = Shell {
     line: [0; 128],
@@ -53,11 +71,51 @@ static mut SH: Shell = Shell {
     exit_pending: false,
     spin_badge: 0,
     spin_monitor: 0,
+    caps: 0,
+    ls_badge: 0,
+    run_badge: 0,
+    flush_badge: 0,
+    prompt_badge: 0,
+    busy: false,
+    replaying: false,
+    ahead: [0; AHEAD],
+    ahead_head: 0,
+    ahead_tail: 0,
 };
 
-fn write(bytes: &[u8]) {
-    for chunk in bytes.chunks(rt::abi::PAYLOAD_MAX) {
-        let _ = rt::send_buf(CONSOLE, NO_CAP, &Message::new(tag!("write")), chunk);
+/// Console output collects here and goes out as one `#write` per handler
+/// (or per full buffer), so echoing typed-ahead input cannot flood the
+/// console driver's mailbox. If the mailbox is full anyway, the text waits
+/// for `#writable`.
+static mut OUT: [u8; rt::abi::PAYLOAD_MAX] = [0; rt::abi::PAYLOAD_MAX];
+static mut OUT_LEN: usize = 0;
+static mut OUT_BLOCKED: bool = false;
+
+fn write(mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        let (out, len) = unsafe { (&mut *core::ptr::addr_of_mut!(OUT), &mut *core::ptr::addr_of_mut!(OUT_LEN)) };
+        let n = bytes.len().min(out.len() - *len);
+        out[*len..*len + n].copy_from_slice(&bytes[..n]);
+        *len += n;
+        bytes = &bytes[n..];
+        if *len == out.len() {
+            send_out();
+            if unsafe { OUT_BLOCKED } {
+                return; // nowhere to put the rest: drop it
+            }
+        }
+    }
+}
+
+fn send_out() {
+    let (out, len) = unsafe { (&*core::ptr::addr_of!(OUT), &mut *core::ptr::addr_of_mut!(OUT_LEN)) };
+    if *len == 0 || unsafe { OUT_BLOCKED } {
+        return;
+    }
+    match rt::send_buf_or_wait(CONSOLE, NO_CAP, &Message::new(tag!("write")), &out[..*len]) {
+        // The console's mailbox is full: keep the text until `#writable`.
+        Err(rt::abi::Error::Full) => unsafe { OUT_BLOCKED = true },
+        _ => *len = 0,
     }
 }
 
@@ -85,11 +143,36 @@ macro_rules! say {
     }};
 }
 
-fn prompt() {
+/// Show the prompt: the last command is finished. Typed-ahead input that
+/// waited for it runs once the console has written everything so far, so
+/// the output of one command never mixes with what the next one causes.
+fn prompt(sh: &mut Shell) {
     write(b"stage> ");
+    if sh.ahead_head != sh.ahead_tail {
+        sh.busy = true;
+        sh.prompt_badge = ask(CONSOLE, &Message::new(tag!("flush")));
+        return;
+    }
+    sh.busy = false;
+}
+
+/// Run the typed-ahead input, up to the next command that has to wait.
+fn replay(sh: &mut Shell) {
+    sh.busy = false;
+    if sh.replaying {
+        return; // the loop below goes on
+    }
+    sh.replaying = true;
+    while !sh.busy && sh.ahead_head != sh.ahead_tail {
+        let b = sh.ahead[sh.ahead_head % AHEAD];
+        sh.ahead_head += 1;
+        input(sh, b);
+    }
+    sh.replaying = false;
 }
 
 fn ask(target: CapSlot, m: &Message) -> u64 {
+    send_out(); // anything said before goes first
     rt::send(target, REPLY_NEW, m).unwrap_or(0)
 }
 
@@ -103,12 +186,23 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
     }
     sh.commands += 1;
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash, spin, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash, spin, ls, run <program>, exit"),
+        "ls" | "run" if sh.caps <= ROOT.0 => say!("{}: no disk", word),
+        "ls" => {
+            sh.ls_badge = ask(ROOT, &Message::new(tag!("ls")));
+            return false;
+        }
+        "run" => {
+            let name = rest.trim();
+            sh.run_badge = rt::send_buf(ROOT, REPLY_NEW, &Message::new(tag!("run")), name.as_bytes()).unwrap_or(0);
+            return false;
+        }
         "spin" => {
             let mut m = Message::with(tag!("actor"), [spinner_main as *const () as usize as u64, 0]);
             m.caps[0] = DOMAIN;
             sh.spin_badge = ask(SPAWN, &m);
             say!("spin: starting a helper that never returns from its handler");
+            return false;
         }
         "echo" => say!("{}", rest),
         "time" => {
@@ -138,8 +232,8 @@ fn run(sh: &mut Shell, cmd: &str) -> bool {
 
 fn exit(sh: &mut Shell) {
     say!("bye ({} commands)", sh.commands);
-    let ok = sh.crash_ok && sh.crash_seen == 3;
-    let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, sh.commands]));
+    // Report once the console has written everything.
+    sh.flush_badge = ask(CONSOLE, &Message::new(tag!("flush")));
 }
 
 fn crash_progress(sh: &mut Shell, bit: u8) {
@@ -149,7 +243,7 @@ fn crash_progress(sh: &mut Shell, bit: u8) {
         if sh.exit_pending {
             exit(sh);
         } else {
-            prompt();
+            prompt(sh);
         }
     }
 }
@@ -163,7 +257,9 @@ fn input(sh: &mut Shell, b: u8) {
             let mut copy = [0u8; 128];
             copy[..n].copy_from_slice(&sh.line[..n]);
             if run(sh, core::str::from_utf8(&copy[..n]).unwrap_or("")) {
-                prompt();
+                prompt(sh);
+            } else {
+                sh.busy = true;
             }
         }
         0x7f | 0x08 => {
@@ -181,7 +277,12 @@ fn input(sh: &mut Shell, b: u8) {
     }
 }
 
-fn shell(_state: usize, d: &Delivery) {
+fn shell(state: usize, d: &Delivery) {
+    handle(state, d);
+    send_out();
+}
+
+fn handle(_state: usize, d: &Delivery) {
     let sh = unsafe { &mut *core::ptr::addr_of_mut!(SH) };
     match d.tag {
         t if t == tag!("start") || t == tag!("grant") => {
@@ -191,17 +292,28 @@ fn shell(_state: usize, d: &Delivery) {
             for c in d.caps {
                 if c != NO_CAP {
                     rt::keep(c).expect("keep");
+                    sh.caps += 1;
                 }
             }
         }
         t if t == tag!("ready") => {
             say!("Stage shell, running in its own domain. Type help.");
-            prompt();
+            prompt(sh);
         }
-        t if t == tag!("byte") => input(sh, d.data[0] as u8),
+        t if t == tag!("byte") => {
+            if sh.busy || sh.ahead_head != sh.ahead_tail {
+                // A command is still running: keep the input for later.
+                if sh.ahead_tail - sh.ahead_head < AHEAD {
+                    sh.ahead[sh.ahead_tail % AHEAD] = d.data[0] as u8;
+                    sh.ahead_tail += 1;
+                }
+            } else {
+                input(sh, d.data[0] as u8);
+            }
+        }
         t if t == tag!("now") && d.badge == sh.time_badge => {
             say!("time: {} ms since boot", d.data[0] * 1000 / sh.timebase.max(1));
-            prompt();
+            prompt(sh);
         }
         t if t == tag!("actor") && d.badge == sh.spawn_badge => {
             let helper = rt::keep(d.caps[0]).expect("helper cap");
@@ -219,9 +331,38 @@ fn shell(_state: usize, d: &Delivery) {
             let _ = rt::send(helper, NO_CAP, &Message::new(tag!("spin")));
             let _ = rt::drop_cap(helper);
         }
+        t if t == tag!("writable") => unsafe { OUT_BLOCKED = false },
+        t if t == tag!("ok") && d.badge == sh.flush_badge => {
+            let ok = sh.crash_ok && sh.crash_seen == 3;
+            let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [ok as u64, sh.commands]));
+        }
+        t if t == tag!("ok") && d.badge == sh.prompt_badge => replay(sh),
+        t if t == tag!("files") && d.badge == sh.ls_badge => {
+            let list = unsafe { d.payload() };
+            for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                write(b"  ");
+                write(line);
+                write(b"\r\n");
+            }
+            say!("{} file(s)", d.data[0]);
+            prompt(sh);
+        }
+        t if t == tag!("exited") && d.badge == sh.run_badge => {
+            say!("run: the program exited with code {}", d.data[0]);
+            prompt(sh);
+        }
+        t if t == tag!("failed") && d.badge == sh.run_badge => {
+            say!("run: {}", core::str::from_utf8(unsafe { d.payload() }).unwrap_or("failed"));
+            prompt(sh);
+        }
+        t if (t == tag!("broken") || t == tag!("error")) && (d.badge == sh.run_badge || d.badge == sh.ls_badge) => {
+            say!("{}: no answer (#{})", if d.badge == sh.ls_badge { "ls" } else { "run" }, if t == tag!("error") { "error" } else { "broken" });
+            prompt(sh);
+        }
         t if t == tag!("down") && d.badge == sh.spin_monitor => {
             let overrun = d.data[0] == down::OVERRUN;
             say!("spin: the kernel ended the helper after its time slice: #down({})", if overrun { "overrun" } else { "?" });
+            prompt(sh);
         }
         t if t == tag!("broken") && d.badge == sh.crash_badge => {
             let holder_dead = d.data[0] == BrokenReason::HolderDead as u64;

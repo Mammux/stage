@@ -10,7 +10,7 @@
 //! All sources are routed to the boot hart's S-mode context for now; driver
 //! actors can later be pinned to that hart.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use abi::tag;
 
@@ -45,11 +45,36 @@ fn claim_reg() -> usize {
     threshold() + 4
 }
 
+/// The enable bits we want, per 32-source word. Line actors on any hart
+/// and the interrupt path all change them, so a read-modify-write of the
+/// PLIC register itself could lose an update (two devices share a word).
+static ENABLED: [AtomicU32; MAX_IRQ / 32] = [const { AtomicU32::new(0) }; MAX_IRQ / 32];
+
 fn set_enabled(irq: usize, on: bool) {
-    let w = enable_word(irq);
+    let shadow = &ENABLED[irq / 32];
     let bit = 1u32 << (irq % 32);
-    let v = arch::read32(w);
-    arch::write32(w, if on { v | bit } else { v & !bit });
+    if on {
+        shadow.fetch_or(bit, SeqCst);
+    } else {
+        shadow.fetch_and(!bit, SeqCst);
+    }
+    // Write until the register holds the latest wish: whoever writes a
+    // stale value sees the shadow changed under it and writes again.
+    loop {
+        let v = shadow.load(SeqCst);
+        arch::write32(enable_word(irq), v);
+        if shadow.load(SeqCst) == v {
+            break;
+        }
+    }
+    if on {
+        // QEMU's PLIC does not re-evaluate its output when an enable bit
+        // changes, so a source that went pending while disabled (a device
+        // that finished before its driver's #subscribe or #ack reached the
+        // line actor) would never interrupt. Rewriting the threshold makes
+        // it look again; on real hardware this is a no-op.
+        arch::write32(threshold(), 0);
+    }
 }
 
 /// Route all sources to `hart`'s S-mode context with threshold 0.
@@ -97,4 +122,3 @@ pub fn line(irq: usize) -> impl FnMut(&mut Ctx, Envelope) + Send {
         _ => {}
     }
 }
-

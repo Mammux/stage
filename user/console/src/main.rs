@@ -4,7 +4,8 @@
 //! already mapped the UART's registers at `uart_va` with `#map_mmio`. The
 //! driver binds the line to notification bit 0, enables the receive
 //! interrupt and drains whatever is already waiting.
-//! `#notify`: drain the receive FIFO into `#byte(b)` messages to the
+//! `#flush` with a continuation: answered with `#ok` once every earlier
+//! `#write` is out. `#notify`: drain the receive FIFO into `#byte(b)` messages to the
 //! subscriber, then `#ack` the line. `#write` + payload: transmit it.
 #![no_std]
 #![no_main]
@@ -48,6 +49,10 @@ fn console(_state: usize, d: &Delivery) {
             t if t == tag!("notify") => {
                 drain();
                 let _ = rt::send(LINE, NO_CAP, &Message::new(tag!("ack")));
+            }
+            // Everything sent before has been written: answer.
+            t if t == tag!("flush") => {
+                let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
             }
             t if t == tag!("write") => {
                 for &b in d.payload() {

@@ -22,7 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
@@ -32,7 +32,8 @@ fn main() {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(&user)
-        .args(["build", "--release", "-p", "stage-root", "-p", "stage-console", "-p", "stage-shell"])
+        .args(["build", "--release"])
+        .args(USER_CRATES.iter().flat_map(|c| ["-p", c]))
         .args(["--target", USER_TARGET, "--target-dir"])
         .arg(&target_dir);
     // Don't let the outer build's settings leak into the user build.
@@ -48,31 +49,47 @@ fn main() {
     let elf = fs::read(bin.join("root")).expect("user ELF");
     fs::write(out.join("root.img"), flatten(&elf)).unwrap();
 
-    let programs: Vec<(&str, Vec<u8>)> =
-        PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
-    fs::write(out.join("archive.img"), archive(&programs)).unwrap();
+    let programs: Vec<(&str, Vec<u8>)> = PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
+    fs::write(out.join("archive.img"), archive(&programs, 8)).unwrap();
+
+    // The disk image (milestone 7): the same archive format, every file on
+    // a sector boundary. It goes next to the kernel builds, where xtask and
+    // the cargo runner pass it to QEMU.
+    let mut files: Vec<(&str, Vec<u8>)> = DISK_PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
+    files.push(("readme", README.to_vec()));
+    let disk = dir.join("../target/disk.img");
+    fs::create_dir_all(disk.parent().unwrap()).unwrap();
+    let mut img = archive(&files, 512);
+    img.resize(img.len().next_multiple_of(512), 0);
+    fs::write(disk, img).unwrap();
 }
 
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello"];
 /// Programs packed into the initial archive.
-const PROGRAMS: &[&str] = &["console", "shell"];
+const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs"];
+/// Programs on the disk image.
+const DISK_PROGRAMS: &[&str] = &["hello"];
+const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";
 
-/// The layout of `abi::ArchiveHeader` and `abi::ArchiveEntry`.
-fn archive(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+/// The layout of `abi::ArchiveHeader` and `abi::ArchiveEntry`, with each
+/// file starting at a multiple of `align`.
+fn archive(files: &[(&str, Vec<u8>)], align: usize) -> Vec<u8> {
     let mut a = Vec::new();
     a.extend_from_slice(b"STAGEARC");
     a.extend_from_slice(&(files.len() as u64).to_le_bytes());
-    let mut offset = 16 + 32 * files.len();
+    let mut offset = (16 + 32 * files.len()).next_multiple_of(align);
     for (name, data) in files {
         let mut n = [0u8; 16];
         n[..name.len()].copy_from_slice(name.as_bytes());
         a.extend_from_slice(&n);
         a.extend_from_slice(&(offset as u64).to_le_bytes());
         a.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        offset += data.len().next_multiple_of(8);
+        offset += data.len().next_multiple_of(align);
     }
+    a.resize(a.len().next_multiple_of(align), 0);
     for (_, data) in files {
         a.extend_from_slice(data);
-        a.resize(a.len().next_multiple_of(8), 0);
+        a.resize(a.len().next_multiple_of(align), 0);
     }
     a
 }

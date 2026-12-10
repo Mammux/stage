@@ -398,7 +398,7 @@ static USER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/root.img"))
 #[repr(C, align(4096))]
 struct PageAligned<T: ?Sized>(T);
 
-/// The initial archive (console driver and shell ELF files), page aligned
+/// The initial archive (console, shell, block driver and file system ELF files), page aligned
 /// so its pages can be mapped into the root domain as they are.
 static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("OUT_DIR"), "/archive.img")));
 
@@ -440,8 +440,18 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             let _ = t.insert(Cap::Actor { id, rights: abi::rights::ALL, badge: 0 });
         }
         let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
+        // Milestone 7: the root actor itself and its domain, then, with a
+        // disk, the DMA right and the block device's registers and line.
+        let _ = t.insert(Cap::Actor { id: root, rights: abi::rights::ALL, badge: 0 });
+        let _ = t.insert(Cap::Domain(dom.clone()));
+        if let Some((regs, line)) = svc.blk {
+            let _ = t.insert(Cap::Dma);
+            let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
+            let _ = t.insert(Cap::Actor { id: line, rights: abi::rights::ALL, badge: 0 });
+        }
     }
-    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb])).unwrap();
+    let disk = svc.blk.is_some() as u64;
+    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, disk])).unwrap();
 }
 
 /// Milestone 6: the banker, overrun and `#writable`, in three parts, each

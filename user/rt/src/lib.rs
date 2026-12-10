@@ -55,6 +55,12 @@ pub fn send_or_wait(target: CapSlot, reply: CapSlot, m: &Message) -> Result<u64,
     result(a0).map(|_| a1)
 }
 
+/// `send_or_wait` with a payload.
+pub fn send_buf_or_wait(target: CapSlot, reply: CapSlot, m: &Message, buf: &[u8]) -> Result<u64, Error> {
+    let (a0, a1) = send_call(syscall::SEND | syscall::WANT_WRITABLE, target, reply, m, buf);
+    result(a0).map(|_| a1)
+}
+
 /// The `time` CSR (timer ticks since boot).
 pub fn time() -> u64 {
     let t: u64;
