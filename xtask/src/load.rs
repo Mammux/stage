@@ -35,7 +35,11 @@ pub struct Spec {
     pub conns: usize,
     pub requests: usize,
     pub exchange: Exchange,
-    /// How many connections may be in the middle of connecting at once.
+    /// How many connections may be waiting for their first answer at once.
+    /// slirp listens on the forwarded port with a backlog of 1, so a burst
+    /// of connects overflows the host's accept queue and the host's
+    /// retransmission backoff (1 s, 2 s, ...) then dominates; a few at a
+    /// time is faster.
     pub parallel: usize,
     /// All connections finish their first exchange before any goes on.
     pub barrier: bool,
@@ -52,7 +56,7 @@ impl Spec {
             conns,
             requests,
             exchange: Exchange::Echo { size },
-            parallel: 64,
+            parallel: 2,
             barrier: true,
             stall: Duration::from_secs(10),
             deadline: Duration::from_secs(120),
@@ -325,8 +329,8 @@ pub fn run(spec: &Spec) -> Report {
             let Some(stream) = c.stream.as_mut() else { continue };
             let fd = stream.as_raw_fd();
             if c.state == State::Connecting {
-                connecting -= 1;
                 if let Ok(Some(e)) = stream.take_error() {
+                    connecting -= 1;
                     fail(c, format!("connect: {e}"), &mut report, &poll);
                     finished += 1;
                     continue;
@@ -392,6 +396,7 @@ pub fn run(spec: &Spec) -> Report {
                                 report.exchanges += 1;
                                 report.latencies_us.push(c.started.elapsed().as_micros() as u64);
                                 if !c.answered {
+                                    connecting -= 1;
                                     c.answered = true;
                                     report.answered += 1;
                                     open += 1;
@@ -423,6 +428,8 @@ pub fn run(spec: &Spec) -> Report {
             if let Some(w) = why {
                 if c.answered {
                     open -= 1;
+                } else {
+                    connecting -= 1;
                 }
                 fail(c, w, &mut report, &poll);
                 finished += 1;
@@ -446,11 +453,10 @@ pub fn run(spec: &Spec) -> Report {
                     _ if c.answered => "stalled",
                     _ => "never answered",
                 };
-                if c.state == State::Connecting {
-                    connecting -= 1;
-                }
                 if c.answered {
                     open -= 1;
+                } else {
+                    connecting -= 1;
                 }
                 fail(c, format!("{what} within {} s", spec.stall.as_secs()), &mut report, &poll);
                 finished += 1;

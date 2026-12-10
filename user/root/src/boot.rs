@@ -254,8 +254,14 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Err
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
 async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
+    load_program_kmem(name, 0).await
+}
+
+/// `load_program` with a kernel-memory quota other than the default
+/// (`kmem` bytes; 0 for the default).
+async fn load_program_kmem(name: &str, kmem: u64) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::new(tag!("domain"))).await?;
+    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem])).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -404,6 +410,12 @@ async fn boot() -> Result<(), &'static str> {
     wire(console, shell, shell_dom)
 }
 
+/// Frames the driver may have queued at the stack at once.
+const FRAME_CREDIT: u64 = 256;
+
+/// Kernel-memory quota of the network stack's and services' domains.
+const NET_KMEM: u64 = 4 << 20;
+
 fn net_slots() -> (CapSlot, CapSlot) {
     let first = if b().disk { 12 } else { 10 };
     (CapSlot(first), CapSlot(first + 1))
@@ -413,14 +425,19 @@ fn net_slots() -> (CapSlot, CapSlot) {
 /// the stack.
 async fn start_net() -> Result<(), Error> {
     let (net_dom, net) = load_program("net").await?;
-    let (_, stack) = load_program("tcpip").await?;
-    let (_, echod) = load_program("echod").await?;
+    // The stack and the echo service keep up to their listener credit of
+    // messages with payloads queued at each other: more than the default
+    // 1 MiB of kernel memory.
+    let (_, stack) = load_program_kmem("tcpip", NET_KMEM).await?;
+    let (_, echod) = load_program_kmem("echod", NET_KMEM).await?;
     let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
     m.caps = [net_dom, net_slots().0];
     call(MEMORY, &m).await?;
     grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(net_dom, rights::MAP | rights::GRANT)])?;
     grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
-    grant(net, tag!("attach"), 0, [client(stack, 7), NO_CAP])?;
+    // The stack takes up to FRAME_CREDIT frames at a time (and gives credit
+    // back as it handles them), so its mailbox keeps room for its clients.
+    grant(net, tag!("attach"), FRAME_CREDIT, [client(stack, 7), only(net, rights::SEND)])?;
     let d = call(net, &Message::new(tag!("init"))).await?;
     let mac = d.data[0];
     // Frames that arrived before the driver's interrupt was subscribed

@@ -180,18 +180,20 @@ fn check_shell(out: &str) -> Result<String, String> {
 }
 
 fn exit_input() -> Vec<u8> {
+    // `netstat` again after the load, to see every connection gone.
     b"netstat\rexit\r".to_vec()
 }
 
-/// The stack's connection limit as it stands: 8 connections at once each
-/// echo 20 exchanges, and of 9 at once one is never answered.
-fn load_baseline(port: u16) -> String {
+/// 1,000 connections open at once, each echoing 10 exchanges of 64 bytes;
+/// then 8 connections echoing 4 KiB exchanges, more than the window, to
+/// keep the bulk path honest. Afterwards the shell's `netstat` must show
+/// every connection gone and every send chunk back.
+fn load_echo(port: u16) -> String {
     let mut out = String::from("\n");
-    out.push_str(&load::run(&load::Spec::echo(port, 8, 20, 64)).lines());
-    std::thread::sleep(Duration::from_secs(1));
-    let mut nine = load::Spec::echo(port, 9, 2, 64);
-    nine.stall = Duration::from_secs(5);
-    out.push_str(&load::run(&nine).lines());
+    out.push_str(&load::run(&load::Spec::echo(port, 1000, 10, 64)).lines());
+    out.push_str(&load::run(&load::Spec::echo(port, 8, 20, 4096)).lines());
+    // Let the last FINs be acknowledged before the shell asks.
+    std::thread::sleep(Duration::from_secs(2));
     out
 }
 
@@ -233,13 +235,13 @@ const TESTS: &[Test] = &[
         net: Some(("netloss 10\r", "netloss: dropping", net_check)),
     },
     Test {
-        args: "demo=net load=baseline",
-        secs: 120,
+        args: "demo=net load=echo",
+        secs: 240,
         input: exit_input,
-        expect: "host: load 8 connection(s): 8 answered, 8 completed|host: load 9 connection(s): 8 answered, 8 completed|host: load 1 failed: never answered",
+        expect: "host: load 1000 connection(s): 1000 answered, 1000 completed, peak 1000 open at once|host: load 8 connection(s): 8 answered, 8 completed|netstat: 0 open, at most 1000 at once|0 send chunk(s) in use",
         ready: "stage> ",
         check: None,
-        net: Some(("netstat\r", "netstat:", load_baseline)),
+        net: Some(("netstat\r", "netstat:", load_echo)),
     },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];

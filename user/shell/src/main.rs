@@ -307,6 +307,19 @@ async fn netstat() {
     let x = d.data;
     say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
     say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
+    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("tcpstats"))).await else { return };
+    let x = d.data;
+    say!(
+        "netstat: {} open, at most {} at once; {} fast retransmit(s); {} syn cookie(s), {} bad; {} wait(s) for listener credit, {} failed send(s); {} send chunk(s) in use",
+        x[0] >> 32,
+        x[0] & 0xffff_ffff,
+        x[1],
+        x[2] >> 32,
+        x[2] & 0xffff_ffff,
+        x[3] >> 32,
+        x[3] & 0xffff_ffff,
+        x[4]
+    );
 }
 
 async fn time() {

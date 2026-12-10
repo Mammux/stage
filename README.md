@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 1 of 6 |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 2 of 6 |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -614,7 +614,7 @@ port 80 next to `echod` on port 7. It is built in six steps:
 | Step | What | State |
 |------|------|-------|
 | 1 | Host load generator (`cargo xtask load`) and a baseline test | done |
-| 2 | Stack internals on one shard: hash table, SYN cookies, timer wheel, RTO estimation, fast retransmit | |
+| 2 | Stack internals on one shard: hash table, SYN cookies, timer wheel, RTO estimation, fast retransmit | done |
 | 3 | Socket rings and `httpd`: 2,000 active connections | |
 | 4 | Shards, flow steering, push endpoint: 10,000 idle connections, 2.5x at `-smp 4` | |
 | 5 | Faults under load: supervision, revocation, reclamation | |
@@ -636,12 +636,75 @@ cargo xtask run --release --args demo=net      # in one terminal
 cargo xtask load --conns 8 --requests 100      # in another
 ```
 
-The test `demo=net load=baseline` records the limit as it stands: 8
-connections each echo 20 exchanges, and of 9 opened at once, 8 are answered
-and the 9th never is (`CONNS = 8`). Measured before the work started
-(release, `-smp 4`): a 64-byte round trip takes about 0.6 ms, one connection
-echoes about 3.4 MiB/s, and 288 connections a second can be opened, used and
-closed one after another.
+Step 1's test recorded the limit as it stood: of 9 connections opened at
+once, 8 were answered and the 9th never was (`CONNS = 8`). Measured before
+the work started (release, `-smp 4`): a 64-byte round trip took about
+0.6 ms, one connection echoed about 3.4 MiB/s, and 288 connections a second
+could be opened, used and closed one after another.
+
+slirp listens on the forwarded port with a backlog of 1. A burst of
+connects overflows the host's accept queue, and the host's SYN-ACK backoff
+(1 s, 2 s, 4 s) then makes connections look stuck, so the load generator
+keeps at most 2 connections waiting for their first answer (`--parallel`).
+
+**Step 2.** The stack's TCP moved to `user/tcpip/src/tcp.rs`:
+
+* **Lookup** through an open-addressing hash table (32,768 slots, keyed
+  hash, backward-shift deletion) over 16,384 connection records of 136
+  bytes with no buffers inside. Records, the hash table and the chunk pool
+  are zero-initialised statics, so they cost the program file nothing.
+* **SYN cookies.** A SYN gets a SYN-ACK whose sequence number holds a
+  5-bit 64-second counter, the peer's MSS (2 bits) and a 25-bit keyed hash;
+  nothing is kept. The handshake's ACK makes the connection if the cookie
+  checks out and the listener has credit; otherwise it is ignored and the
+  peer's next segment tries again.
+* **Send and receive queues** in 2 KiB chunks from a pool of 8,192, linked
+  per connection; small writes are packed into the last chunk. At most
+  16 KiB may wait to be sent or acknowledged per connection, as before.
+* **Timer wheel**: 256 slots of 10 ms and 64 of 2.56 s, links inside the
+  records, driven by one `#alarm` notification bit that is armed only
+  while the wheel holds something. Retransmission and TIME-WAIT (2 s, only
+  when we closed first) are entries in it; the kernel holds one timer for
+  the stack however many connections are busy. (The design has a separate
+  24-byte TIME-WAIT table; a record in `TimeWait` is simpler and the
+  numbers are small.)
+* **Retransmission** from measured round trips (RFC 6298 with Karn's
+  rule; initial 1 s, minimum 200 ms, doubled per timeout, RST after 8),
+  fast retransmit after three duplicate ACKs, and a Reno-style congestion
+  window (initial 10 segments, halved on loss, one segment after a
+  timeout). Still go-back-N after a timeout, no SACK, no persist timer.
+* **Listener credit** (design review 2, change L): `#listen(port, credit)`
+  grants that many messages; `#accepted`, `#data` and `#sent` use one each
+  and `#credit(port, n)` returns them. Data that arrives while the listener
+  has none is acknowledged and kept in the connection's receive queue (it
+  is inside the window we offered) and delivered in order when credit
+  returns, followed by any `#closed`. `echod` listens with 512 and gives
+  credit back 32 at a time. Event messages now carry the connection's
+  badge, so a reused connection number cannot be mistaken for its earlier
+  owner, and the badge carries a generation for the same reason.
+* **Driver to stack**: 256 descriptors per queue and 256 buffers each way;
+  interrupts off while frames keep coming (`#poll` to itself, 64 frames per
+  handler run, like NAPI); frame credit (`#attach(256)`, `#fcredit(n)`
+  from the stack every 32 frames). Without credit, frames stay in the
+  device's queue and QEMU holds the rest back instead of dropping them.
+  The stack sends with `WANT_WRITABLE` and keeps up to 128 frames in a
+  backlog while the driver's mailbox is full.
+* The stack and `echod` run with 4 MiB of kernel memory each instead of
+  1 MiB, for the messages with payloads they keep queued at each other.
+* **Bounded work per handler run.** A handler run of the stack sends at
+  most 96 frames and messages; due timers and deliveries that waited for
+  credit beyond that are left for a `#more` it sends itself. Without this,
+  a thousand retransmission timers falling due together kept one run
+  sending until the kernel killed the stack for overrunning its slice.
+
+Without the two kinds of credit, a burst of a thousand connections filled
+the stack's and `echod`'s mailboxes, frames and writes were lost, and
+connections stalled behind peer retransmission backoff. With them, the
+test `demo=net load=echo` opens 1,000 connections at once, each echoes 10
+exchanges of 64 bytes (about 4,000 to 5,000 exchanges a second at `-smp 1`
+and `-smp 4`, with no retransmission), then 8 connections echo 20
+exchanges of 4 KiB; the shell's `netstat` then shows no connection open
+and no send chunk in use. By hand, 3,000 connections at once complete too.
 
 ## Disk and file system (milestone 7)
 

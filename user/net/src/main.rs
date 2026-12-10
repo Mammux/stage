@@ -9,16 +9,24 @@
 //! queue (1), posts every receive buffer, binds its IRQ line to
 //! notification bit 0 and answers `#ok(mac)`.
 //!
-//! - `#attach` with caps [stack]: received frames go to that actor as
-//!   `#frame(len)` with the Ethernet frame as payload. A frame the stack
-//!   has no room for (`Full`) is dropped: the network above recovers.
+//! - `#attach(credit)` with caps [stack, this actor]: received frames go
+//!   to that actor as `#frame(len)` with the Ethernet frame as payload, at
+//!   most `credit` of them (0: no limit) until the stack gives some back
+//!   with `#fcredit(n)`. Frames beyond that stay in the device's receive
+//!   queue, where QEMU holds further ones back instead of dropping them,
+//!   so a busy stack slows the network down rather than losing frames.
 //! - `#tx` with an Ethernet frame as payload: copied into a free transmit
 //!   buffer and handed to the device. Dropped if all buffers are in flight.
 //! - `#stats` with a continuation: `#stats(rx, tx, rx_dropped, tx_dropped)`.
 //!
-//! On `#notify` the driver walks both used rings, passes received frames
-//! on, re-posts their buffers, frees finished transmit buffers and `#ack`s
-//! the line.
+//! On `#notify` the driver turns the receive queue's interrupts off
+//! (`VRING_AVAIL_F_NO_INTERRUPT`), `#ack`s the line and handles at most
+//! `BATCH` frames. While frames keep coming it sends itself `#poll` and
+//! handles the next batch, without interrupts, like Linux's NAPI; only a
+//! pass that finds nothing turns interrupts back on (and looks once more,
+//! so a frame that arrived in between is not left waiting). Finished
+//! transmit buffers are taken back when a frame is sent or the ring is
+//! polled; the transmit queue never interrupts.
 #![no_std]
 #![no_main]
 
@@ -59,20 +67,26 @@ const DESC_F_WRITE: u16 = 2;
 /// `struct virtio_net_hdr` as virtio 1.0 lays it out (with `num_buffers`).
 const HDR: usize = 12;
 /// Descriptors per queue, and buffers per queue (one descriptor each).
-const QSIZE: usize = 16;
-const BUFS: usize = 8;
+const QSIZE: usize = 256;
+const BUFS: usize = 256;
+/// Frames handled per handler run before the driver yields with `#poll`.
+const BATCH: usize = 64;
+/// `VRING_AVAIL_F_NO_INTERRUPT`.
+const NO_INTERRUPT: u16 = 1;
 const BUF: usize = 2048;
 const RX: usize = 0;
 const TX: usize = 1;
 
-/// DMA memory: page 0 holds both virtqueues (receive at 0, transmit at
-/// 0x800, each descriptors + avail ring + used ring); pages 1-4 the receive
-/// buffers, pages 5-8 the transmit buffers, two 2 KiB buffers per page.
+/// DMA memory: pages 0-1 hold the receive queue (descriptors on page 0,
+/// the avail ring at the start of page 1 and the used ring at 0x400 in it),
+/// pages 2-3 the transmit queue, then 128 pages of receive buffers and 128
+/// of transmit buffers, two 2 KiB buffers per page. No structure crosses a
+/// page, so the pages need not be contiguous.
 const DMA_VA: u64 = 0x2000_0000;
-const DMA_PAGES: usize = 9;
-const QUEUE_OFF: [usize; 2] = [0, 0x800];
-const AVAIL: usize = 0x100;
-const USED: usize = 0x200;
+const DMA_PAGES: usize = 4 + 2 * BUFS * BUF / 4096;
+const QUEUE_OFF: [usize; 2] = [0, 0x2000];
+const AVAIL: usize = 0x1000;
+const USED: usize = 0x1400;
 
 struct Queue {
     avail_idx: u16,
@@ -87,6 +101,11 @@ struct Net {
     line: CapSlot,
     init: CapSlot,
     stack: CapSlot,
+    me: CapSlot,
+    /// Frames the stack has room for (`i64::MAX`: no limit).
+    credit: i64,
+    /// A `#poll` to ourselves is on its way.
+    polling: bool,
     phys: [u64; DMA_PAGES],
     phys_badges: [u64; DMA_PAGES],
     q: [Queue; 2],
@@ -106,6 +125,9 @@ static mut N: Net = Net {
     line: NO_CAP,
     init: NO_CAP,
     stack: NO_CAP,
+    me: NO_CAP,
+    credit: i64::MAX,
+    polling: false,
     phys: [0; DMA_PAGES],
     phys_badges: [0; DMA_PAGES],
     q: [Queue { avail_idx: 0, used_seen: 0 }, Queue { avail_idx: 0, used_seen: 0 }],
@@ -141,7 +163,7 @@ impl Net {
     }
     /// Offset of buffer `i` of queue `q`.
     fn buf_off(q: usize, i: usize) -> usize {
-        4096 + (q * BUFS + i) * BUF
+        4 * 4096 + (q * BUFS + i) * BUF
     }
 
     /// Reset and negotiate, set up both queues, go live. Returns the MAC.
@@ -174,6 +196,7 @@ impl Net {
         for q in [RX, TX] {
             self.wr(QUEUE_SEL, q as u32);
             if self.rd(QUEUE_READY) != 0 || (self.rd(QUEUE_NUM_MAX) as usize) < QSIZE {
+                rt::println!("net: queue {} offers {} descriptors, {} needed", q, self.rd(QUEUE_NUM_MAX), QSIZE);
                 return Err("virtqueue unusable");
             }
             // The pages come zeroed from #alloc: empty rings.
@@ -185,6 +208,8 @@ impl Net {
             self.wr(QUEUE_READY, 1);
         }
         self.wr(STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_DRIVER_OK);
+        // Finished transmissions are collected without interrupts.
+        self.set_flags(TX, NO_INTERRUPT);
         // Every receive buffer goes to the device; descriptor i is buffer i.
         for i in 0..BUFS {
             self.desc(RX, i, self.pa(Self::buf_off(RX, i)), BUF as u32, DESC_F_WRITE);
@@ -219,6 +244,18 @@ impl Net {
         unsafe { self.mem::<u16>(base + AVAIL + 2).write_volatile(self.q[q].avail_idx) };
     }
 
+    fn set_flags(&self, q: usize, flags: u16) {
+        unsafe { self.mem::<u16>(QUEUE_OFF[q] + AVAIL).write_volatile(flags) };
+        io_fence();
+    }
+
+    /// Something waits in queue `q`'s used ring.
+    fn pending(&self, q: usize) -> bool {
+        io_fence();
+        let used = unsafe { self.mem::<u16>(QUEUE_OFF[q] + USED + 2).read_volatile() };
+        used != self.q[q].used_seen
+    }
+
     fn kick(&self, q: usize) {
         io_fence();
         self.wr(QUEUE_NOTIFY, q as u32);
@@ -238,7 +275,18 @@ impl Net {
         Some((id as usize, len as usize))
     }
 
+    fn reclaim_tx(&mut self) {
+        while let Some((i, _)) = self.next_used(TX) {
+            if i < BUFS {
+                self.tx_busy[i] = false;
+            }
+        }
+    }
+
     fn transmit(&mut self, frame: &[u8]) {
+        if self.tx_busy.iter().all(|&b| b) {
+            self.reclaim_tx();
+        }
         let Some(i) = self.tx_busy.iter().position(|b| !b) else {
             self.tx_dropped += 1;
             return;
@@ -259,10 +307,14 @@ impl Net {
         self.tx += 1;
     }
 
-    /// Pass received frames on and free finished transmit buffers.
-    fn complete(&mut self) {
+    /// Pass at most `BATCH` received frames on and free finished transmit
+    /// buffers. True if more frames are waiting.
+    fn complete(&mut self) -> bool {
         let mut reposted = false;
-        while let Some((i, len)) = self.next_used(RX) {
+        let mut n = 0;
+        while n < BATCH && self.credit > 0 {
+            let Some((i, len)) = self.next_used(RX) else { break };
+            n += 1;
             if i >= BUFS {
                 continue;
             }
@@ -273,6 +325,9 @@ impl Net {
                     self.rx_dropped += 1;
                 } else {
                     self.rx += 1;
+                    if self.credit != i64::MAX {
+                        self.credit -= 1;
+                    }
                 }
             }
             self.post(RX, i);
@@ -281,10 +336,36 @@ impl Net {
         if reposted {
             self.kick(RX);
         }
-        while let Some((i, _)) = self.next_used(TX) {
-            if i < BUFS {
-                self.tx_busy[i] = false;
+        self.reclaim_tx();
+        // Out of credit: the rest waits for `#fcredit`, not for `#poll`.
+        self.credit > 0 && self.pending(RX)
+    }
+
+    /// One pass of interrupt-free polling: handle a batch, and either come
+    /// back for the next with `#poll` or turn interrupts on again.
+    fn poll(&mut self) {
+        if !self.live {
+            return;
+        }
+        let mut more = self.complete();
+        if self.credit <= 0 {
+            // Interrupts stay off; `#fcredit` brings us back.
+            return;
+        }
+        if !more {
+            self.set_flags(RX, 0);
+            // A frame may have come in before interrupts were back on.
+            more = self.pending(RX);
+            if more {
+                self.set_flags(RX, NO_INTERRUPT);
             }
+        }
+        if more && self.me != NO_CAP && rt::send(self.me, NO_CAP, &Message::new(tag!("poll"))).is_ok() {
+            self.polling = true;
+        } else if more {
+            // No way to come back: keep going here.
+            while self.complete() {}
+            self.set_flags(RX, 0);
         }
     }
 }
@@ -303,6 +384,8 @@ fn net(_state: usize, d: &Delivery) {
         }
         t if t == tag!("attach") => {
             n.stack = rt::keep(d.caps[0]).expect("stack cap");
+            n.me = rt::keep(d.caps[1]).unwrap_or(NO_CAP);
+            n.credit = if d.data[0] == 0 { i64::MAX } else { d.data[0] as i64 };
         }
         t if t == tag!("init") => {
             n.init = rt::keep(d.reply).expect("init continuation");
@@ -327,7 +410,7 @@ fn net(_state: usize, d: &Delivery) {
             let reply = match n.setup() {
                 Ok(mac) => {
                     let _ = rt::send(n.line, REPLY_NEW, &Message::with(tag!("subscribe"), [0]));
-                    rt::println!("net: virtio-net ready, mac {:012x}, {} receive buffers", mac, BUFS);
+                    rt::println!("net: virtio-net ready, mac {:012x}, {} receive and {} transmit buffers", mac, BUFS, BUFS);
                     Message::with(tag!("ok"), [mac])
                 }
                 Err(e) => {
@@ -349,11 +432,24 @@ fn net(_state: usize, d: &Delivery) {
             if n.live {
                 let isr = n.rd(INTERRUPT_STATUS);
                 n.wr(INTERRUPT_ACK, isr);
-                n.complete();
+                n.set_flags(RX, NO_INTERRUPT);
             }
             let _ = rt::send(n.line, NO_CAP, &Message::new(tag!("ack")));
+            if !n.polling {
+                n.poll();
+            }
         }
-        t if t == tag!("poll") => n.complete(),
+        t if t == tag!("fcredit") => {
+            let was_out = n.credit <= 0;
+            n.credit = n.credit.saturating_add(d.data[0] as i64);
+            if was_out && !n.polling {
+                n.poll();
+            }
+        }
+        t if t == tag!("poll") => {
+            n.polling = false;
+            n.poll();
+        }
         _ => {}
     }
 }
