@@ -1,7 +1,7 @@
 //! An echo service on top of the TCP/IP stack, in its own domain.
 //!
-//! `#start` with caps [stack, this actor]: it asks the stack for TCP and UDP
-//! port 7. Each accepted connection arrives as a badged capability; the
+//! `#start` with caps [stack, this actor] and a continuation: it asks the
+//! stack for TCP and UDP port 7 and answers `#ok` once it has both. Each accepted connection arrives as a badged capability; the
 //! actor writes every `#data` back through it, gives the stack the credit
 //! back (`#read`) once the peer has acknowledged the echo (`#sent`), and
 //! closes its side when the peer closes. Holding the credit until then
@@ -18,11 +18,13 @@ const CONNS: usize = 8;
 
 struct Echo {
     stack: CapSlot,
+    init: CapSlot,
+    oks: u32,
     conns: [CapSlot; CONNS],
     bytes: [u64; CONNS],
 }
 
-static mut E: Echo = Echo { stack: NO_CAP, conns: [NO_CAP; CONNS], bytes: [0; CONNS] };
+static mut E: Echo = Echo { stack: NO_CAP, init: NO_CAP, oks: 0, conns: [NO_CAP; CONNS], bytes: [0; CONNS] };
 
 struct Ip(u64);
 impl core::fmt::Display for Ip {
@@ -39,10 +41,21 @@ fn echod(_state: usize, d: &Delivery) {
         t if t == tag!("start") => {
             e.stack = rt::keep(d.caps[0]).expect("stack cap");
             let me = rt::keep(d.caps[1]).expect("own cap");
+            e.init = rt::keep(d.reply).unwrap_or(NO_CAP);
             for t in [tag!("listen"), tag!("bind")] {
                 let mut m = Message::with(t, [PORT]);
                 m.caps[0] = me;
                 let _ = rt::send(e.stack, REPLY_NEW, &m);
+            }
+        }
+        t if (t == tag!("ok") || t == tag!("error")) && e.init != NO_CAP => {
+            if t == tag!("error") {
+                println!("echod: the stack refused port {}", PORT);
+            }
+            e.oks += 1;
+            if e.oks == 2 {
+                let _ = rt::send(e.init, NO_CAP, &Message::new(tag!("ok")));
+                e.init = NO_CAP;
             }
         }
         t if t == tag!("accepted") && conn < CONNS => {

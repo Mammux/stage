@@ -72,6 +72,7 @@ enum Phase {
     NetMmio,
     NetInit,
     StackUp,
+    EchoUp,
     Done,
 }
 
@@ -370,9 +371,13 @@ pub fn handle(d: &Delivery) {
             ask(b, stack, &m, Phase::StackUp);
         }
         (Phase::StackUp, t) if t == tag!("ok") => {
-            grant(b.actors[ECHOD], tag!("start"), 0, [b.actors[TCPIP], b.actors[ECHOD]]);
-            wire(b);
+            let mut m = Message::new(tag!("start"));
+            m.caps = [b.actors[TCPIP], b.actors[ECHOD]];
+            ask(b, b.actors[ECHOD], &m, Phase::EchoUp);
         }
+        // Wait until the echo service listens, so nothing it prints mixes
+        // with the shell's first prompt.
+        (Phase::EchoUp, t) if t == tag!("ok") => wire(b),
         _ => {}
     }
 }
