@@ -65,7 +65,6 @@ pub struct Envelope {
     /// Bytes copied with the message (at most `abi::PAYLOAD_MAX`).
     pub payload: Option<Box<[u8]>>,
     /// `(hart << 56) | per-hart counter`, unique without a global clock.
-    #[allow(dead_code)] // read by tracing (milestone 8)
     pub trace_seq: u64,
 }
 
@@ -125,7 +124,9 @@ impl Actor {
         let bits = self.notify.swap(0, SeqCst);
         if bits != 0 {
             let msg = Message::with(abi::tag!("notify"), [bits]);
-            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: hart.next_seq() });
+            let seq = hart.next_seq();
+            crate::trace::notify(hart, seq, self.id, bits);
+            return Some(Envelope { msg, badge: 0, caps: [None, None], reply: None, payload: None, trace_seq: seq });
         }
         let env = self.mailbox.pop(pools, hart.id);
         if env.is_some() && self.has_writable.load(Relaxed) && self.mailbox.len() <= self.mailbox.capacity() / 2 {
@@ -323,15 +324,23 @@ pub fn reap(hart: &Hart, a: &Actor) {
 }
 
 /// Enqueue a message. Never blocks and never runs the receiver directly.
-pub fn send(hart: &Hart, target: ActorId, env: Envelope) -> Result<(), (Error, Envelope)> {
+pub fn send(hart: &Hart, target: ActorId, mut env: Envelope) -> Result<(), (Error, Envelope)> {
     let a = match get(target) {
         Ok(a) if a.status() != Status::Dead => a,
         Ok(_) => return Err((Error::Dead, env)),
         Err(e) => return Err((e, env)),
     };
+    let seq = env.trace_seq;
+    let traced = crate::trace::on(hart).then(|| (env.reply.as_ref().map(|r| r.target()), env.msg.tag, env.msg.data[0]));
+    if let Some(r) = env.reply.as_mut() {
+        r.set_origin(seq);
+    }
     // SAFETY: the pool indexed by this hart's id belongs to this hart.
     if let Err(full) = unsafe { a.mailbox.push(env, &sched::pools()[hart.id]) } {
         return Err((Error::Full, full.0));
+    }
+    if let Some((reply, tag, data0)) = traced {
+        crate::trace::send(hart, seq, target, reply, tag, data0, 0);
     }
     // Only the sender that moves Idle -> Queued puts the actor on a run
     // queue. If the actor is Running, its hart re-checks the mailbox after

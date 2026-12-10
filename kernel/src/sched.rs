@@ -264,7 +264,10 @@ fn run_actor(hart: &Hart, id: ActorId) {
         }
         // SAFETY: we hold the actor in Running, so we are its only consumer.
         let Some(env) = (unsafe { a.next_envelope(hart, pools()) }) else { break };
+        let traced = a.domain.as_ref().map_or(true, |d| d.traced.load(Relaxed));
+        crate::trace::begin(hart, env.trace_seq, id, traced);
         unsafe { (a.behaviour())(&mut cx, env) };
+        crate::trace::end(hart);
         hart.delivered.fetch_add(1, Relaxed);
         if a.status() == Status::Dead {
             actor::reap(hart, a);
