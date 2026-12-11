@@ -14,13 +14,22 @@
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
 //! `ls`, `run <program>`, `revoke`, `names`, `trace on|off|dump`,
-//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `exit`.
+//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
 //! `push` asks every web server worker to send `text` as an event to its
-//! `/events` subscribers. `crash blk` and
+//! `/events` subscribers.
+//!
+//! The same program also runs as a remote session's shell (SSH design,
+//! step 1), in a domain of its own, with fewer names: a command whose
+//! capability it was not granted answers "not permitted". A session's
+//! terminal sends typed text as `#bytes` with a payload, plays `console`
+//! and `report` (so `exit` ends the session), and grants a `tty` with
+//! GRANT that `run` hands to the program. `run` also passes the shell's
+//! own domain, under which the program's domain is created. `crash blk` and
 //! `crash fs` ask the root actor, which supervises the block driver and
 //! the file system (direction 11), to make that service fault; it answers
 //! once it has restarted it, and the next `ls` or `run` works without a
-//! reboot. `names` lists what the name server has registered. `ping`, `netstat` and `netloss` ask
+//! reboot. `crash ssh` has the SSH server kill its oldest logged-in
+//! connection's actor domain. `names` lists what the name server has registered. `ping`, `netstat` and `netloss` ask
 //! the TCP/IP stack. `ls` asks the file system actor through a caretaker
 //! (direction 10, revocation); `revoke` asks the root actor to revoke that
 //! capability, after which `ls` fails with `Dead`. `run` asks the root
@@ -57,6 +66,8 @@ struct Shell {
     /// connection badge).
     ok: bool,
     disk: bool,
+    /// The system has a network card (`#ready` data word 1).
+    network: bool,
     caps: Names<24>,
     exec: Executor<2, 64>,
     /// A task is running; typed input queues in `ahead` meanwhile.
@@ -77,6 +88,7 @@ static mut SH: Shell = Shell {
     commands: 0,
     ok: true,
     disk: false,
+    network: false,
     caps: Names::new(),
     exec: Executor::new(),
     busy: false,
@@ -254,6 +266,7 @@ async fn crash_service(name: [u8; 128], len: usize) {
     match d.tag {
         t if t == tag!("restarted") => say!("crash {}: the supervisor restarted {} (restart {})", service, service, d.data[0]),
         t if t == tag!("failed") => say!("crash {}: {}", service, core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        t if t == tag!("killed") => say!("crash {}: connection {}'s actor domain killed", service, d.data[0]),
         _ => say!("crash {}: no answer", service),
     }
 }
@@ -285,7 +298,13 @@ async fn revoke() {
 }
 
 async fn run_program(name: [u8; 128], len: usize) {
-    let Ok(a) = ask_buf(cap(tag!("root")), &Message::new(tag!("run")), &name[..len]) else { return };
+    // The program's domain is created under ours, so it dies with this
+    // shell's domain. A session shell also has a `tty` with GRANT: the
+    // program writes there instead of the serial console. Both capabilities
+    // carry GRANT, so they are copied, not moved.
+    let mut m = Message::new(tag!("run"));
+    m.caps = [cap(tag!("tty")), cap(tag!("domain"))];
+    let Ok(a) = ask_buf(cap(tag!("root")), &m, &name[..len]) else { return };
     let d = a.await;
     match d.tag {
         t if t == tag!("exited") => say!("run: the program exited with code {}", d.data[0]),
@@ -380,6 +399,11 @@ async fn netstat() {
         x[3] & 0xffff_ffff,
         x[4]
     );
+    if let Some((x, _)) = shard_sum(tag!("routestats")).await {
+        if x[0] > 0 {
+            say!("netstat: {} connection(s) routed to a holder of their own, {} route(s) in use", x[0], x[1]);
+        }
+    }
     let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };
     if x[0] > 0 {
         say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
@@ -393,6 +417,8 @@ async fn mem() {
     let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("stats"))).await else { return };
     let x = d.data;
     say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x[0] - x[4], x[4], x[1], x[2], x[3]);
+    let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("counts"))).await else { return };
+    say!("mem: {} actor(s), {} domain(s)", d.data[0], d.data[1]);
 }
 
 async fn time() {
@@ -456,6 +482,36 @@ async fn exit() {
     let _ = rt::send(cap(tag!("report")), NO_CAP, &Message::with(tag!("done"), [s.ok as u64, s.commands]));
 }
 
+/// The capability name a command needs, if any.
+fn needs(word: &str, rest: &str) -> Option<u64> {
+    Some(match word {
+        "ls" => tag!("fs"),
+        "run" | "revoke" => tag!("root"),
+        "crash" if !rest.trim().is_empty() => tag!("root"),
+        "crash" | "spin" => tag!("spawn"),
+        "trace" => tag!("tracer"),
+        "ping" | "netstat" | "netloss" => tag!("net"),
+        "names" => tag!("names"),
+        "mem" => tag!("memory"),
+        "time" => tag!("timer"),
+        _ => return None,
+    })
+}
+
+/// A session shell (SSH design, step 1) is granted fewer names than the
+/// console shell: a command whose name it lacks is not permitted. Missing
+/// hardware still answers "no disk" or "no network".
+fn denied(word: &str, rest: &str) -> bool {
+    let s = sh();
+    let Some(name) = needs(word, rest) else { return false };
+    let absent = match word {
+        "ls" | "run" | "revoke" => !s.disk,
+        "ping" | "netstat" | "netloss" => !s.network,
+        _ => false,
+    };
+    !absent && !s.caps.has(name)
+}
+
 /// Run a command line. Commands that wait start a task; the prompt comes
 /// back when it ends.
 fn run(cmd: &str) {
@@ -466,9 +522,13 @@ fn run(cmd: &str) {
     }
     let s = sh();
     s.commands += 1;
-    let net = s.caps.has(tag!("net"));
+    let net = s.network;
+    if denied(word, rest) {
+        say!("{}: not permitted", word);
+        return prompt();
+    }
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -510,6 +570,7 @@ fn run(cmd: &str) {
             }
         }
         "netstat" => return start(netstat(), After::Prompt),
+        "mem" => return start(mem(), After::Prompt),
         "push" if !net => say!("push: no network"),
         "push" => {
             let t = rest.trim().as_bytes();
@@ -524,7 +585,6 @@ fn run(cmd: &str) {
         }
         "echo" => say!("{}", rest),
         "time" => return start(time(), After::Prompt),
-        "mem" => return start(mem(), After::Prompt),
         "crash" if rest.trim().is_empty() => {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);
@@ -613,22 +673,33 @@ fn handle(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("ready") => {
             s.disk = d.data[0] != 0;
+            s.network = d.data[1] != 0;
             say!("Stage shell, running in its own domain. Type help.");
             prompt();
         }
-        t if t == tag!("byte") => {
-            if s.busy || s.ahead_head != s.ahead_tail {
-                // A command is still running: keep the input for later.
-                if s.ahead_tail - s.ahead_head < AHEAD {
-                    s.ahead[s.ahead_tail % AHEAD] = d.data[0] as u8;
-                    s.ahead_tail += 1;
-                }
-            } else {
-                input(d.data[0] as u8);
+        t if t == tag!("byte") => typed(d.data[0] as u8),
+        // A session's terminal sends what was typed as one payload.
+        t if t == tag!("bytes") => {
+            for &b in unsafe { d.payload() } {
+                typed(b);
             }
         }
         t if t == tag!("writable") => unsafe { OUT_BLOCKED = false },
         _ => {}
+    }
+}
+
+/// One typed byte: run it now, or keep it while a command is running.
+fn typed(b: u8) {
+    let s = sh();
+    if s.busy || s.ahead_head != s.ahead_tail {
+        // A command is still running: keep the input for later.
+        if s.ahead_tail - s.ahead_head < AHEAD {
+            s.ahead[s.ahead_tail % AHEAD] = b;
+            s.ahead_tail += 1;
+        }
+    } else {
+        input(b);
     }
 }
 

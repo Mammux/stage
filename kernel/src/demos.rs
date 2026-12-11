@@ -78,7 +78,10 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" | "net" => shell_demo(cx, done, tb),
+        "shell" | "net" | "telnet" | "ssh" => shell_demo(cx, done, tb, 0),
+        "sessions" => shell_demo(cx, done, tb, 4),
+        "entropy" => shell_demo(cx, done, tb, 16),
+        "keys" => shell_demo(cx, done, tb, 32),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -405,6 +408,8 @@ struct PageAligned<T: ?Sized>(T);
 
 /// The initial archive (console, shell, block driver and file system ELF files), page aligned
 /// so its pages can be mapped into the root domain as they are.
+/// The SSH host key's seed (SSH design, step 5), made by build.rs.
+static SECRETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/secrets.img"));
 static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("OUT_DIR"), "/archive.img")));
 
 /// Milestone 5c: boot a user-mode system. The root actor gets the initial
@@ -412,10 +417,18 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// timer, a reporter, the spawn and memory actors, the UART's IRQ line and
 /// the UART's register range. Its ELF loader starts the console driver and
 /// the shell in domains of their own; the shell reports `#done` on `exit`.
-fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+/// The user-mode system with the console shell. `test` adds bits to the
+/// root actor's device word that make it run a test after boot: 4 the
+/// session shells (SSH design, step 1), 16 the entropy actor (step 4),
+/// 32 the host key keeper and the cryptography (step 5).
+/// `telnet=off` at boot: root starts no telnet server (SSH design, step 3).
+pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
+    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6;
     use crate::cap::Cap;
     use crate::domain::Domain;
-    use crate::mem::{paging::PTE_R, virt_to_phys, PAGE_SIZE};
+    use crate::mem::{paging::PTE_R, paging::PTE_W, virt_to_phys, PAGE_SIZE};
     use crate::user;
 
     let svc = crate::SERVICES.get().unwrap();
@@ -433,6 +446,9 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     for i in 0..archive.len().div_ceil(PAGE_SIZE) {
         dom.map_phys(abi::layout::ARCHIVE_BASE + i * PAGE_SIZE, base + i * PAGE_SIZE, PTE_R).expect("map archive");
     }
+    // One writable page with the host key's seed, for the root actor only.
+    dom.alloc_page(abi::layout::SECRETS_BASE, PTE_R | PTE_W).expect("secrets page");
+    dom.write_user(abi::layout::SECRETS_BASE, SECRETS).expect("secrets");
     let root = user::spawn(&dom, h.entries[0] as usize, h.states[0] as usize);
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
@@ -455,15 +471,15 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.trace.expect("trace service"), abi::rights::ALL, 0)));
         // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
-        if svc.blk.is_some() || svc.net.is_some() {
+        if svc.blk.is_some() || svc.net.is_some() || svc.rng.is_some() {
             let _ = t.insert(Cap::Dma(abi::rights::GRANT));
         }
-        for (regs, line) in [svc.blk, svc.net].into_iter().flatten() {
+        for (regs, line) in [svc.blk, svc.net, svc.rng].into_iter().flatten() {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
         }
     }
-    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
+    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1 | (svc.rng.is_some() as u64) << 3 | test;
     let harts = crate::sched::harts().len() as u64;
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices, harts])).unwrap();
 }

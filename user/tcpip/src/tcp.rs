@@ -142,7 +142,10 @@ pub struct Tcb {
     rq: Q,
     /// The peer's FIN came, but `#closed` waits behind queued data.
     pend_closed: bool,
-    _pad2: [u8; 3],
+    /// The route its events take instead of the listener (`#route`): the
+    /// index + 1 in `Tcp::routes`, 0 for none.
+    route: u8,
+    _pad2: [u8; 2],
     /// Acknowledged bytes the listener has not been told about.
     unreported: u32,
     /// Timer wheel links (index + 1), slot (0 = none, 1 + slot) and
@@ -193,6 +196,22 @@ struct Chunk {
     next: u32,
     len: u32,
     data: [u8; CHUNK],
+}
+
+/// Connections whose events go to a holder of their own (`#route`, SSH
+/// design step 2), at most this many at once.
+pub const MAX_ROUTES: usize = 255;
+/// Messages a new holder may get before it gives some back with
+/// `#credit(0, n)` through the connection capability.
+pub const ROUTE_CREDIT: i64 = 32;
+
+/// A connection's own holder: where its `#data`, `#sent` and `#closed`
+/// go, with credit of its own, so one session cannot use up the
+/// listener's.
+#[derive(Clone, Copy)]
+pub struct Route {
+    pub cap: CapSlot,
+    pub credit: i64,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +268,8 @@ fn pend() -> &'static mut [(u32, u16); 2 * MAX_CONNS] {
 /// The TCP layer's own state (the tables above are its too).
 pub struct Tcp {
     pub listeners: [Listener; MAX_LISTENERS],
+    pub routes: [Route; MAX_ROUTES],
+    pub routed: u64,
     secret: u64,
     /// Next never-used record and chunk; freed ones go on free lists.
     conn_hwm: u32,
@@ -284,6 +305,8 @@ impl Tcp {
     pub const fn new() -> Tcp {
         Tcp {
             listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING }; MAX_LISTENERS],
+            routes: [Route { cap: NO_CAP, credit: 0 }; MAX_ROUTES],
+            routed: 0,
             secret: 0,
             conn_hwm: 0,
             conn_free: 0,
@@ -975,17 +998,32 @@ impl Stack {
         &mut self.tcp.listeners[l]
     }
 
+    /// Where connection `i`'s events go, and the credit they use: its
+    /// route's if it has one, else its listener's.
+    fn target(&mut self, i: usize) -> (CapSlot, &mut i64) {
+        match tcb(i).route {
+            0 => {
+                let l = self.listener(i);
+                (l.cap, &mut l.credit)
+            }
+            r => {
+                let r = &mut self.tcp.routes[r as usize - 1];
+                (r.cap, &mut r.credit)
+            }
+        }
+    }
+
     /// Use one message of the connection's listener's credit.
     fn take_credit(&mut self, i: usize) -> bool {
         if let Some(r) = self.ring_of(i) {
             return self.ring_room(r);
         }
-        let l = self.listener(i);
-        if l.credit <= 0 {
+        let (_, credit) = self.target(i);
+        if *credit <= 0 {
             return false;
         }
-        if l.credit != i64::MAX {
-            l.credit -= 1;
+        if *credit != i64::MAX {
+            *credit -= 1;
         }
         true
     }
@@ -997,9 +1035,9 @@ impl Stack {
             self.tcp.send_failures += 1;
             return;
         }
-        let l = self.listener(i);
-        if l.credit != i64::MAX {
-            l.credit += 1;
+        let (_, credit) = self.target(i);
+        if *credit != i64::MAX {
+            *credit += 1;
         }
         self.tcp.send_failures += 1;
     }
@@ -1053,7 +1091,7 @@ impl Stack {
                 let n = (tcb(i).rq.len as usize).min(buf.len());
                 Self::q_peek(&tcb(i).rq, 0, &mut buf[..n]);
                 let m = Message::with(tag!("data"), [i as u64, 0, Self::badge(i)]);
-                let cap = self.listener(i).cap;
+                let cap = self.target(i).0;
                 if rt::send_buf(cap, NO_CAP, &m, &buf[..n]).is_err() {
                     self.refund_credit(i);
                     break;
@@ -1066,7 +1104,7 @@ impl Stack {
                     break;
                 }
                 let m = Message::with(tag!("sent"), [i as u64, tcb(i).unreported as u64, Self::badge(i)]);
-                let cap = self.listener(i).cap;
+                let cap = self.target(i).0;
                 if rt::send(cap, NO_CAP, &m).is_err() {
                     self.refund_credit(i);
                     break;
@@ -1118,7 +1156,7 @@ impl Stack {
             self.tcp.pend_head = self.tcp.pend_head.wrapping_add(1);
             let ready = match self.ring_of(i) {
                 Some(r) => self.ring_room(r),
-                None => self.listener(i).credit > 0,
+                None => *self.target(i).1 > 0,
             };
             if !ready {
                 // Its listener still has no room: to the back, so that
@@ -1137,11 +1175,10 @@ impl Stack {
         if let Some(r) = self.ring_of(i) {
             return self.ring_closed(r, i);
         }
-        let l = self.listener(i);
-        if l.credit != i64::MAX {
-            l.credit -= 1;
+        let (cap, credit) = self.target(i);
+        if *credit != i64::MAX {
+            *credit -= 1;
         }
-        let cap = l.cap;
         let _ = rt::send(cap, NO_CAP, &Message::with(tag!("closed"), [i as u64, 0, Self::badge(i)]));
     }
 
@@ -1160,6 +1197,7 @@ impl Stack {
                 self.tell_closed(i);
             }
         }
+        self.unroute(i);
         let c = tcb(i);
         c.state = State::Free;
         c.in_pend = false;
@@ -1331,7 +1369,7 @@ impl Stack {
             if seq == c.rcv_nxt && !c.peer_fin && data.len() <= c.credit as usize {
                 let mut taken = false;
                 if c.rq.len == 0 && self.ring_of(i).is_none() && self.take_credit(i) {
-                    let cap = self.listener(i).cap;
+                    let cap = self.target(i).0;
                     let m = Message::with(tag!("data"), [i as u64, 0, Self::badge(i)]);
                     taken = rt::send_buf(cap, NO_CAP, &m, data).is_ok();
                     if !taken {
@@ -1547,6 +1585,53 @@ impl Stack {
             c.state = State::Closing;
             self.output(i);
         }
+    }
+
+    /// `#route` through connection `i`'s capability, with caps [holder]:
+    /// its `#data`, `#sent` and `#closed` go to `holder` from now on, with
+    /// `ROUTE_CREDIT` messages of credit of its own. Routing again moves
+    /// them once more. Not for connections that belong to a socket ring.
+    pub fn tcp_route(&mut self, i: usize, holder: CapSlot) -> Result<(), Error> {
+        if self.ring_of(i).is_some() || holder == NO_CAP {
+            return Err(Error::BadCap);
+        }
+        let r = match tcb(i).route {
+            0 => self.tcp.routes.iter().position(|r| r.cap == NO_CAP).ok_or(Error::Full)?,
+            r => r as usize - 1,
+        };
+        let cap = rt::keep(holder)?;
+        let old = core::mem::replace(&mut self.tcp.routes[r], Route { cap, credit: ROUTE_CREDIT });
+        if old.cap != NO_CAP {
+            let _ = rt::drop_cap(old.cap);
+        }
+        tcb(i).route = r as u8 + 1;
+        self.tcp.routed += 1;
+        // Anything that waited for the listener's credit may go now.
+        self.deliver(i);
+        Ok(())
+    }
+
+    /// `#credit(0, n)` through a routed connection's capability.
+    pub fn route_credit(&mut self, i: usize, n: u64) {
+        if let r @ 1.. = tcb(i).route {
+            let c = &mut self.tcp.routes[r as usize - 1].credit;
+            *c = c.saturating_add(n.min(i64::MAX as u64) as i64);
+            self.flush_pending();
+        }
+    }
+
+    /// The connection is gone: its route's holder is dropped.
+    fn unroute(&mut self, i: usize) {
+        if let r @ 1.. = tcb(i).route {
+            let route = core::mem::replace(&mut self.tcp.routes[r as usize - 1], Route { cap: NO_CAP, credit: 0 });
+            let _ = rt::drop_cap(route.cap);
+            tcb(i).route = 0;
+        }
+    }
+
+    /// Routes in use.
+    pub fn routes_used(&self) -> u64 {
+        self.tcp.routes.iter().filter(|r| r.cap != NO_CAP).count() as u64
     }
 
     pub fn tcp_listen(&mut self, port: u16, cap: CapSlot, credit: u64) -> Result<(), Error> {

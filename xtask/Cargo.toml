@@ -7,4 +7,5 @@ publish = false
 
 [dependencies]
 abi = { package = "stage-abi", path = "../abi" }
+sshcrypto = { package = "stage-sshcrypto", path = "../sshcrypto" }
 libc = "0.2"
