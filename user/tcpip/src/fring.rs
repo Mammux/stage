@@ -102,7 +102,7 @@ impl Stack {
         if f.tx_nfree == 0 {
             // Ask for a wake-up when the driver takes submissions, then
             // look once more in case it just did.
-            let _ = f.ring().want_sq_room();
+            f.ring().want_sq_taken();
             f.reclaim();
             if f.tx_nfree == 0 {
                 return false;

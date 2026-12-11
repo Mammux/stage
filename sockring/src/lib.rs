@@ -359,6 +359,16 @@ impl Ring {
         Self::want(&h.sq_room_armed, &h.sq_head, &h.sq_tail, SQ_LEN)
     }
 
+    /// The server waits for the stack to take submissions, whatever room
+    /// the queue has (a frame ring's server waits for transmit chunks,
+    /// which come back as the stack takes their entries). The caller looks
+    /// again at what was taken after this, as the wake-up may have been
+    /// missed just before.
+    pub fn want_sq_taken(&self) {
+        self.header().sq_room_armed.0.swap(1, SeqCst);
+        fence(SeqCst);
+    }
+
     /// The stack took submissions: true if the server waits and should
     /// get a wake-up.
     pub fn sq_room_wake_needed(&self) -> bool {
