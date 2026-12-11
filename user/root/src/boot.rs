@@ -71,16 +71,17 @@ const NET_VA: u64 = 0x1000_0000;
 /// The supervised children.
 const BLK: usize = 0;
 const FS: usize = 1;
+pub const FS_CHILD: usize = FS;
 /// At most this many restarts in `PERIOD_S` seconds.
 const INTENSITY: usize = 3;
 const PERIOD_S: u64 = 10;
 
-struct Boot {
+pub struct Boot {
     started: bool,
     booted: bool,
-    timebase: u64,
+    pub timebase: u64,
     archive_len: usize,
-    disk: bool,
+    pub disk: bool,
     net: bool,
     console: CapSlot,
     blk_mmio: CapSlot,
@@ -88,6 +89,10 @@ struct Boot {
     net_stack: CapSlot,
     /// A shell's `#crash`: the child and the shell's continuation.
     crash: Option<(usize, CapSlot)>,
+    /// The console shell, and whether to run the session test after boot
+    /// (`demo=sessions`).
+    pub shell: CapSlot,
+    sessions: bool,
 }
 
 static mut B: Boot = Boot {
@@ -102,6 +107,8 @@ static mut B: Boot = Boot {
     names: None,
     net_stack: NO_CAP,
     crash: None,
+    shell: NO_CAP,
+    sessions: false,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
@@ -110,13 +117,13 @@ static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
 
 /// The root actor's state. Tasks call these afresh after every `.await`.
-fn b() -> &'static mut Boot {
+pub fn b() -> &'static mut Boot {
     unsafe { &mut *core::ptr::addr_of_mut!(B) }
 }
-fn sup() -> &'static mut Supervisor<2> {
+pub fn sup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
 }
-fn exec() -> &'static mut Executor<4, 192> {
+pub fn exec() -> &'static mut Executor<4, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -124,14 +131,14 @@ pub fn active() -> bool {
     b().started
 }
 
-fn fail(what: &str) {
+pub fn fail(what: &str) {
     println!("root: boot failed: {}", what);
     let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [0, 0]));
 }
 
 /// Ask and wait: the answer, or the error it carries (`Dead` if the
 /// request broke).
-async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
+pub async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
     let d = ask(target, m)?.await;
     if d.kind == kind::BROKEN {
         return Err(Error::Dead);
@@ -221,6 +228,18 @@ pub fn load(elf: &[u8], dom: CapSlot) -> Result<u64, &'static str> {
 /// (tcpip's connections); these use bit 62 plus a client number.
 pub const CLIENT: u64 = 1 << 62;
 
+/// Client badges of the root actor (SSH design, step 1): the console
+/// shell's (all operations), an admin session's and a user session's
+/// (`#ls` and `#run` only).
+pub const ROOT_CONSOLE: u64 = CLIENT | 4;
+pub const ROOT_ADMIN: u64 = CLIENT | 6;
+pub const ROOT_USER: u64 = CLIENT | 7;
+
+/// May a request with this badge `#revoke` and `#crash`?
+pub fn admin(badge: u64) -> bool {
+    badge == ROOT_CONSOLE || badge == ROOT_ADMIN
+}
+
 /// A badged, SEND-only copy of `slot` for a client: it can neither pass
 /// the capability on, re-badge it, nor kill the actor behind it.
 pub fn client(slot: CapSlot, n: u64) -> CapSlot {
@@ -232,7 +251,7 @@ pub fn client(slot: CapSlot, n: u64) -> CapSlot {
 
 /// A copy of `slot` with only `r` (for kernel services, which ignore
 /// badges, and for domain and DMA capabilities, which have none).
-fn only(slot: CapSlot, r: u8) -> CapSlot {
+pub fn only(slot: CapSlot, r: u8) -> CapSlot {
     rt::mint(slot, 0, r).unwrap_or_else(|_| {
         println!("root: cannot mint an attenuated capability");
         NO_CAP
@@ -240,11 +259,11 @@ fn only(slot: CapSlot, r: u8) -> CapSlot {
 }
 
 /// `#grant` with named capabilities (`rt::names`).
-fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<(), &'static str> {
+pub fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<(), &'static str> {
     rt::names::grant(to, caps).map(|_| ()).map_err(|_| "grant")
 }
 
-fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Error> {
+pub fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Error> {
     let mut m = Message::with(tag, [data]);
     m.caps = caps;
     rt::send(to, NO_CAP, &m).map(|_| ())
@@ -254,8 +273,16 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Err
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
 async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
+    load_under(name, NO_CAP).await
+}
+
+/// `load_program` with the new domain created under `parent` (a domain
+/// capability with SPAWN, or `NO_CAP`): destroying the parent destroys it.
+pub async fn load_under(name: &str, parent: CapSlot) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::new(tag!("domain"))).await?;
+    let mut m = Message::new(tag!("domain"));
+    m.caps[1] = parent;
+    let d = call(SPAWN, &m).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -458,10 +485,10 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
     grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start shell")?;
     named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))])?;
     named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))])?;
-    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (0, NO_CAP)])?;
+    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (tag!("memory"), only(MEMORY, rights::SEND))])?;
     // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
     // the trace service, `names` to the name server.
-    named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
+    named(shell, [(tag!("root"), client(SELF, ROOT_CONSOLE & !CLIENT)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
     if let Some(n) = b().names {
         named(shell, [(tag!("names"), n.client().unwrap_or(NO_CAP)), (0, NO_CAP)])?;
     }
@@ -474,15 +501,24 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         // `ping`, `netstat` and `netloss` go to the stack.
         named(shell, [(tag!("net"), client(b().net_stack, 5)), (0, NO_CAP)])?;
     }
-    grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
+    ready(shell).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");
+    b().shell = shell;
     b().booted = true;
     Ok(())
 }
 
+/// `#ready(disk, network)`: the shell may show its prompt.
+pub fn ready(shell: CapSlot) -> Result<u64, Error> {
+    rt::send(shell, NO_CAP, &Message::with(tag!("ready"), [b().disk as u64, b().net as u64]))
+}
+
 async fn boot_task() {
     if let Err(what) = boot().await {
-        fail(what);
+        return fail(what);
+    }
+    if b().sessions {
+        crate::sessions::test().await;
     }
 }
 
@@ -492,6 +528,9 @@ fn crash(d: &Delivery) {
     let refuse = |why: &[u8]| {
         let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
     };
+    if !admin(d.badge) {
+        return refuse(b"not permitted");
+    }
     // SAFETY: the payload belongs to this delivery.
     let label = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
     let Some(i) = sup().index(label).filter(|_| b().disk) else {
@@ -517,6 +556,9 @@ pub fn handle(d: &'static Delivery) {
     if exec().deliver(d) {
         return;
     }
+    if crate::sessions::handle(d) {
+        return;
+    }
     let b = b();
     if d.tag == tag!("boot") && !b.started && d.is_request() {
         b.started = true;
@@ -524,6 +566,7 @@ pub fn handle(d: &'static Delivery) {
         b.timebase = d.data[1];
         b.disk = d.data[2] & 1 != 0;
         b.net = d.data[2] & 2 != 0;
+        b.sessions = d.data[2] & 4 != 0;
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,

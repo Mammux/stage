@@ -78,7 +78,8 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" | "net" => shell_demo(cx, done, tb),
+        "shell" | "net" => shell_demo(cx, done, tb, false),
+        "sessions" => shell_demo(cx, done, tb, true),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -412,7 +413,9 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// timer, a reporter, the spawn and memory actors, the UART's IRQ line and
 /// the UART's register range. Its ELF loader starts the console driver and
 /// the shell in domains of their own; the shell reports `#done` on `exit`.
-fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+/// The user-mode system with the console shell. With `sessions`, the
+/// root actor also runs the session shell test (SSH design, step 1).
+fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, sessions: bool) {
     use crate::cap::Cap;
     use crate::domain::Domain;
     use crate::mem::{paging::PTE_R, virt_to_phys, PAGE_SIZE};
@@ -463,7 +466,7 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
         }
     }
-    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
+    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1 | (sessions as u64) << 2;
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices])).unwrap();
 }
 

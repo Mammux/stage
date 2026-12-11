@@ -30,6 +30,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | step 1 of 8 (session shells) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -50,6 +51,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
+| sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -830,3 +832,34 @@ the hart already runs that table with a current ASID.
   `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
+
+## Remote shells (SSH design)
+
+The plan is in the design document "Stage SSH server design": a telnet
+server first, then SSH, each session a shell of its own in a domain of
+its own with only the capabilities its login profile allows. All of it
+comes in one PR, one commit per step.
+
+Step 1, session shells:
+
+* **Child domains.** The spawn actor's `#domain` takes a parent domain
+  (with SPAWN) in caps[1]. Destroying a domain destroys the domains
+  created under it first, depth first, so a server that dies takes its
+  sessions with it, and a program run from a session dies with the session.
+* **The shell as a session shell.** The same program, started again in a
+  new domain with fewer names. A command whose capability it lacks answers
+  "not permitted"; missing hardware still says "no disk" or "no network".
+  A terminal sends typed text as `#bytes` with a payload. `run` passes the
+  shell's `tty` (a session's terminal, with GRANT) and its own domain, so
+  the program writes to the session and lives under it. `mem` shows the
+  memory actor's `#stats`.
+* **Root badges.** The console shell's root capability has badge 4; badge 6
+  (admin session) and 7 (user session) are new. `#revoke` and `#crash`
+  answer "not permitted" except to badges 4 and 6.
+* **demo=sessions.** The root actor plays the server: it makes two user
+  sessions under a server domain, types into them through `#bytes`, and
+  checks what their terminals receive.
+
+Lesson: a capability with GRANT is copied when sent, so the sender still
+holds one. Root drops its copies of a session's domain and terminal after
+wiring the shell, or the session's domain is never freed.

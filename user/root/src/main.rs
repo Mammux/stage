@@ -13,6 +13,7 @@ mod boot;
 mod proxies;
 mod revoke;
 mod run;
+mod sessions;
 mod supervise;
 mod unref;
 

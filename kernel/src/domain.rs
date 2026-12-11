@@ -8,7 +8,7 @@
 //! `abi::layout`. A handler runs to completion on its hart, so one stack and
 //! one receive page per hart suffice however many actors the domain has.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
@@ -59,6 +59,9 @@ pub struct Domain {
     pub dead: AtomicBool,
     /// How long one handler of the domain may run, in timer ticks.
     pub slice: AtomicU64,
+    /// Domains created under this one (`#domain` with this domain as the
+    /// parent): destroyed with it (SSH design, step 1).
+    children: Mutex<Vec<Weak<Domain>>>,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -91,6 +94,7 @@ impl Domain {
             traced: AtomicBool::new(true),
             dead: AtomicBool::new(false),
             slice: AtomicU64::new(crate::timer::ms_to_ticks(DEFAULT_SLICE_MS.load(Relaxed))),
+            children: Mutex::new(Vec::new()),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -386,8 +390,17 @@ impl Domain {
     /// also drops any capability the domain held to itself, so once its
     /// actors are freed and nobody else holds a domain capability to it,
     /// its memory and page table go back too (`Drop`).
+    ///
+    /// Domains created under this one are destroyed first, depth first, so
+    /// a server that dies takes the sessions it made with it.
     pub fn destroy(&self) {
         self.dead.store(true, SeqCst);
+        let children = core::mem::take(&mut *self.children.lock());
+        for c in children {
+            if let Some(c) = c.upgrade() {
+                c.destroy();
+            }
+        }
         self.kill_all();
         let caps = self.caps.lock().take_where(|_| true);
         for c in caps {
@@ -395,6 +408,20 @@ impl Domain {
                 r.break_with(abi::BrokenReason::DomainDestroyed);
             }
         }
+    }
+
+    /// Record `child` as created under this domain. Fails once this domain
+    /// is destroyed: the check and the push happen under the lock that
+    /// `destroy` takes after marking the domain dead.
+    pub fn adopt(&self, child: &Arc<Domain>) -> Result<(), abi::Error> {
+        let mut c = self.children.lock();
+        if self.dead.load(SeqCst) {
+            return Err(abi::Error::Dead);
+        }
+        // Forget children that are gone already.
+        c.retain(|w| w.strong_count() != 0);
+        c.push(Arc::downgrade(child));
+        Ok(())
     }
 
     /// End every actor of the domain.

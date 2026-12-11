@@ -211,6 +211,9 @@ const TESTS: &[Test] = &[
         check: None,
         net: Some(("netloss 10\r", "netloss: dropping")),
     },
+    // SSH design, step 1: two session shells with the user profile beside
+    // the console shell, ended by exit and by killing their domains.
+    Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

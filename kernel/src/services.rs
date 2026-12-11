@@ -13,10 +13,13 @@
 //! `#ok`; `#phys(va)` with a DMA cap in caps[1]
 //! replies with the physical address behind `va` (for virtqueues and DMA
 //! buffers); `#sync` just replies, to tell a sender
-//! that everything it sent before has been done.
+//! that everything it sent before has been done; `#stats` answers
+//! `#stats(heap bytes in use, frames in use, frames, live buffers, bytes
+//! of pooled envelope nodes)`.
 //!
 //! Banker (milestone 6): `#domain(cpu_ms, pages, kmem_bytes)` may carry a banker actor
-//! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
+//! cap in caps[0], and a parent domain capability with SPAWN in caps[1]:
+//! destroying the parent destroys the new domain too (SSH design, step 1); the banker answers `#exhausted` with `#grant(ms)` or
 //! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
 //!
 //! Domain capabilities carry rights (design review 2, change I): `#actor`
@@ -52,12 +55,26 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let reply = env.reply.take();
         let d = env.msg.data;
         let res = match env.msg.tag {
-            t if t == tag!("domain") => match Domain::new() {
-                Ok(dom) => {
-                    budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
-                    Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
-                }
-                Err(_) => Err(Error::Full),
+            t if t == tag!("domain") => match &env.caps[1] {
+                // A parent domain needs SPAWN; anything else there is refused.
+                Some(Cap::Domain(_, r)) if r & rights::SPAWN == 0 => Err(Error::BadCap),
+                Some(c) if !matches!(c, Cap::Domain(..)) => Err(Error::BadCap),
+                parent => match Domain::new() {
+                    Ok(dom) => {
+                        let adopted = match parent {
+                            Some(Cap::Domain(p, _)) => p.adopt(&dom),
+                            _ => Ok(()),
+                        };
+                        match adopted {
+                            Ok(()) => {
+                                budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
+                                Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Err(_) => Err(Error::Full),
+                },
             },
             t if t == tag!("grant") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
@@ -174,6 +191,19 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         }
         let res = match (env.msg.tag, dom) {
             (t, _) if t == tag!("sync") => ok(),
+            // `#stats`: kernel heap bytes in use, frames in use, frames in
+            // all, live buffers, bytes of envelope nodes in the per-hart
+            // pools (to check that load leaves nothing behind).
+            (t, _) if t == tag!("stats") => {
+                let (used, frames) = crate::mem::frame::stats();
+                let live = crate::buf::LIVE.load(core::sync::atomic::Ordering::Relaxed);
+                // Envelope nodes stay in their hart's pool for reuse once
+                // allocated; report them apart from the rest of the heap.
+                let node = core::mem::size_of::<lockfree::mailbox::Node<crate::actor::Envelope>>();
+                let pooled = crate::sched::pools().iter().map(|p| p.created() * node).sum::<usize>() as u64;
+                let m = Message::with(tag!("stats"), [crate::mem::heap_used() as u64, used as u64, frames as u64, live, pooled]);
+                Ok((m, None))
+            }
             (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
                 Some(b) => {
                     let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);
