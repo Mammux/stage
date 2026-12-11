@@ -61,7 +61,8 @@ const ADMIN: [(u64, u64); 15] = [
     (tag!("timer"), tag!("timer")),
     (tag!("spawn"), tag!("spawn")),
     (tag!("memory"), tag!("memory")),
-    (tag!("fs"), tag!("fs")),
+    // Direction 13: the admin profile may write files.
+    (tag!("fs"), tag!("fsw")),
     (tag!("root"), tag!("admin")),
     (tag!("names"), tag!("names")),
     (tag!("tracer"), tag!("tracer")),

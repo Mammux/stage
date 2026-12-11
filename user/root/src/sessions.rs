@@ -189,7 +189,7 @@ pub async fn test() {
     c.check(wait_for(1, "hello from b").await && !seen(0, "hello from b"), "session b answers on its terminal only");
 
     // Session a, user profile: what it may do, and what it may not.
-    typed(sh_a, "ls\rrun hello\rrevoke\rcrash blk\rnames\rtrace on\rping\rtime\recho end of a\r");
+    typed(sh_a, "ls\rrun hello\rrevoke\rcrash blk\rnames\rtrace on\rping\rtime\rwrite mine no\rrm readme\recho end of a\r");
     let finished = wait_for(0, "end of a").await;
     c.check(finished && seen(0, "file(s)"), "ls lists the disk");
     c.check(seen(0, "first primes") && seen(0, "exited with code 0"), "run hello writes to the session's terminal and exits");
@@ -199,6 +199,8 @@ pub async fn test() {
         "names, trace and ping are not permitted without their capabilities",
     );
     c.check(seen(0, "time: "), "time works");
+    // Direction 13: the user profile's file system capability reads only.
+    c.check(seen(0, "write mine: not permitted") && seen(0, "rm readme: not permitted"), "the file system refuses write and rm to the user profile");
 
     // Session b exits: its report capability hears `#done`. Then its
     // domain is killed, as a server would after the session ended.

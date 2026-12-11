@@ -15,7 +15,7 @@
 //!   it (`raw.rs`).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -113,16 +113,48 @@ fn free_port() -> u16 {
 /// QEMU for `kernel`. The network card is on slirp with ports forwarded
 /// from `port`, or with `raw`, on that Unix socket (QEMU listens; frames
 /// go with a 4-byte length in front).
-fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>) -> Command {
+/// The disk QEMU gets: the image the build made, with writes thrown away
+/// when QEMU exits (`None`, for tests), or a file of its own that keeps
+/// them (direction 13).
+fn disk_arg(disk: Option<&Path>) -> String {
+    match disk {
+        Some(p) => format!("file={},if=none,format=raw,id=hd0", p.display()),
+        None => format!("file={},if=none,format=raw,id=hd0,snapshot=on", root().join("target/disk.img").display()),
+    }
+}
+
+/// The disk `cargo xtask run` and `gdb` use (direction 13): a copy of the
+/// build's image that keeps what the guest writes. It is made afresh when
+/// it is missing or when the build's image has different contents (the
+/// programs or web files on it changed), not on every build.
+fn working_disk() -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let built = root().join("target/disk.img");
+    let disk = root().join("target/disk-rw.img");
+    let from = root().join("target/disk-rw.from");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read(&built).expect("the build's disk image").hash(&mut h);
+    let id = format!("{:016x}", h.finish());
+    if !disk.exists() || std::fs::read_to_string(&from).ok().as_deref() != Some(id.as_str()) {
+        std::fs::copy(&built, &disk).expect("copy the disk image");
+        std::fs::write(&from, &id).expect("write target/disk-rw.from");
+        println!("disk: fresh copy of the build's image in {} (writes are kept there)", disk.display());
+    } else {
+        println!("disk: {} (writes are kept; delete it to start over)", disk.display());
+    }
+    disk
+}
+
+fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>, disk: Option<&Path>) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
     c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
         .arg(kernel)
         // Milestone 7: the disk image the kernel build writes, as a modern
-        // (virtio 1.0) virtio-mmio block device.
+        // (virtio 1.0) virtio-mmio block device; writable since direction 13.
         .args(["-global", "virtio-mmio.force-legacy=false", "-drive"])
-        .arg(format!("file={},if=none,format=raw,id=hd0,readonly=on", root().join("target/disk.img").display()))
+        .arg(disk_arg(disk))
         .args(["-device", "virtio-blk-device,drive=hd0"])
         // A virtio-net card on QEMU's user network (guest 10.0.2.15,
         // gateway 10.0.2.2), with host port `port` forwarded to the
@@ -191,6 +223,46 @@ fn shell_input() -> Vec<u8> {
         .to_vec()
 }
 
+/// Direction 13, first boot on a fresh copy of the disk: write a file,
+/// replace it, write and remove another, copy 1 MiB.
+const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\rexit\r";
+/// Second boot: read it all back, then start another 1 MiB copy, during
+/// which the test kills QEMU.
+const STORAGE_2: &str = "ls\rcat notes.txt\rsum www/large.txt\rsum big\rcp www/large.txt torn\r";
+const STORAGE_KILL: &str = "cp: copying 1048576 byte(s) from www/large.txt to torn";
+/// Third boot: what the crash left.
+const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
+
+/// Direction 13: three boots on one writable copy of the disk image. The
+/// output is all three, plus `host: storage:` lines for what only the
+/// host can compare across boots.
+fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
+    let disk = root().join(format!("target/storage-test-{smp}.img"));
+    std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
+    let limit = Duration::from_secs(t.secs);
+    let run = |input: &str, stop| run_until(qemu(k, smp, boot, free_port(), None, Some(&disk)), limit, input.as_bytes(), t.ready, None, stop);
+    let (ok1, out1) = run(STORAGE_1, None);
+    let (_, out2) = run(STORAGE_2, Some(STORAGE_KILL));
+    let (ok3, out3) = run(STORAGE_3, None);
+    let _ = std::fs::remove_file(&disk);
+    let sum = |out: &str, name: &str| {
+        let p = format!("sum: {name} ");
+        out.lines().find_map(|l| l.split_once(p.as_str()).map(|(_, r)| r.trim().to_string()))
+    };
+    let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).map(|l| l.split_once("directory").map(|(_, r)| r.to_string()).unwrap_or_default());
+    let mut report = String::new();
+    let mut check = |what: &str, ok: bool| report.push_str(&format!("host: storage: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("the second boot reads notes.txt as the first boot left it", out2.contains("hello again from the first boot"));
+    let (orig, copy) = (sum(&out2, "www/large.txt"), sum(&out2, "big"));
+    check("the 1 MiB copy reads back the same after a reboot", orig.is_some() && orig == copy);
+    check("the second boot was killed during a copy", out2.contains("<killed>") && !out2.contains("byte(s) to torn"));
+    check("after the kill, the torn copy is not on the disk", !out3.contains("  torn ") && out3.contains("hello again from the first boot"));
+    check("after the kill, the directory is the one from before", dir(&out2).is_some() && dir(&out2) == dir(&out3));
+    check("after the kill, the earlier copy is intact", sum(&out3, "big") == orig && orig.is_some());
+    let out = format!("{out1}\n----- second boot -----\n{out2}\n----- third boot -----\n{out3}\n{report}");
+    (ok1 && ok3, out)
+}
+
 /// Milestone 8: the trace of `run hello` shows the causal chain from the
 /// UART interrupt to the disk read to the reply.
 fn check_trace(out: &str) -> Result<String, String> {
@@ -204,7 +276,7 @@ fn check_trace(out: &str) -> Result<String, String> {
 /// through the root actor's own capability, still works.
 fn check_revoke(out: &str) -> Result<String, String> {
     let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
-    let listed = at("file(s)", 0)?;
+    let listed = at("file(s), ", 0)?;
     let revoked = at("revoke: the root actor revoked our file system capability", listed)?;
     let dead = at("ls: Dead", revoked)?;
     at("exited with code 0", dead)?;
@@ -221,10 +293,10 @@ fn check_revoke(out: &str) -> Result<String, String> {
 fn check_supervise(out: &str) -> Result<String, String> {
     let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
     let blk = at("crash blk: the supervisor restarted blk (restart 1)", 0)?;
-    let listed = at("file(s)\r\n", blk)?;
+    let listed = at("file(s), ", blk)?;
     let ran = at("exited with code 0", listed)?;
     let fs = at("crash fs: the supervisor restarted fs (restart 1)", ran)?;
-    let listed = at("file(s)\r\n", fs)?;
+    let listed = at("file(s), ", fs)?;
     let ran = at("exited with code 0", listed)?;
     // blk and fs, then the web workers when the network is up (one per hart).
     at(" registered: blk fs", ran)?;
@@ -401,6 +473,11 @@ fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
     step("a (user): names not permitted", a.until("names: not permitted", 10), &mut out);
     b.say("names\n");
     step("b (admin): names answered", b.until("names:", 10) && !b.until("names: not permitted", 1), &mut out);
+    // Direction 13: only the admin profile's file system capability writes.
+    a.say("write a.txt from a\n");
+    step("a (user): write not permitted", a.until("write a.txt: not permitted", 10), &mut out);
+    b.say("write b.txt from b\n");
+    step("b (admin): write permitted", b.until("write: b.txt now has", 10), &mut out);
     b.say("revoke\n");
     step("b (admin): revoke permitted", b.until("revoke: the root actor revoked", 10), &mut out);
     // Kill a's connection actor's domain mid-session: a ends, b goes on.
@@ -926,6 +1003,15 @@ const TESTS: &[Test] = &[
         net: None,
     },
     Test {
+        args: "demo=shell disk=keep",
+        secs: 90,
+        input: no_input,
+        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk",
+        ready: "stage> ",
+        check: None,
+        net: None,
+    },
+    Test {
         args: "demo=net",
         secs: 60,
         input: net_input,
@@ -1006,7 +1092,7 @@ const TESTS: &[Test] = &[
         args: "demo=ssh",
         secs: 240,
         input: exit_input,
-        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|host: ssh stranger: key refused|host: ssh a (user): logged in, prompt|host: ssh b (admin): logged in, prompt|host: ssh a (user): ls listed the disk|host: ssh a (user): run hello ran|host: ssh a (user): revoke not permitted|host: ssh a (user): names not permitted|host: ssh b (admin): names answered|host: ssh b (admin): revoke permitted|host: ssh a (user): ended when its connection actor was killed|host: ssh b (admin): still works after a was killed|host: ssh b (admin): exit ended the session with status 0|host: ssh idle: closed after the 30 s login grace time|did not log in within 30 s|sshd: keys exchanged (strict kex)|sshd: refused a public key that is not in authorized_keys|with the user profile|with the admin profile|actor domain killed on request|(its connection actor went down)|(the shell exited)",
+        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|host: ssh stranger: key refused|host: ssh a (user): logged in, prompt|host: ssh b (admin): logged in, prompt|host: ssh a (user): ls listed the disk|host: ssh a (user): run hello ran|host: ssh a (user): revoke not permitted|host: ssh a (user): names not permitted|host: ssh b (admin): names answered|host: ssh a (user): write not permitted|host: ssh b (admin): write permitted|host: ssh b (admin): revoke permitted|host: ssh a (user): ended when its connection actor was killed|host: ssh b (admin): still works after a was killed|host: ssh b (admin): exit ended the session with status 0|host: ssh idle: closed after the 30 s login grace time|did not log in within 30 s|sshd: keys exchanged (strict kex)|sshd: refused a public key that is not in authorized_keys|with the user profile|with the admin profile|actor domain killed on request|(its connection actor went down)|(the shell exited)",
         ready: "stage> ",
         check: Some(check_telnet),
         net: Some(("mem\r", "mem: kernel heap", talk_ssh)),
@@ -1047,13 +1133,15 @@ fn main() {
                     telnet_port(net_port())
                 ),
             }
-            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref()).status().expect("run qemu");
+            let disk = working_disk();
+            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref(), Some(&disk)).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let mut q = qemu(&k, o.smp, &o.args, net_port(), None);
+            let disk = working_disk();
+            let mut q = qemu(&k, o.smp, &o.args, net_port(), None, Some(&disk));
             q.args(["-s", "-S"]).stdin(Stdio::null());
             let mut child = q.spawn().expect("run qemu");
             let gdb = ["riscv64-unknown-elf-gdb", "gdb-multiarch"]
@@ -1085,7 +1173,11 @@ fn main() {
                     // A test whose arguments say `load=raw` gets the card on
                     // a socket of its own (named after the port).
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref()), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    let (ok, out) = if args.contains("disk=keep") {
+                        storage_test(&k, smp, &boot, t)
+                    } else {
+                        run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref(), None), Duration::from_secs(t.secs), &(t.input)(), t.ready, net)
+                    };
                     if let Some(p) = raw {
                         // That QEMU is gone: a later test may get the same
                         // port, and must not reuse its connection.
@@ -1096,7 +1188,7 @@ fn main() {
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
-                    for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
+                    for line in out.lines().filter(|l| l.contains("RESULT") || l.starts_with("cp: ") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
                         println!("       {line}");
                     }
                     match checked {
@@ -1121,7 +1213,7 @@ fn main() {
             let k = build_kernel(o.release);
             let input = o.input.unwrap_or_else(|| "run hello".into());
             let typed = format!("{}\rtrace dump\rexit\r", input.replace('\n', "\r").trim_end_matches('\r'));
-            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
+            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None, None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
             let t = trace::parse(&out, &root());
             if t.events.is_empty() {
                 println!("{out}\nno trace in the output");
@@ -1210,7 +1302,13 @@ fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
+fn run_with_timeout(cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
+    run_until(cmd, limit, input, ready, net, None)
+}
+
+/// `run_with_timeout`, and if `stop` appears in the output, kill QEMU at
+/// once, as if the power failed (counts as success).
+fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>, stop: Option<&str>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -1269,6 +1367,14 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
     let ok = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st.success();
+        }
+        if let Some(m) = stop {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains(m) {
+                let _ = child.kill();
+                let _ = child.wait();
+                out.lock().unwrap().extend_from_slice(b"\n<killed>");
+                break true;
+            }
         }
         if start.elapsed() > limit {
             let _ = child.kill();
