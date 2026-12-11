@@ -14,7 +14,6 @@
 //!   the disk image as `authorized_keys`.
 
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -41,7 +40,9 @@ fn string(out: &mut Vec<u8>, s: &[u8]) {
 
 fn random(n: usize) -> Vec<u8> {
     let mut b = vec![0u8; n];
-    fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).expect("reading /dev/urandom for an SSH key");
+    // The operating system's generator, wherever the build runs (Linux,
+    // macOS, Windows): getrandom picks the right call.
+    getrandom::fill(&mut b).expect("random bytes for an SSH key");
     b
 }
 
@@ -142,7 +143,7 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
     if !file.exists() {
         write_private(&file, openssh_private(&s, "stage-test_stranger").as_bytes());
     }
-    let own = std::env::var("STAGE_SSH_KEYS").ok().map(Into::into).or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".ssh/id_ed25519.pub")));
+    let own = std::env::var("STAGE_SSH_KEYS").ok().map(Into::into).or_else(|| std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).ok().map(|h| Path::new(&h).join(".ssh").join("id_ed25519.pub")));
     if let Some(path) = own {
         println!("cargo:rerun-if-changed={}", path.display());
         if let Ok(text) = fs::read_to_string(&path) {
