@@ -292,8 +292,14 @@ pub mod layout {
     pub const STACK_BASE: usize = 0x3E_0000_0000;
     pub const STACK_SIZE: usize = 16 * 1024;
     pub const STACK_STRIDE: usize = 64 * 1024;
+    /// The most a domain may grow its stacks to with the memory actor's
+    /// `#stack`, which leaves a guard of at least 16 KiB below each.
+    pub const STACK_MAX: usize = 48 * 1024;
     /// The initial archive, mapped read-only into the root domain.
     pub const ARCHIVE_BASE: usize = 0x20_0000_0000;
+    /// One page of secrets in the root domain (SSH design, step 5): the
+    /// host key's 32-byte seed. The root actor passes it on and wipes it.
+    pub const SECRETS_BASE: usize = 0x28_0000_0000;
     /// Buffers (memory `#alloc_buf`): each has one address here, the same
     /// in every domain it is mapped into.
     pub const BUF_BASE: usize = 0x30_0000_0000;

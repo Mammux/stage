@@ -81,6 +81,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "shell" | "net" => shell_demo(cx, done, tb, 0),
         "sessions" => shell_demo(cx, done, tb, 4),
         "entropy" => shell_demo(cx, done, tb, 16),
+        "keys" => shell_demo(cx, done, tb, 32),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -407,6 +408,8 @@ struct PageAligned<T: ?Sized>(T);
 
 /// The initial archive (console, shell, block driver and file system ELF files), page aligned
 /// so its pages can be mapped into the root domain as they are.
+/// The SSH host key's seed (SSH design, step 5), made by build.rs.
+static SECRETS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/secrets.img"));
 static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("OUT_DIR"), "/archive.img")));
 
 /// Milestone 5c: boot a user-mode system. The root actor gets the initial
@@ -416,11 +419,12 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// the shell in domains of their own; the shell reports `#done` on `exit`.
 /// The user-mode system with the console shell. `test` adds bits to the
 /// root actor's device word that make it run a test after boot: 4 the
-/// session shells (SSH design, step 1), 16 the entropy actor (step 4).
+/// session shells (SSH design, step 1), 16 the entropy actor (step 4),
+/// 32 the host key keeper and the cryptography (step 5).
 fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     use crate::cap::Cap;
     use crate::domain::Domain;
-    use crate::mem::{paging::PTE_R, virt_to_phys, PAGE_SIZE};
+    use crate::mem::{paging::PTE_R, paging::PTE_W, virt_to_phys, PAGE_SIZE};
     use crate::user;
 
     let svc = crate::SERVICES.get().unwrap();
@@ -438,6 +442,9 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     for i in 0..archive.len().div_ceil(PAGE_SIZE) {
         dom.map_phys(abi::layout::ARCHIVE_BASE + i * PAGE_SIZE, base + i * PAGE_SIZE, PTE_R).expect("map archive");
     }
+    // One writable page with the host key's seed, for the root actor only.
+    dom.alloc_page(abi::layout::SECRETS_BASE, PTE_R | PTE_W).expect("secrets page");
+    dom.write_user(abi::layout::SECRETS_BASE, SECRETS).expect("secrets");
     let root = user::spawn(&dom, h.entries[0] as usize, h.states[0] as usize);
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {

@@ -99,6 +99,10 @@ pub struct Boot {
     rng: bool,
     pub entropy: CapSlot,
     entropy_test: bool,
+    /// The host key's keeper (SSH design, step 5), and whether to test it
+    /// and time the cryptography after boot (`demo=keys`).
+    pub sshkeys: CapSlot,
+    keys_test: bool,
 }
 
 static mut B: Boot = Boot {
@@ -118,6 +122,8 @@ static mut B: Boot = Boot {
     rng: false,
     entropy: NO_CAP,
     entropy_test: false,
+    sshkeys: NO_CAP,
+    keys_test: false,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
@@ -288,8 +294,14 @@ async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
 /// `load_program` with the new domain created under `parent` (a domain
 /// capability with SPAWN, or `NO_CAP`): destroying the parent destroys it.
 pub async fn load_under(name: &str, parent: CapSlot) -> Result<(CapSlot, CapSlot), Error> {
+    load_with(name, parent, 0).await
+}
+
+/// `load_under` with a handler time slice of `slice_ms` (0: the default),
+/// for programs whose handlers run long, such as a key exchange.
+pub async fn load_with(name: &str, parent: CapSlot, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let mut m = Message::new(tag!("domain"));
+    let mut m = Message::with(tag!("domain"), [0, 0, 0, slice_ms]);
     m.caps[1] = parent;
     let d = call(SPAWN, &m).await?;
     let dom = rt::keep(d.caps[0])?;
@@ -440,6 +452,7 @@ async fn boot() -> Result<(), &'static str> {
     if b().rng {
         start_entropy().await.map_err(|_| "start the entropy source")?;
     }
+    start_sshkeys().await.map_err(|_| "start the host key keeper")?;
     wire(console, shell, shell_dom)
 }
 
@@ -453,6 +466,21 @@ fn net_slots() -> (CapSlot, CapSlot) {
 fn rng_slots() -> (CapSlot, CapSlot) {
     let first = 10 + 2 * b().disk as u32 + 2 * b().net as u32;
     (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The host key's keeper (SSH design, step 5), in a domain of its own.
+/// The kernel put the key's seed in the secrets page; it goes to `sshkeys`
+/// and the page is wiped, so after boot only `sshkeys` holds the key.
+async fn start_sshkeys() -> Result<(), Error> {
+    let page = unsafe { core::slice::from_raw_parts_mut(rt::abi::layout::SECRETS_BASE as *mut u8, 32) };
+    let (_, keys) = load_program("sshkeys").await?;
+    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), page);
+    for b in page.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    sent?;
+    b().sshkeys = keys;
+    Ok(())
 }
 
 /// The virtio-rng driver and the entropy actor on top of it (SSH design,
@@ -560,6 +588,9 @@ async fn boot_task() {
     if b().entropy_test {
         crate::entropy::test().await;
     }
+    if b().keys_test {
+        crate::keys::test().await;
+    }
 }
 
 /// `#crash` from the shell: make the named child fault, and answer once
@@ -609,6 +640,7 @@ pub fn handle(d: &'static Delivery) {
         b.sessions = d.data[2] & 4 != 0;
         b.rng = d.data[2] & 8 != 0;
         b.entropy_test = d.data[2] & 16 != 0;
+        b.keys_test = d.data[2] & 32 != 0;
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,

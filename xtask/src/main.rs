@@ -177,6 +177,56 @@ fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
 }
 
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// `demo=keys`: the guest's key must be the one the build put in
+/// `target/ssh`, and its signature must check on the host.
+fn check_keys(out: &str) -> Result<String, String> {
+    let field = |name: &str| {
+        let pre = format!("keys: {name} ");
+        out.lines()
+            .find_map(|l| l.split(pre.as_str()).nth(1))
+            .and_then(|s| unhex(s.trim()))
+            .ok_or(format!("no {name} printed"))
+    };
+    let (public, message, signature) = (field("public")?, field("message")?, field("signature")?);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/ssh/ssh_host_ed25519_key.pub");
+    let line = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let blob = line.split_whitespace().nth(1).ok_or("no key in the .pub file")?;
+    let blob = base64(blob).ok_or("bad base64 in the .pub file")?;
+    if blob.len() < 32 || blob[blob.len() - 32..] != public[..] {
+        return Err("the guest's public key is not the one in target/ssh".into());
+    }
+    if !sshcrypto::ed25519::verify(&public, &message, &signature) {
+        return Err("the signature does not check".into());
+    }
+    Ok("the host key matches target/ssh and its signature checks".into())
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in s.as_bytes().iter().filter(|&&c| c != b'=') {
+        acc = acc << 6 | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// The first bytes of the last `demo=entropy` boot, to compare the next
 /// one with.
 static ENTROPY_FIRST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -239,6 +289,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
     // SSH design, step 4: the entropy actor on virtio-rng; two boots must
     // not start with the same bytes.
+    Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];

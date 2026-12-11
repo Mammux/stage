@@ -211,6 +211,22 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 None => Err(Error::Full),
             },
+            // Grow each hart's handler stack to d[0] KiB (SSH design,
+            // step 5: ML-KEM needs more than the default 16 KiB). Pages
+            // count against the domain's budget like `#alloc`'s.
+            (t, Some(dom)) if t == tag!("stack") => {
+                let want = d[0] as usize * 1024;
+                if want % PAGE_SIZE != 0 || want > abi::layout::STACK_MAX {
+                    Err(Error::BadAddr)
+                } else {
+                    let more = want.saturating_sub(dom.stack_size()) / PAGE_SIZE;
+                    if !dom.charge_pages((more * crate::sched::harts().len()) as u64) {
+                        Err(Error::Full)
+                    } else {
+                        dom.grow_stack(want).map_err(|_| Error::Full).and_then(|_| ok())
+                    }
+                }
+            }
             (t, Some(dom)) if t == tag!("alloc") => {
                 let flags = page_flags(d[2]);
                 if va % PAGE_SIZE != 0 || flags == 0 {

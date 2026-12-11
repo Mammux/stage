@@ -7,4 +7,4 @@ runner = "qemu-system-riscv64 -machine virt -smp 4 -m 128M -nographic -bios defa
 [alias]
 # Host-side helpers. `host-tuple` needs Rust 1.88+.
 xtask = "run -q --target host-tuple -p xtask --"
-test-host = "test --target host-tuple -p stage-abi -p stage-lockfree"
+test-host = "test --target host-tuple -p stage-abi -p stage-lockfree -p stage-sshcrypto"

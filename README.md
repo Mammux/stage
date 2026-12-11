@@ -30,7 +30,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
-| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1 and 4 of 8 (session shells, entropy) |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1, 4 and 5 of 8 (session shells, entropy, crypto and keys) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -53,6 +53,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
 | sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
 | entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
+| keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -880,3 +881,32 @@ Step 4, entropy:
   never answers with bytes; there is no fallback to timer jitter.
 * **demo=entropy** draws 1 MiB and checks it, and `cargo xtask test` checks
   that two boots begin with different bytes.
+
+Step 5, crypto and keys:
+
+* **`sshcrypto`.** A `no_std` crate at the top level, shared by the guest,
+  the build script and `xtask`: X25519, the `mlkem768x25519-sha256` hybrid
+  (server side, plus a client side for tests), Ed25519 and
+  `chacha20-poly1305@openssh.com`. It wraps pinned RustCrypto and dalek
+  crates and writes no cryptography of its own. Host tests check RFC 7748,
+  RFC 8032 and the packet cipher against its definition.
+* **Keys at build time.** `kernel/build.rs` makes `target/ssh/` once: the
+  host key (`ssh_host_ed25519_key.pub`, a `known_hosts` line for
+  `[127.0.0.1]:*`), two test client keys (`id_test_admin`, `id_test_user`,
+  OpenSSH format) and `authorized_keys`, which lists them with
+  `stage-profile=admin` and `stage-profile=user` plus `$STAGE_SSH_KEYS` or
+  `~/.ssh/id_ed25519.pub` as admin. `authorized_keys` goes on the disk. The
+  host key's seed does not: the kernel maps it into the root domain on a
+  secrets page (`SECRETS_BASE`).
+* **The keeper.** `user/sshkeys`, in a domain of its own, gets the seed from
+  root once (`#start`, badge 0 only), after which root wipes the page. It
+  answers `#public` and signs exactly 32 bytes (`#sign`, an exchange hash);
+  the private key never leaves it.
+* **Bigger stacks, longer slices.** The memory actor's new `#stack(kib)`
+  grows each hart's handler stack of a domain, up to 48 KiB, charged to its
+  page budget: ML-KEM needs more than 16 KiB. A whole hybrid exchange takes
+  longer than the default 20 ms slice, so the SSH connection domain will get
+  a longer one, as the bench does (`load_with`, slice 100 ms).
+* **demo=keys** checks the keeper and runs `user/cryptobench`.
+* **Code size** (`.text`, riscv64imac, optimised): `sshkeys` 29 KiB,
+  `cryptobench` (all of `sshcrypto`) 73 KiB, `entropy` 7 KiB, `rng` 6 KiB.

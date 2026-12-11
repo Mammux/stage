@@ -16,3 +16,7 @@ lockfree = { package = "stage-lockfree", path = "../lockfree" }
 fdt = "0.1.5"
 spin = "0.10"
 linked_list_allocator = "0.10"
+
+[build-dependencies]
+# SSH design, step 5: the build makes the host key and the test keys.
+sshcrypto = { package = "stage-sshcrypto", path = "../sshcrypto" }

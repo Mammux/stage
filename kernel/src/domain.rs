@@ -62,6 +62,8 @@ pub struct Domain {
     /// Domains created under this one (`#domain` with this domain as the
     /// parent): destroyed with it (SSH design, step 1).
     children: Mutex<Vec<Weak<Domain>>>,
+    /// Bytes of each hart's handler stack that are mapped (`#stack`).
+    stack: Mutex<usize>,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -95,6 +97,7 @@ impl Domain {
             dead: AtomicBool::new(false),
             slice: AtomicU64::new(crate::timer::ms_to_ticks(DEFAULT_SLICE_MS.load(Relaxed))),
             children: Mutex::new(Vec::new()),
+            stack: Mutex::new(STACK_SIZE),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -106,6 +109,27 @@ impl Domain {
         }
         d.recv = recv;
         Ok(Arc::new(d))
+    }
+
+    /// The size of each hart's handler stack.
+    pub fn stack_size(&self) -> usize {
+        *self.stack.lock()
+    }
+
+    /// Grow each hart's handler stack downwards to `size` bytes (at most
+    /// `STACK_MAX`); smaller sizes change nothing.
+    pub fn grow_stack(&self, size: usize) -> Result<(), MapError> {
+        let mut now = self.stack.lock();
+        for h in 0..sched::harts().len() {
+            let top = Self::stack_top(h);
+            let mut va = top - size;
+            while va < top - *now {
+                self.alloc_page(va, PTE_R | PTE_W)?;
+                va += PAGE_SIZE;
+            }
+        }
+        *now = (*now).max(size);
+        Ok(())
     }
 
     /// Map a fresh zeroed frame at `va`; returns its physical address.

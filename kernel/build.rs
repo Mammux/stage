@@ -9,6 +9,9 @@
 //! `archive.img`, which the kernel maps into the root domain; the root
 //! actor's own loader starts them.
 
+#[path = "build_keys.rs"]
+mod keys;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::{env, fs};
@@ -20,12 +23,14 @@ fn main() {
     let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     println!("cargo:rustc-link-arg-bins=-T{}/linker.ld", dir.display());
     println!("cargo:rerun-if-changed=linker.ld");
+    println!("cargo:rerun-if-changed=build_keys.rs");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod", "rng", "entropy"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod", "rng", "entropy", "sshkeys", "cryptobench"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
+    println!("cargo:rerun-if-changed={}", dir.join("../sshcrypto/src").display());
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target_dir = out.join("user-target");
@@ -57,6 +62,11 @@ fn main() {
     // the cargo runner pass it to QEMU.
     let mut files: Vec<(&str, Vec<u8>)> = DISK_PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
     files.push(("readme", README.to_vec()));
+    // SSH design, step 5: the host key goes to the kernel, never to the
+    // disk; the public keys allowed to log in go to the disk.
+    let (host_seed, authorized) = keys::make(&dir.join("../target"));
+    fs::write(out.join("secrets.img"), host_seed).unwrap();
+    files.push(("authorized_keys", authorized));
     let disk = dir.join("../target/disk.img");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
     let mut img = archive(&files, 512);
@@ -64,9 +74,9 @@ fn main() {
     fs::write(disk, img).unwrap();
 }
 
-const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-rng", "stage-entropy"];
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-rng", "stage-entropy", "stage-sshkeys", "stage-cryptobench"];
 /// Programs packed into the initial archive.
-const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "rng", "entropy"];
+const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "rng", "entropy", "sshkeys", "cryptobench"];
 /// Programs on the disk image.
 const DISK_PROGRAMS: &[&str] = &["hello"];
 const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";
