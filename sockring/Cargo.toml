@@ -1,0 +1,15 @@
+[package]
+name = "stage-sockring"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Shared-memory socket rings between a TCP shard and a server"
+
+[lib]
+name = "sockring"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }

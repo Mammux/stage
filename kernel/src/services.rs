@@ -68,6 +68,11 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                         match adopted {
                             Ok(()) => {
                                 budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
+                                // Word 4: home hart + 1 (0 for none).
+                                if d[4] != 0 {
+                                    let h = (d[4] - 1) as usize % crate::sched::harts().len();
+                                    dom.home.store(h as u32, core::sync::atomic::Ordering::Relaxed);
+                                }
                                 Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
                             }
                             Err(e) => Err(e),

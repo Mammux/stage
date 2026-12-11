@@ -564,6 +564,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-sockring"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "stage-sshcrypto"
 version = "0.1.0"
 dependencies = [
@@ -775,6 +782,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "stage-abi",
  "stage-sshcrypto",
 ]
