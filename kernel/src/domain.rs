@@ -73,6 +73,9 @@ pub struct Domain {
 pub const NO_HOME: u32 = u32::MAX;
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Domains that exist (made and not yet dropped), for the memory
+/// actor's `#counts` (SSH design, step 8).
+pub static LIVE: AtomicU64 = AtomicU64::new(0);
 
 /// The slice a new domain gets unless `#domain` names one: the `slice=`
 /// boot argument in milliseconds, else `abi::bank::SLICE_MS`.
@@ -106,6 +109,7 @@ impl Domain {
             stack: Mutex::new(STACK_SIZE),
             home: AtomicU32::new(NO_HOME),
         };
+        LIVE.fetch_add(1, Relaxed);
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
             recv.push(d.map_new(RECV_BASE + h * PAGE_SIZE, PTE_R)?);
@@ -474,6 +478,7 @@ impl Domain {
 
 impl Drop for Domain {
     fn drop(&mut self) {
+        LIVE.fetch_sub(1, Relaxed);
         // Another hart may still have the page table in its satp, so the
         // table and the frames the domain owns are freed only after every
         // hart has passed a quiescent state (see `reclaim`).

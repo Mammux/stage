@@ -31,7 +31,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
-| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1 to 7 of 8 (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, SSH login and channels); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | all 8 steps (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, login and channels, hardening and numbers); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -56,6 +56,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
 | ssh, the host's OpenSSH client against Stage's SSH server | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication, with the host key from `target/ssh/known_hosts` and `server-sig-algs`; a key not in `authorized_keys` is refused; two sessions at once, a with the user key (hybrid exchange) and b with the admin key (curve25519): a lists the disk, runs `hello`, is refused `revoke` and `names`; b gets `names` and may `revoke`; `crash ssh` on the console kills a's connection actor's domain, a's client ends, b still runs `hello`, and `exit` ends b with status 0; a connection that never logs in is closed after 30 s; as many frames are in use afterwards as before | same |
 | telnet, two telnet sessions from the host while the console shell runs | session a is offered echo, lists the disk, runs `hello`, is refused `revoke`, and `exit` closes its connection; session b is dropped while `hello` runs; both sessions end with 6 caretakers revoked and 2 domains killed, and as many frames are in use afterwards as before | same |
+| ssh logins, limits, the trace, numbers and 100 logins in a row | four half-open connections from one address are served and a fifth is closed at once; a login with `trace on` shows `#logged_in` and `#ended` in the dump; 100 logins in a row (user key, hybrid exchange) all reach the prompt and exit; one admin session runs `hello` ten times and `spew` (1 MiB of output); afterwards the console's `mem` shows the same frames in use, actors and domains as before. Numbers (`-smp 1`, debug kernel): login to prompt, including the `ssh` process start, mean 76 ms (61 to 108); `run hello` 19 ms; 1 MiB of output in 0.20 s, ~4.9 MiB/s. `-smp 4`: 89 ms, 19 ms, ~5.0 MiB/s | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
@@ -1342,3 +1343,28 @@ Step 7, SSH login and channels:
   to kill the actor domain of its oldest logged-in connection, the way a
   parser fault would; the server sees `#down` and tears that session
   down.
+
+Step 8, hardening and numbers:
+
+* **Per-source limit.** At most four connections from one address that
+  have not logged in; a fifth is closed at accept (on top of the eight
+  connections in all and the 30 s grace time).
+* **Trace events.** Login and teardown are messages of their own
+  (`#logged_in(profile)` and `#ended` from the connection actor to the
+  server, then the caretakers' `#revoke` and the spawn actor's `#kill`),
+  so `trace on` and `cargo xtask trace` show them in the causal graph.
+* **Counts.** The memory actor's new `#counts` answers the actor slots
+  and domains in use; the shell's `mem` prints them on a second line.
+* **`spew`**, a disk program that writes 1 MiB to its terminal, waiting
+  for `#flush` every 16 KiB, for the throughput number. A program that
+  writes without ever flushing can outrun the session's 32 KiB output
+  buffer; what does not fit is dropped and counted, as in telnetd.
+* **demo=ssh logins** checks the limit, the trace and 100 logins in a
+  row, and measures login time and throughput (see the test table).
+  `-smp 1`, debug kernel: login to prompt about 76 ms including starting
+  `ssh` on the host, 1 MiB of output in about 0.2 s.
+
+Deviation from the design: the connection actor keeps its caretaker to
+the key keeper until the session ends, because rekeying (after 1 GiB, or
+when the client asks) needs a new signature. The entropy and file system
+caretakers are revoked at login as planned.

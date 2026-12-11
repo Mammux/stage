@@ -209,6 +209,12 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let m = Message::with(tag!("stats"), [crate::mem::heap_used() as u64, used as u64, frames as u64, live, pooled]);
                 Ok((m, None))
             }
+            // Actor slots and domains in use (SSH design, step 8: logins
+            // must leave both where they were).
+            (t, _) if t == tag!("counts") => {
+                let domains = crate::domain::LIVE.load(core::sync::atomic::Ordering::Relaxed);
+                Ok((Message::with(tag!("counts"), [crate::actor::live() as u64, domains]), None))
+            }
             (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
                 Some(b) => {
                     let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);

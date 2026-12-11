@@ -600,6 +600,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-spew"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-sshcrypto"
 version = "0.1.0"
 dependencies = [

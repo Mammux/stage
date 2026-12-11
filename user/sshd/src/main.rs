@@ -44,6 +44,10 @@ const LISTEN_CREDIT: u64 = 32;
 
 /// Seconds from accept to login, at most.
 const LOGIN_GRACE_S: u32 = 30;
+/// Connections from one address that have not logged in, at most (SSH
+/// design, step 8): one source cannot hold every slot with half-open
+/// logins.
+const MAX_UNAUTH_PER_SOURCE: usize = 4;
 
 /// What a connection actor gets through caretakers: its name for each,
 /// and the server's source capability (with GRANT).
@@ -155,6 +159,8 @@ struct Session {
     age: u32,
     /// Order of acceptance (the stack reuses connection numbers).
     seq: u64,
+    /// The peer's IPv4 address.
+    source: u64,
     /// What the listener got before the connection was routed: the
     /// client sends its version line at once.
     early: [u8; 1024],
@@ -179,6 +185,7 @@ const NO_SESSION: Session =
     shell_asked: false,
     age: 0,
     seq: 0,
+    source: 0,
     early: [0; 1024],
     early_len: 0,
     closed_early: false,
@@ -349,10 +356,19 @@ async fn listen(k: CapSlot) {
 
 fn accept(d: &Delivery) {
     let Ok(c) = rt::keep(d.caps[0]) else { return };
+    let source = d.data[1];
+    let unauth = (0..MAX_CONNS).filter(|&i| sess(i).st != St::Free && sess(i).profile == 0 && sess(i).source == source).count();
+    if unauth >= MAX_UNAUTH_PER_SOURCE {
+        let _ = rt::send(c, NO_CAP, &Message::new(tag!("close")));
+        let _ = rt::drop_cap(c);
+        let a = (source as u32).to_be_bytes();
+        println!("sshd: a connection from {}.{}.{}.{} refused: {} not logged in from there", a[0], a[1], a[2], a[3], MAX_UNAUTH_PER_SOURCE);
+        return;
+    }
     let free = (0..MAX_CONNS).find(|&i| sess(i).st == St::Free);
     let started = free.is_some_and(|i| {
         srv().accepted += 1;
-        *sess(i) = Session { st: St::Starting, conn_no: d.data[0], conn_badge: d.data[3], conn: c, seq: srv().accepted, ..NO_SESSION };
+        *sess(i) = Session { st: St::Starting, conn_no: d.data[0], conn_badge: d.data[3], conn: c, seq: srv().accepted, source, ..NO_SESSION };
         srv().exec.spawn(setup(i)).is_ok()
     });
     if !started {

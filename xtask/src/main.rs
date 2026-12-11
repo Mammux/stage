@@ -244,22 +244,109 @@ fn ssh_client() -> String {
 /// The host's OpenSSH against the guest (SSH design, step 6): once with
 /// each key exchange, without any key to log in with, so each run ends at
 /// user authentication. `ssh -v` tells how far it got.
+/// `ssh` with the test's options: the guest's host key from
+/// `target/ssh/known_hosts`, no prompts.
+fn ssh_cmd(port: u16, extra: &[&str]) -> Command {
+    let known = root().join("target/ssh/known_hosts");
+    let mut c = Command::new(ssh_client());
+    c.args(["-F", "/dev/null", "-p", &port.to_string()])
+        .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", "GlobalKnownHostsFile=/dev/null"])
+        .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
+        .args(extra);
+    c
+}
+
+fn ssh_key(name: &str) -> String {
+    root().join(format!("target/ssh/id_test_{name}")).display().to_string()
+}
+
+/// An interactive SSH session (`ssh -tt`) driven through its stdin, its
+/// output collected by a thread.
+struct Sess {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Sess {
+    /// Log in with test key `who` (`port` is the SSH host port).
+    fn open(port: u16, who: &str, kex: &str) -> Option<Sess> {
+        use std::io::Read;
+        let mut child = ssh_cmd(port, &["-tt", "-i", &ssh_key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                s2.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Some(Sess { child, input, seen })
+    }
+
+    /// How many times `want` has been seen.
+    fn count(&self, want: &str) -> usize {
+        self.seen.lock().unwrap().windows(want.len()).filter(|w| *w == want.as_bytes()).count()
+    }
+
+    /// Wait until `want` has been seen `n` times.
+    fn until_n(&self, want: &str, n: usize, secs: u64) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if self.count(want) >= n {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn until(&self, want: &str, secs: u64) -> bool {
+        self.until_n(want, 1, secs)
+    }
+
+    fn say(&mut self, text: &str) {
+        use std::io::Write;
+        let _ = self.input.write_all(text.as_bytes());
+        let _ = self.input.flush();
+    }
+
+    /// Did the client end by itself within `secs`, and how?
+    fn ended(&mut self, secs: u64) -> Option<std::process::ExitStatus> {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                return Some(st);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
+    }
+
+    fn bytes(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+
 fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
-    use std::io::{Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::io::Read;
     let port = ssh_port(port);
     let ssh = ssh_client();
-    let dir = root().join("target/ssh");
-    let known = dir.join("known_hosts");
-    let base = |extra: &[&str]| {
-        let mut c = Command::new(&ssh);
-        c.args(["-F", "/dev/null", "-p", &port.to_string()])
-            .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", "GlobalKnownHostsFile=/dev/null"])
-            .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
-            .args(extra);
-        c
-    };
-    let key = |name: &str| dir.join(format!("id_test_{name}")).display().to_string();
+    let base = |extra: &[&str]| ssh_cmd(port, extra);
+    let key = ssh_key;
     let mut out = String::from("\n");
     // A connection that never logs in: the server ends it after 30 s.
     let idle = std::net::TcpStream::connect(("127.0.0.1", port));
@@ -291,62 +378,7 @@ fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
     step("stranger: key refused", refused, &mut out);
     // Two sessions at once: a (user key, hybrid exchange) and b (admin
     // key, curve25519).
-    struct Sess {
-        child: std::process::Child,
-        input: std::process::ChildStdin,
-        seen: Arc<Mutex<Vec<u8>>>,
-    }
-    impl Sess {
-        fn until(&self, want: &str, secs: u64) -> bool {
-            let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(secs) {
-                if self.seen.lock().unwrap().windows(want.len()).any(|w| w == want.as_bytes()) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            false
-        }
-        fn say(&mut self, text: &str) {
-            let _ = self.input.write_all(text.as_bytes());
-            let _ = self.input.flush();
-        }
-        /// Did the client end by itself within `secs`, and how?
-        fn ended(&mut self, secs: u64) -> Option<std::process::ExitStatus> {
-            let t0 = Instant::now();
-            while t0.elapsed() < Duration::from_secs(secs) {
-                if let Ok(Some(st)) = self.child.try_wait() {
-                    return Some(st);
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            None
-        }
-    }
-    let open = |who: &str, kex: &str| -> Option<Sess> {
-        let mut child = base(&["-tt", "-i", &key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let input = child.stdin.take()?;
-        let mut stdout = child.stdout.take()?;
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let s2 = seen.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stdout.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                s2.lock().unwrap().extend_from_slice(&buf[..n]);
-            }
-        });
-        Some(Sess { child, input, seen })
-    };
+    let open = |who: &str, kex: &str| Sess::open(port, who, kex);
     let Some(mut a) = open("user", "mlkem768x25519-sha256") else {
         out.push_str("host: ssh: cannot start a session\n");
         return out;
@@ -401,6 +433,127 @@ fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
     type_in(b"mem\r");
     std::thread::sleep(Duration::from_secs(1));
     out
+}
+
+/// SSH design, step 8: limits, trace events, numbers and churn. One
+/// address may hold at most 4 connections that have not logged in; the
+/// trace shows a login's `#logged_in` and `#ended`; then 100 logins in a
+/// row, `run hello` ten times and 1 MiB of output in one session, and the
+/// console's `mem` before and after.
+fn talk_logins(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let port = ssh_port(port);
+    let mut out = String::from("\n");
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: ssh logins: {name}{}\n", if ok { "" } else { " FAILED" }));
+    // Four half-open connections from one address, then a fifth.
+    let greeted = |s: &mut TcpStream| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = [0u8; 64];
+        matches!(s.read(&mut buf), Ok(n) if n > 0 && buf.starts_with(b"SSH-2.0-"))
+    };
+    let mut held: Vec<TcpStream> = (0..4).filter_map(|_| TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+    let four = held.len() == 4 && held.iter_mut().all(greeted);
+    step("four half-open connections from one address are served", four, &mut out);
+    let fifth = TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut s| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = [0u8; 64];
+        matches!(s.read(&mut buf), Ok(0) | Err(_))
+    });
+    step("a fifth is closed at once", fifth, &mut out);
+    drop(held);
+    std::thread::sleep(Duration::from_secs(2));
+    // One login with the trace on.
+    type_in(b"trace on\r");
+    std::thread::sleep(Duration::from_secs(1));
+    let traced = Sess::open(port, "user", "curve25519-sha256").is_some_and(|mut s| {
+        let ok = s.until("stage> ", 20);
+        s.say("exit\n");
+        ok && s.ended(15).is_some_and(|st| st.success())
+    });
+    step("a login with the trace on", traced, &mut out);
+    std::thread::sleep(Duration::from_secs(1));
+    type_in(b"trace dump\r");
+    std::thread::sleep(Duration::from_secs(4));
+    // 100 logins in a row: login and shell up to the prompt, then exit.
+    let mut times = Vec::new();
+    let mut good = 0;
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let Some(mut s) = Sess::open(port, "user", "mlkem768x25519-sha256") else { continue };
+        let up = s.until("stage> ", 20);
+        let t = t0.elapsed();
+        s.say("exit\n");
+        if up && s.ended(15).is_some_and(|st| st.success()) {
+            good += 1;
+            times.push(t.as_secs_f64() * 1000.0);
+        }
+    }
+    step(&format!("100 logins in a row: {good} logged in and exited"), good == 100, &mut out);
+    if !times.is_empty() {
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        out.push_str(&format!("host: ssh logins: login to prompt (ssh process start, hybrid key exchange, publickey, shell): mean {mean:.0} ms, median {:.0} ms, min {:.0} ms, max {:.0} ms\n", times[times.len() / 2], times[0], times[times.len() - 1]));
+    }
+    // Throughput in one session.
+    match Sess::open(port, "admin", "mlkem768x25519-sha256") {
+        Some(mut s) => {
+            let up = s.until("stage> ", 20);
+            let t0 = Instant::now();
+            let mut ran = 0;
+            for k in 1..=10 {
+                s.say("run hello\n");
+                if s.until_n("exited with code 0", k, 15) {
+                    ran += 1;
+                }
+            }
+            let hello = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            step(&format!("run hello ten times: {ran} ran, {hello:.0} ms each"), up && ran == 10, &mut out);
+            let before = s.bytes();
+            let t0 = Instant::now();
+            s.say("run spew\n");
+            let done = s.until("spew: done", 120);
+            let secs = t0.elapsed().as_secs_f64();
+            let got = s.bytes() - before;
+            step(&format!("1 MiB of output: {got} bytes in {:.2} s, {:.2} MiB/s", secs, got as f64 / secs / 1048576.0), done && got >= 1 << 20, &mut out);
+            s.say("exit\n");
+            step("the throughput session exited", s.ended(15).is_some_and(|st| st.success()), &mut out);
+        }
+        None => step("throughput session", false, &mut out),
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
+}
+
+/// After `talk_logins`: frames, actors and domains back where they were,
+/// and the trace has the login's `#logged_in` and `#ended`.
+fn check_logins(out: &str) -> Result<String, String> {
+    let frames = check_telnet(out)?;
+    let counts: Vec<(u64, u64)> = out
+        .lines()
+        .filter_map(|l| l.split("mem: ").nth(1))
+        .filter_map(|r| {
+            let mut w = r.split(' ');
+            let a = w.next()?.parse().ok()?;
+            (w.next()? == "actor(s),").then_some(())?;
+            Some((a, w.next()?.parse().ok()?))
+        })
+        .collect();
+    let (Some(a), Some(b)) = (counts.first(), counts.last()) else {
+        return Err("no actor and domain counts from mem".into());
+    };
+    if counts.len() < 2 || a != b {
+        return Err(format!("actors and domains before and after: {counts:?}"));
+    }
+    let tag = |name: &str| format!("{:x}", abi::tag_of(name));
+    let traced = |name: &str| out.lines().filter_map(|l| l.split("TRACE ").nth(1)).filter(|r| r.split(' ').nth(5) == Some(tag(name).as_str())).count();
+    let (login, ended) = (traced("logged_in"), traced("ended"));
+    if login == 0 || ended == 0 {
+        return Err(format!("trace: {login} #logged_in, {ended} #ended"));
+    }
+    Ok(format!("{frames}; {} actor(s) and {} domain(s) before and after; trace: {login} #logged_in, {ended} #ended", a.0, a.1))
 }
 
 /// Two telnet sessions (SSH design, step 3). Session a looks around,
@@ -855,6 +1008,16 @@ const TESTS: &[Test] = &[
         ready: "stage> ",
         check: Some(check_telnet),
         net: Some(("mem\r", "mem: kernel heap", talk_ssh)),
+    },
+    // SSH design, step 8: limits, trace, numbers, 100 logins.
+    Test {
+        args: "demo=ssh logins",
+        secs: 900,
+        input: exit_input,
+        expect: "host: ssh logins: four half-open connections from one address are served|host: ssh logins: a fifth is closed at once|host: ssh logins: a login with the trace on|host: ssh logins: 100 logins in a row: 100 logged in and exited|host: ssh logins: run hello ten times: 10 ran|host: ssh logins: 1 MiB of output|host: ssh logins: the throughput session exited|refused: 4 not logged in from there",
+        ready: "stage> ",
+        check: Some(check_logins),
+        net: Some(("mem\r", "mem: kernel heap", talk_logins)),
     },
     Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },

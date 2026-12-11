@@ -417,6 +417,8 @@ async fn mem() {
     let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("stats"))).await else { return };
     let x = d.data;
     say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x[0] - x[4], x[4], x[1], x[2], x[3]);
+    let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("counts"))).await else { return };
+    say!("mem: {} actor(s), {} domain(s)", d.data[0], d.data[1]);
 }
 
 async fn time() {
