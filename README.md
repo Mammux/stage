@@ -31,6 +31,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
+| 13 | Writable storage: a copy-on-write file system on the virtio disk, write rights as a capability, see [Writable storage](#writable-storage-direction-13) | done |
 | SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | all 8 steps (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, login and channels, hardening and numbers); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
@@ -50,11 +51,12 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | unref, workers whose last capability goes, then 100,000 workers spawned, asked once and dropped (the table has 4,096 slots) | 7 of 7 checks: queued requests are handled before the end, a copy or a capability kept by another actor keeps a worker alive, a KILL-only one does not, a worker's own pending ask keeps it alive until the answer, destroying the domain holding the last capability ends it; all 100,000 reclaimed with actor slots, frames and kernel heap flat | same |
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
+| shell disk=keep, three boots on one writable copy of the disk: write, replace, write and remove a file, copy 1 MiB; reboot and read it all back, then start another 1 MiB copy and kill QEMU during it; boot again | the second boot reads the first boot's files, the copy's checksum matches the original's; after the kill the torn copy is not on the disk, the directory is the one from before and the earlier copy is intact. 1 MiB copied (read, written, committed) in ~0.35 s, ~3 MiB/s | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends; echod routed the connection to a capability of its own (`#route`) and the route was released; a STATS capability is refused `#lossy` and answers `#stats` | same |
-| sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
+| sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 17 of 17 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, the file system refuses `write` and `rm`, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
 | entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
-| ssh, the host's OpenSSH client against Stage's SSH server | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication, with the host key from `target/ssh/known_hosts` and `server-sig-algs`; a key not in `authorized_keys` is refused; two sessions at once, a with the user key (hybrid exchange) and b with the admin key (curve25519): a lists the disk, runs `hello`, is refused `revoke` and `names`; b gets `names` and may `revoke`; `crash ssh` on the console kills a's connection actor's domain, a's client ends, b still runs `hello`, and `exit` ends b with status 0; a connection that never logs in is closed after 30 s; as many frames are in use afterwards as before | same |
+| ssh, the host's OpenSSH client against Stage's SSH server | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication, with the host key from `target/ssh/known_hosts` and `server-sig-algs`; a key not in `authorized_keys` is refused; two sessions at once, a with the user key (hybrid exchange) and b with the admin key (curve25519): a lists the disk, runs `hello`, is refused `revoke`, `names` and `write`; b gets `names` and may `write` and `revoke`; `crash ssh` on the console kills a's connection actor's domain, a's client ends, b still runs `hello`, and `exit` ends b with status 0; a connection that never logs in is closed after 30 s; as many frames are in use afterwards as before | same |
 | telnet, two telnet sessions from the host while the console shell runs | session a is offered echo, lists the disk, runs `hello`, is refused `revoke`, and `exit` closes its connection; session b is dropped while `hello` runs; both sessions end with 6 caretakers revoked and 2 domains killed, and as many frames are in use afterwards as before | same |
 | ssh logins, limits, the trace, numbers and 100 logins in a row | four half-open connections from one address are served and a fifth is closed at once; a login with `trace on` shows `#logged_in` and `#ended` in the dump; 100 logins in a row (user key, hybrid exchange) all reach the prompt and exit; one admin session runs `hello` ten times and `spew` (1 MiB of output); afterwards the console's `mem` shows the same frames in use, actors and domains as before. Numbers (`-smp 1`, debug kernel): login to prompt, including the `ssh` process start, mean 76 ms (61 to 108); `run hello` 19 ms; 1 MiB of output in 0.20 s, ~4.9 MiB/s. `-smp 4`: 89 ms, 19 ms, ~5.0 MiB/s | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
@@ -243,7 +245,7 @@ user/       user-mode crates, a separate workspace built for riscv64imac
   console/        user-mode NS16550A console driver
   shell/          the shell
   blk/            user-mode virtio-blk driver (milestone 7)
-  fs/             read-only file system actor over the disk archive
+  fs/             file system actor: copy-on-write, writable (direction 13)
   hello/          a program that lives on the disk image
   net/            user-mode virtio-net driver
   tcpip/          the TCP/IP stack actor: ARP, IPv4, ICMP echo, UDP, minimal TCP
@@ -266,6 +268,7 @@ On Ubuntu: `apt install qemu-system-misc opensbi gdb-multiarch`.
 ```sh
 cargo run                         # boot all demos on 4 harts (the runner is QEMU)
 cargo xtask run --smp 2 --args "demo=fanout"
+cargo xtask run --args demo=shell   # the shell; files written go to target/disk-rw.img and stay
 cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code (boots with slice=100)
 cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
@@ -275,7 +278,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `revoke` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `write`, `cat`, `revoke` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -923,6 +926,75 @@ retransmissions. 500 MiB took 7 to 8 s at `-smp 1` (61 to 72 MiB/s) and
 transmit chunks as before, it took 10.9 s (46 MiB/s) and 5.8 to 6 s (83
 to 86 MiB/s).
 
+## Writable storage (direction 13)
+
+The shell can write files, and they survive a reboot:
+
+```
+stage> write notes.txt hello from Stage
+write: notes.txt now has 17 byte(s)
+stage> cat notes.txt
+hello from Stage
+cat: 17 byte(s)
+stage> cp www/large.txt big
+cp: copying 1048576 byte(s) from www/large.txt to big
+cp: 1048576 byte(s) to big in 0.339 s
+stage> sum big
+sum: big e27b595015df97d1 1048576 byte(s)
+stage> rm big
+rm: removed big
+stage> ls
+  ...
+8 file(s), 15295 KiB free
+```
+
+* **Disk format** (`abi::disk`, shared by the file system and the kernel
+  build, which formats the 16 MiB image): a superblock, two directory slots
+  of 4 KiB (up to 127 files each), then data. Each file is one contiguous
+  run of sectors. Nothing live is ever overwritten: new data goes to free
+  sectors, and a change becomes visible when a new directory is written to
+  the slot that is *not* current, with the next sequence number and a
+  checksum. Mounting takes the valid slot with the higher sequence number,
+  so a crash at any point leaves the old or the new directory, and the
+  files it names, intact. The design document proposed a log-structured
+  file system; this copy-on-write layout has the same never-overwrite
+  property and needs no cleaner, at the price of fragmentation (a file
+  needs one free run as long as itself).
+* **Block driver**: `#write(sector)` with up to 2 KiB of data as payload,
+  and `#flush` (`VIRTIO_BLK_F_FLUSH`, when the device offers it). Eight
+  requests can be in flight (was four).
+* **File system protocol**: reading is unchanged (`#open`, `#read`,
+  `#list`), so `run`, the SSH server and the web server did not change; an
+  index from `#open` names one version of a file, and reads with it fail
+  with `Dead` once that file is replaced or removed. `#list` also answers
+  the free bytes. `#create(name)` answers `#writer(room)` with a *handle*
+  capability for a new version of the file, which reserves the largest
+  free run. Through the handle: `#write` (up to 2 KiB, wait for `#ok`
+  before the next), `#commit` (write the rest, flush, write the directory,
+  flush; the name now means the new version) or `#abort`. `#remove(name)`
+  deletes. Commits and removes run one at a time, in order; four files can
+  be written at once, and a writer idle for 30 s can lose its place.
+* **Write rights are a capability**: only a file system capability whose
+  badge has `abi::fs::WRITE` may `#create` or `#remove`. Root gives one to
+  the console shell (through its caretaker, so `revoke` takes writing away
+  too) and to the SSH server's admin profile (`fsw`). The SSH user profile,
+  telnet's guest profile, the web server and the session shells in
+  `demo=sessions` keep read-only capabilities, and `write` there answers
+  "not permitted". A handle already handed out is not behind the
+  caretaker: revoking does not stop a write in progress.
+* **Shell**: `write <file> <text>`, `cat <file>` (the first 16 KiB), `cp
+  <from> <to>`, `sum <file>` (FNV-1a, to compare copies), `rm <file>`.
+* **Disks in xtask**: tests boot with the build's image and `snapshot=on`
+  (QEMU throws the writes away), so every test starts from the same disk;
+  so does `cargo run`. `cargo xtask run` and `cargo xtask gdb` use
+  `target/disk-rw.img`, a copy that keeps what the guest writes; it is made
+  afresh when the build's image has different contents. The test
+  `demo=shell disk=keep` boots three times on one copy and kills QEMU
+  during the second boot's copy (see the numbers above).
+* Not done: compaction (free space can fragment), files larger than the
+  largest free run, directories (names may contain `/`, as `www/` does),
+  appending to a file in place, more than one disk.
+
 ## Disk and file system (milestone 7)
 
 The shell can list the disk and start a program from it:
@@ -939,7 +1011,8 @@ run: the program exited with code 0
 
 * **Disk image**: the kernel build writes `target/disk.img`, a `STAGEARC`
   archive (the initial archive's format) with every file on a 512-byte
-  sector. `cargo xtask` and `cargo run` attach it read-only as a modern
+  sector (since direction 13, the writable format below). `cargo xtask`
+  and `cargo run` attach it read-only (now writable) as a modern
   (virtio 1.0) virtio-mmio block device. The kernel finds the device by
   probing the virtio-mmio slots for device ID 2 and spawns an IRQ line actor
   for its interrupt.
@@ -975,8 +1048,8 @@ run: the program exited with code 0
   its driver subscribed would never interrupt. The shell now queues typed-
   ahead input until the running command finishes and sends its output as one
   `#write` per handler, waiting for `#writable` if the console is full.
-* Not done: writing to the disk, `#share`d buffers (data is copied through
-  payloads), and more than one disk.
+* Not done: writing to the disk (done in direction 13, below), `#share`d
+  buffers (data is copied through payloads), and more than one disk.
 
 ## Banker, overrun and flow control (milestone 6)
 

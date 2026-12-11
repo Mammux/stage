@@ -59,9 +59,9 @@ fn main() {
     let programs: Vec<(&str, Vec<u8>)> = PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
     fs::write(out.join("archive.img"), archive(&programs, 8)).unwrap();
 
-    // The disk image (milestone 7): the same archive format, every file on
-    // a sector boundary. It goes next to the kernel builds, where xtask and
-    // the cargo runner pass it to QEMU.
+    // The disk image (milestone 7; writable since direction 13). It goes
+    // next to the kernel builds, where xtask and the cargo runner pass it
+    // to QEMU.
     let mut files: Vec<(&str, Vec<u8>)> = DISK_PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
     files.push(("readme", README.to_vec()));
     // The web server's files (direction 9b), as `www/<name>`.
@@ -84,8 +84,11 @@ fn main() {
     files.push(("authorized_keys", authorized));
     let disk = dir.join("../target/disk.img");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
-    let mut img = archive(&files, 512);
-    img.resize(img.len().next_multiple_of(512), 0);
+    // Direction 13: the writable file system's format (`abi::disk`), on a
+    // 16 MiB image so there is room to write.
+    let mut img = vec![0u8; abi::disk::IMAGE_SECTORS as usize * abi::disk::SECTOR];
+    let list: Vec<(&[u8], &[u8])> = files.iter().map(|(n, d)| (n.as_bytes(), d.as_slice())).collect();
+    assert!(abi::disk::format(&mut img, &list), "the disk files do not fit the disk image");
     fs::write(disk, img).unwrap();
 }
 

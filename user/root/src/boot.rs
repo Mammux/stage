@@ -40,6 +40,7 @@
 //! once the supervisor has it back, or `#failed`.
 
 use rt::abi::layout::ARCHIVE_BASE;
+use rt::abi::fs::WRITE;
 use rt::abi::{down, kind, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, Executor, Reply};
 use rt::nameserver::{NameServer, Names};
@@ -431,12 +432,17 @@ async fn start_blk() -> Result<Child, Error> {
 async fn start_fs() -> Result<Child, Error> {
     let (dom, fs) = load_program("fs").await?;
     let up = async {
-        let mut m = Message::new(tag!("start"));
+        // Direction 13: its own capability, to mint handles for the files
+        // being written, and the timebase, to tell idle writers.
+        let mut m = Message::with(tag!("start"), [b().timebase]);
         m.caps[0] = b().names.ok_or(Error::BadCap)?.client()?;
-        call(fs, &m).await?;
+        m.caps[1] = only(fs, rights::SEND | rights::GRANT);
+        let r = call(fs, &m).await;
+        let _ = rt::drop_cap(m.caps[1]);
+        r?;
         // The shell's caretaker now forwards to this file system.
         if let Some(r) = unsafe { SHELL_FS } {
-            let _ = rt::caretaker::retarget(r.revoke, client(fs, 10), NO_CAP);
+            let _ = rt::caretaker::retarget(r.revoke, client(fs, 10 | WRITE), NO_CAP);
         }
         rt::mint(fs, CLIENT | 11, rights::SEND | rights::GRANT)
     };
@@ -515,10 +521,10 @@ async fn boot() -> Result<(), &'static str> {
         call(MEMORY, &Message::new(tag!("sync"))).await.map_err(|_| "alloc load buffer")?;
         // Direction 10: the shell gets the file system through a caretaker
         // in this domain, so that it can be revoked. The caretaker owns a
-        // badged SEND-only capability to the file system of its own; root
-        // keeps the real one for `run`.
+        // badged SEND-only capability to the file system of its own, which
+        // may write (direction 13); root keeps the real one for `run`.
         let state = core::ptr::addr_of_mut!(FS_CARE);
-        let fs = client(sup().actor(FS), 10);
+        let fs = client(sup().actor(FS), 10 | WRITE);
         let r = rt::caretaker::caretaker(SPAWN, ROOT_DOMAIN, fs_caretaker_main as *const () as u64, state, fs).await.map_err(|_| "caretaker")?;
         unsafe { SHELL_FS = Some(r) };
     }
@@ -559,6 +565,8 @@ async fn start_sshd() -> Result<Child, Error> {
     let up = async {
         let g = rights::SEND | rights::GRANT;
         let fs = if b().disk { rt::mint(sup().actor(FS), CLIENT | 13, g)? } else { NO_CAP };
+        // Direction 13: the admin profile's file system capability may write.
+        let fsw = if b().disk { rt::mint(sup().actor(FS), CLIENT | WRITE | 13, g)? } else { NO_CAP };
         let net = b().net;
         let mint_if = |slot: CapSlot, badge: u64| if net && slot != NO_CAP { rt::mint(slot, badge, g) } else { Ok(NO_CAP) };
         let sh = b().net_shards;
@@ -592,8 +600,9 @@ async fn start_sshd() -> Result<Child, Error> {
             mint_if(w[1], CLIENT | 18)?,
             mint_if(w[2], CLIENT | 18)?,
             mint_if(w[3], CLIENT | 18)?,
+            fsw,
         ];
-        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3] = copied;
+        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3, fsw] = copied;
         let granted = (|| {
             named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
             named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
@@ -606,7 +615,7 @@ async fn start_sshd() -> Result<Child, Error> {
             named(t, [(tag!("net1"), n1), (tag!("net2"), n2)])?;
             named(t, [(tag!("net3"), n3), (tag!("web"), w0)])?;
             named(t, [(tag!("web1"), w1), (tag!("web2"), w2)])?;
-            named(t, [(tag!("web3"), w3), (0, NO_CAP)])
+            named(t, [(tag!("web3"), w3), (tag!("fsw"), fsw)])
         })();
         for c in copied {
             if c != NO_CAP {

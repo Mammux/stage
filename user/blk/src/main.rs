@@ -4,7 +4,7 @@
 //! Setup, all by messages from the root actor:
 //! `#start(mmio_va)` with caps [memory actor, own domain], `#grant` with
 //! caps [DMA, IRQ line], then `#init` with a continuation. The driver
-//! `#alloc`s three pages for the virtqueue and its buffers, learns their
+//! `#alloc`s five pages for the virtqueue and its buffers, learns their
 //! physical addresses with `#phys` (which needs the DMA capability),
 //! negotiates features, sets up queue 0, binds its IRQ line to
 //! notification bit 0 and answers `#ok(capacity in sectors)`.
@@ -13,8 +13,15 @@
 //! keeps the continuation, notes descriptor chain -> request, notifies the
 //! device and returns. On `#notify` it walks the used ring, answers each
 //! stored continuation with `#done(status, sector)` and the data as a
-//! payload, then `#ack`s the line. Up to four requests are in flight; a
-//! fifth is answered with `#error(Full)`.
+//! payload, then `#ack`s the line. Up to eight requests are in flight; a
+//! ninth is answered with `#error(Full)`.
+//!
+//! `#write(sector)` (direction 13) with 1 to 4 sectors of data as the
+//! payload and a continuation: the same, answered with `#done(status,
+//! sector)` and no payload once the device has the data. `#flush` with a
+//! continuation asks the device to make every finished write durable
+//! (`#done(0, 0)` at once if the device has no write cache to flush). A
+//! read-only device answers writes with a nonzero status.
 //!
 //! `#crash` through the unbadged capability (only the supervisor holds
 //! one) makes the driver fault, to try out supervision (direction 11): the
@@ -56,26 +63,33 @@ const F_VERSION_1: u32 = 1;
 const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 const BLK_T_IN: u32 = 0;
+const BLK_T_OUT: u32 = 1;
+const BLK_T_FLUSH: u32 = 4;
+/// Feature word 0: the device is read-only; the device has a write cache
+/// that `BLK_T_FLUSH` empties.
+const F_RO: u32 = 1 << 5;
+const F_FLUSH: u32 = 1 << 9;
 
 /// Queue size, and requests in flight (three descriptors each).
-const QSIZE: usize = 16;
-const SLOTS: usize = 4;
+const QSIZE: usize = 32;
+const SLOTS: usize = 8;
 const SECTOR: usize = 512;
 const MAX_SECTORS: u64 = (PAYLOAD_MAX / SECTOR) as u64;
 
 /// Where the driver keeps its DMA memory: page 0 holds the queue, request
-/// headers and status bytes; pages 1 and 2 the data buffers, 2 KiB per
+/// headers and status bytes; pages 1 to 4 the data buffers, 2 KiB per
 /// slot.
 const DMA_VA: u64 = 0x2000_0000;
-const DMA_PAGES: usize = 3;
-const AVAIL: usize = 0x100;
-const USED: usize = 0x200;
-const HDRS: usize = 0x400;
-const STATUSES: usize = 0x500;
+const DMA_PAGES: usize = 5;
+const AVAIL: usize = 0x200;
+const USED: usize = 0x300;
+const HDRS: usize = 0x500;
+const STATUSES: usize = 0x600;
 
 #[derive(Clone, Copy)]
 struct Slot {
     reply: CapSlot,
+    kind: u32,
     sector: u64,
     count: u64,
 }
@@ -92,6 +106,9 @@ struct Blk {
     slots: [Option<Slot>; SLOTS],
     avail_idx: u16,
     used_seen: u16,
+    /// The device offered `F_FLUSH` and we accepted it.
+    flush: bool,
+    read_only: bool,
 }
 
 static mut B: Blk = Blk {
@@ -106,6 +123,8 @@ static mut B: Blk = Blk {
     slots: [None; SLOTS],
     avail_idx: 0,
     used_seen: 0,
+    flush: false,
+    read_only: false,
 };
 
 fn io_fence() {
@@ -149,9 +168,13 @@ impl Blk {
         if self.rd(DEVICE_FEATURES) & F_VERSION_1 == 0 {
             return Err("device lacks VIRTIO_F_VERSION_1");
         }
-        // Accept VERSION_1 and nothing else.
+        // Accept VERSION_1 and, if offered, FLUSH (direction 13).
+        self.wr(DEVICE_FEATURES_SEL, 0);
+        let f0 = self.rd(DEVICE_FEATURES);
+        self.flush = f0 & F_FLUSH != 0;
+        self.read_only = f0 & F_RO != 0;
         self.wr(DRIVER_FEATURES_SEL, 0);
-        self.wr(DRIVER_FEATURES, 0);
+        self.wr(DRIVER_FEATURES, f0 & F_FLUSH);
         self.wr(DRIVER_FEATURES_SEL, 1);
         self.wr(DRIVER_FEATURES, F_VERSION_1);
         self.wr(STATUS, S_ACK | S_DRIVER | S_FEATURES_OK);
@@ -182,18 +205,25 @@ impl Blk {
         }
     }
 
-    /// Queue a read of `count` sectors into slot `s`'s buffer.
-    fn submit(&mut self, s: usize, sector: u64, count: u64) {
+    /// Queue a request of `kind` for slot `s`: a read of `count` sectors
+    /// into its buffer, a write of them from it, or a flush.
+    fn submit(&mut self, s: usize, kind: u32, sector: u64, count: u64) {
         let hdr = HDRS + s * 16;
         unsafe {
-            self.mem::<u32>(hdr).write_volatile(BLK_T_IN);
+            self.mem::<u32>(hdr).write_volatile(kind);
             self.mem::<u32>(hdr + 4).write_volatile(0);
             self.mem::<u64>(hdr + 8).write_volatile(sector);
             self.mem::<u8>(STATUSES + s).write_volatile(0xff);
         }
         let d = 3 * s;
-        self.desc(d, self.pa(hdr), 16, DESC_F_NEXT, (d + 1) as u16);
-        self.desc(d + 1, self.pa(Self::data_off(s)), (count as usize * SECTOR) as u32, DESC_F_NEXT | DESC_F_WRITE, (d + 2) as u16);
+        if kind == BLK_T_FLUSH {
+            self.desc(d, self.pa(hdr), 16, DESC_F_NEXT, (d + 2) as u16);
+        } else {
+            // The device writes into the buffer for a read, reads it for a write.
+            let dir = if kind == BLK_T_IN { DESC_F_WRITE } else { 0 };
+            self.desc(d, self.pa(hdr), 16, DESC_F_NEXT, (d + 1) as u16);
+            self.desc(d + 1, self.pa(Self::data_off(s)), (count as usize * SECTOR) as u32, DESC_F_NEXT | dir, (d + 2) as u16);
+        }
         self.desc(d + 2, self.pa(STATUSES + s), 1, DESC_F_WRITE, 0);
         let i = self.avail_idx;
         unsafe { self.mem::<u16>(AVAIL + 4 + 2 * (i as usize % QSIZE)).write_volatile(d as u16) };
@@ -221,7 +251,7 @@ impl Blk {
             let status = unsafe { self.mem::<u8>(STATUSES + s).read_volatile() } as u64;
             let data = unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::data_off(s)), req.count as usize * SECTOR) };
             let m = Message::with(tag!("done"), [status, req.sector]);
-            let _ = rt::send_buf(req.reply, NO_CAP, &m, if status == 0 { data } else { &[] });
+            let _ = rt::send_buf(req.reply, NO_CAP, &m, if status == 0 && req.kind == BLK_T_IN { data } else { &[] });
         }
     }
 }
@@ -265,7 +295,12 @@ fn blk(_state: usize, d: &Delivery) {
             let reply = match b.setup() {
                 Ok(capacity) => {
                     let _ = rt::send(b.line, REPLY_NEW, &Message::with(tag!("subscribe"), [0]));
-                    rt::println!("blk: virtio-blk ready, {} sectors, queue in DMA pages at {:#x}", capacity, b.phys[0]);
+                    let mode = match (b.read_only, b.flush) {
+                        (true, _) => "read-only",
+                        (false, true) => "writable, with a write cache",
+                        (false, false) => "writable",
+                    };
+                    rt::println!("blk: virtio-blk ready, {} sectors, {}, queue in DMA pages at {:#x}", capacity, mode, b.phys[0]);
                     Message::with(tag!("ok"), [capacity])
                 }
                 Err(e) => {
@@ -279,8 +314,19 @@ fn blk(_state: usize, d: &Delivery) {
             rt::println!("blk: #phys failed");
             let _ = rt::send(b.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }
-        t if t == tag!("read") => {
-            let (sector, count) = (d.data[0], d.data[1]);
+        t if t == tag!("read") || t == tag!("write") || t == tag!("flush") => {
+            let (kind, sector, count) = match t {
+                t if t == tag!("read") => (BLK_T_IN, d.data[0], d.data[1]),
+                t if t == tag!("write") => {
+                    let p = unsafe { d.payload() };
+                    (BLK_T_OUT, d.data[0], if p.len() % SECTOR == 0 { (p.len() / SECTOR) as u64 } else { 0 })
+                }
+                _ if !b.flush => {
+                    let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("done"), [0, 0]));
+                    return;
+                }
+                _ => (BLK_T_FLUSH, 0, 1),
+            };
             if !(1..=MAX_SECTORS).contains(&count) {
                 return reply_error(d.reply, Error::BadAddr);
             }
@@ -288,8 +334,12 @@ fn blk(_state: usize, d: &Delivery) {
                 return reply_error(d.reply, Error::Full);
             };
             let Ok(reply) = rt::keep(d.reply) else { return };
-            b.slots[s] = Some(Slot { reply, sector, count });
-            b.submit(s, sector, count);
+            if kind == BLK_T_OUT {
+                let p = unsafe { d.payload() };
+                unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), b.mem::<u8>(Blk::data_off(s)), p.len()) };
+            }
+            b.slots[s] = Some(Slot { reply, kind, sector, count });
+            b.submit(s, kind, sector, count);
         }
         // Fault injection for supervision (direction 11): only through the
         // unbadged capability its supervisor holds.

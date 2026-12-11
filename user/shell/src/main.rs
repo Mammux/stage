@@ -13,7 +13,8 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
-//! `ls`, `run <program>`, `revoke`, `names`, `trace on|off|dump`,
+//! `ls`, `run <program>`, `write <file> <text>`, `cat <file>`,
+//! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
 //! `push` asks every web server worker to send `text` as an event to its
 //! `/events` subscribers.
@@ -248,11 +249,219 @@ async fn ls() {
             write(line);
             write(b"\r\n");
         }
-        say!("{} file(s)", d.data[0]);
+        say!("{} file(s), {} KiB free", d.data[0], d.data[1] / 1024);
     } else if d.tag == tag!("failed") {
         say!("ls: {}", core::str::from_utf8(d.payload()).unwrap_or("failed"));
     } else {
         say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" });
+    }
+}
+
+/// Why the file system refused, for `write`, `cat` and `rm`.
+fn fs_error(d: &rt::exec::Reply) -> &'static str {
+    match (d.tag, rt::abi::Error::from_code(d.data[0] as i64)) {
+        (t, Some(rt::abi::Error::BadCap)) if t == tag!("error") => "not permitted, or no such file",
+        (t, Some(rt::abi::Error::Full)) if t == tag!("error") => "the disk is full or busy",
+        (t, Some(rt::abi::Error::Dead)) if t == tag!("error") => "the file changed meanwhile",
+        (t, Some(rt::abi::Error::BadAddr)) if t == tag!("error") => "bad name, or a disk error",
+        (t, _) if t == tag!("error") => "refused",
+        _ => "no answer",
+    }
+}
+
+/// `write <name> <text>` (direction 13): a new version of the file with
+/// the text and a newline, through a handle the file system gives for it,
+/// committed in one step.
+async fn write_file(line: [u8; 128], len: usize) {
+    let l = &line[..len];
+    let (name, text) = match l.iter().position(|&b| b == b' ') {
+        Some(i) => (&l[..i], &l[i + 1..]),
+        None => (l, &l[len..]),
+    };
+    let fname = core::str::from_utf8(name).unwrap_or("?");
+    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("create")), name) else { return say!("write: no file system") };
+    let d = a.await;
+    if d.tag != tag!("writer") {
+        return say!("write {}: {}", fname, fs_error(&d));
+    }
+    let Ok(h) = rt::keep(d.caps[0]) else { return say!("write {}: no handle", fname) };
+    let mut body = [0u8; 129];
+    body[..text.len()].copy_from_slice(text);
+    body[text.len()] = b'\n';
+    let n = text.len() + 1;
+    let mut res = None;
+    if let Ok(a) = ask_buf(h, &Message::new(tag!("write")), &body[..n]) {
+        let d = a.await;
+        if d.tag == tag!("ok") {
+            if let Ok(a) = ask(h, &Message::new(tag!("commit"))) {
+                let d = a.await;
+                res = Some(if d.tag == tag!("ok") { Ok(d.data[0]) } else { Err(fs_error(&d)) });
+            }
+        } else {
+            res = Some(Err(fs_error(&d)));
+            let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+        }
+    }
+    let _ = rt::drop_cap(h);
+    match res {
+        Some(Ok(len)) => say!("write: {} now has {} byte(s)", fname, len),
+        Some(Err(e)) => say!("write {}: {}", fname, e),
+        None => say!("write {}: no answer", fname),
+    }
+}
+
+/// `cat <name>`: the file's first 16 KiB.
+async fn cat(line: [u8; 128], len: usize) {
+    const MAX: u64 = 16 * 1024;
+    let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
+    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("open")), &line[..len]) else { return say!("cat: no file system") };
+    let d = a.await;
+    if d.tag != tag!("file") {
+        return say!("cat {}: {}", name, fs_error(&d));
+    }
+    let (index, size) = (d.data[0], d.data[1]);
+    let mut off = 0;
+    while off < size.min(MAX) {
+        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { return };
+        let d = a.await;
+        if d.tag != tag!("done") || d.data[0] != 0 {
+            return say!("cat {}: {}", name, fs_error(&d));
+        }
+        let p = d.payload();
+        let n = (p.len() as u64).min(size.min(MAX) - off) as usize;
+        for part in p[..n].split_inclusive(|&b| b == b'\n') {
+            match part.split_last() {
+                Some((b'\n', body)) => {
+                    write(body);
+                    write(b"\r\n");
+                }
+                _ => write(part),
+            }
+        }
+        off += n as u64;
+        // Let the console catch up before the next chunk.
+        flush().await;
+    }
+    if size > MAX {
+        say!("cat: ... {} more byte(s)", size - MAX);
+    }
+    say!("cat: {} byte(s)", size);
+}
+
+/// Open `name`: `(index, size)`, or why not.
+async fn open(name: &[u8]) -> Result<(u64, u64), &'static str> {
+    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("open")), name) else { return Err("no file system") };
+    let d = a.await;
+    if d.tag == tag!("file") {
+        Ok((d.data[0], d.data[1]))
+    } else {
+        Err(fs_error(&d))
+    }
+}
+
+/// Split `a b` into two names.
+fn two(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let i = line.iter().position(|&b| b == b' ')?;
+    let (a, b) = (&line[..i], line[i + 1..].trim_ascii());
+    (!a.is_empty() && !b.is_empty()).then_some((a, b))
+}
+
+/// `cp <from> <to>` (direction 13): read one file and write a new version
+/// of the other, 2 KiB at a time, then commit.
+async fn cp(line: [u8; 128], len: usize) {
+    let Some((from, to)) = two(&line[..len]) else { return say!("usage: cp <from> <to>") };
+    let (f, t) = (core::str::from_utf8(from).unwrap_or("?"), core::str::from_utf8(to).unwrap_or("?"));
+    let (index, size) = match open(from).await {
+        Ok(x) => x,
+        Err(e) => return say!("cp {}: {}", f, e),
+    };
+    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("create")), to) else { return };
+    let d = a.await;
+    if d.tag != tag!("writer") {
+        return say!("cp {}: {}", t, fs_error(&d));
+    }
+    let Ok(h) = rt::keep(d.caps[0]) else { return };
+    if d.data[0] < size {
+        let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+        let _ = rt::drop_cap(h);
+        return say!("cp {}: no free run of {} bytes ({} at most)", t, size, d.data[0]);
+    }
+    say!("cp: copying {} byte(s) from {} to {}", size, f, t);
+    flush().await;
+    let t0 = rt::time();
+    let mut off = 0;
+    let mut fail = None;
+    while off < size {
+        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { break };
+        let d = a.await;
+        if d.tag != tag!("done") || d.data[0] != 0 {
+            fail = Some(fs_error(&d));
+            break;
+        }
+        let p = d.payload();
+        let n = (p.len() as u64).min(size - off) as usize;
+        let Ok(a) = ask_buf(h, &Message::new(tag!("write")), &p[..n]) else { break };
+        let d = a.await;
+        if d.tag != tag!("ok") {
+            fail = Some(fs_error(&d));
+            break;
+        }
+        off += n as u64;
+    }
+    let res = if off < size {
+        let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+        Err(fail.unwrap_or("no answer"))
+    } else {
+        match ask(h, &Message::new(tag!("commit"))) {
+            Ok(a) => {
+                let d = a.await;
+                if d.tag == tag!("ok") { Ok(d.data[0]) } else { Err(fs_error(&d)) }
+            }
+            Err(_) => Err("no answer"),
+        }
+    };
+    let _ = rt::drop_cap(h);
+    let us = (rt::time() - t0) * 1_000_000 / sh().timebase.max(1);
+    match res {
+        Ok(n) => say!("cp: {} byte(s) to {} in {}.{:03} s", n, t, us / 1_000_000, us / 1000 % 1000),
+        Err(e) => say!("cp {}: {}", t, e),
+    }
+}
+
+/// `sum <name>`: FNV-1a over the file's bytes, to compare copies.
+async fn sum(line: [u8; 128], len: usize) {
+    let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
+    let (index, size) = match open(&line[..len]).await {
+        Ok(x) => x,
+        Err(e) => return say!("sum {}: {}", name, e),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut off = 0;
+    while off < size {
+        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { return };
+        let d = a.await;
+        if d.tag != tag!("done") || d.data[0] != 0 {
+            return say!("sum {}: {}", name, fs_error(&d));
+        }
+        let p = d.payload();
+        let n = (p.len() as u64).min(size - off) as usize;
+        for &b in &p[..n] {
+            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+        }
+        off += n as u64;
+    }
+    say!("sum: {} {:016x} {} byte(s)", name, h, size);
+}
+
+/// `rm <name>`.
+async fn rm(line: [u8; 128], len: usize) {
+    let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
+    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("remove")), &line[..len]) else { return say!("rm: no file system") };
+    let d = a.await;
+    if d.tag == tag!("ok") {
+        say!("rm: removed {}", name);
+    } else {
+        say!("rm {}: {}", name, fs_error(&d));
     }
 }
 
@@ -485,7 +694,7 @@ async fn exit() {
 /// The capability name a command needs, if any.
 fn needs(word: &str, rest: &str) -> Option<u64> {
     Some(match word {
-        "ls" => tag!("fs"),
+        "ls" | "write" | "cat" | "rm" | "cp" | "sum" => tag!("fs"),
         "run" | "revoke" => tag!("root"),
         "crash" if !rest.trim().is_empty() => tag!("root"),
         "crash" | "spin" => tag!("spawn"),
@@ -505,7 +714,7 @@ fn denied(word: &str, rest: &str) -> bool {
     let s = sh();
     let Some(name) = needs(word, rest) else { return false };
     let absent = match word {
-        "ls" | "run" | "revoke" => !s.disk,
+        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" => !s.disk,
         "ping" | "netstat" | "netloss" => !s.network,
         _ => false,
     };
@@ -528,8 +737,11 @@ fn run(cmd: &str) {
         return prompt();
     }
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
-        "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
+        "help" => {
+            say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
+        }
+        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
             "off" => return start(trace(tag!("stop")), After::Prompt),
@@ -537,6 +749,22 @@ fn run(cmd: &str) {
             _ => say!("usage: trace on|off|dump"),
         },
         "ls" => return start(ls(), After::Prompt),
+        "write" | "cat" | "rm" | "cp" | "sum" if rest.trim().is_empty() => {
+            say!("usage: write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>")
+        }
+        "write" | "cat" | "rm" | "cp" | "sum" => {
+            let arg = rest.trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = arg.len().min(buf.len());
+            buf[..n].copy_from_slice(&arg[..n]);
+            return match word {
+                "write" => start(write_file(buf, n), After::Prompt),
+                "cat" => start(cat(buf, n), After::Prompt),
+                "cp" => start(cp(buf, n), After::Prompt),
+                "sum" => start(sum(buf, n), After::Prompt),
+                _ => start(rm(buf, n), After::Prompt),
+            };
+        }
         "revoke" => return start(revoke(), After::Prompt),
         "run" => {
             let name = rest.trim().as_bytes();
