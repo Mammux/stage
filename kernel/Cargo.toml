@@ -20,3 +20,5 @@ linked_list_allocator = "0.10"
 [build-dependencies]
 # SSH design, step 5: the build makes the host key and the test keys.
 sshcrypto = { package = "stage-sshcrypto", path = "../sshcrypto" }
+# Seeds for those keys from the OS on any host (no /dev/urandom on Windows).
+getrandom = "0.3"
