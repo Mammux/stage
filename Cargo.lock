@@ -223,6 +223,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-sockring"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -381,5 +388,6 @@ dependencies = [
 name = "xtask"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "stage-abi",
 ]

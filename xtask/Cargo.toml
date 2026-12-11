@@ -7,3 +7,4 @@ publish = false
 
 [dependencies]
 abi = { package = "stage-abi", path = "../abi" }
+libc = "0.2"
