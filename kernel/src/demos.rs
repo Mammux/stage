@@ -78,7 +78,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" | "net" | "telnet" => shell_demo(cx, done, tb, 0),
+        "shell" | "net" | "telnet" | "ssh" => shell_demo(cx, done, tb, 0),
         "sessions" => shell_demo(cx, done, tb, 4),
         "entropy" => shell_demo(cx, done, tb, 16),
         "keys" => shell_demo(cx, done, tb, 32),

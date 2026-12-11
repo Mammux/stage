@@ -18,6 +18,7 @@
 pub mod cipher;
 pub mod ed25519;
 pub mod kex;
+pub mod rng;
 
 pub use sha2;
 

@@ -12,8 +12,8 @@
 //!   spawn, memory, file system, root's user badge, the stack's
 //!   statistics-only badge), wires the shell with them, and monitors both
 //!   actors. At most `MAX_SESSIONS` at once; more are told so and closed.
-//! - **The connection actor** (`#conn`). It routes the connection to
-//!   itself (`#route`), so the server never sees session bytes, and is the
+//! - **The connection actor** (`#conn`). The server routes the connection
+//!   to it (`#route`), so the server never sees session bytes; it is the
 //!   shell's terminal (`console`, `tty`) and `report`. Input: telnet
 //!   commands (IAC sequences) are dropped, CR LF and CR NUL become CR, and
 //!   the rest goes to the shell as `#bytes`. Output: 0xFF is doubled, and
@@ -327,13 +327,22 @@ async fn wire(i: usize) -> Result<(), Error> {
         }
         // The connection actor: the connection, the shell, and us.
         named(cact, [(tag!("conn"), x.conn), (tag!("shell"), rt::mint(shell, 0, rights::SEND)?)])?;
-        named(cact, [(tag!("server"), rt::mint(cap(tag!("self")), SESS | i as u64, rights::SEND)?), (tag!("route"), rt::mint(cact, ROUTE, rights::SEND)?)])?;
+        named(cact, [(tag!("server"), rt::mint(cap(tag!("self")), SESS | i as u64, rights::SEND)?), (0, NO_CAP)])?;
         rt::send(cact, NO_CAP, &Message::with(tag!("conn"), [i as u64]))
     })();
     let _ = rt::drop_cap(tty);
     let _ = rt::drop_cap(own);
     wired?;
-    // What the listener got before the connection actor was there.
+    // Route the connection to its actor. The stack answers after every
+    // event it sent us before, so once the answer is here nothing more
+    // comes this way: hand over what came, then `#routed`. The actor holds
+    // routed events until then, so the bytes stay in order.
+    let mut m = Message::new(tag!("route"));
+    m.caps[0] = rt::mint(cact, ROUTE, rights::SEND)?;
+    if ask(x.conn, &m)?.await.tag != tag!("ok") {
+        return Err(Error::Dead);
+    }
+    let x = sess(i);
     if x.early_len > 0 {
         rt::send_buf(cact, NO_CAP, &Message::new(tag!("data")), &x.early[..x.early_len])?;
         x.early_len = 0;
@@ -341,6 +350,7 @@ async fn wire(i: usize) -> Result<(), Error> {
     if x.closed_early {
         rt::send(cact, NO_CAP, &Message::new(tag!("closed")))?;
     }
+    rt::send(cact, NO_CAP, &Message::new(tag!("routed")))?;
     let watch = |a: CapSlot| {
         let mut m = Message::new(tag!("monitor"));
         m.caps[0] = a;
@@ -431,10 +441,16 @@ struct Conn {
     iac: u8,
     /// The last data byte was CR.
     cr: bool,
+    /// The server has handed over what came before the route.
+    routed: bool,
+    held_len: usize,
+    held_closed: bool,
 }
 
+static mut HELD: [u8; 4096] = [0; 4096];
+
 static mut C: Conn =
-    Conn { conn: NO_CAP, shell: NO_CAP, server: NO_CAP, unacked: 0, out: [0; OUT_MAX], olen: 0, dropped: 0, owed: 0, ended: false, iac: 0, cr: false };
+    Conn { conn: NO_CAP, shell: NO_CAP, server: NO_CAP, unacked: 0, out: [0; OUT_MAX], olen: 0, dropped: 0, owed: 0, ended: false, iac: 0, cr: false, routed: false, held_len: 0, held_closed: false };
 
 fn me() -> &'static mut Conn {
     unsafe { &mut *core::ptr::addr_of_mut!(C) }
@@ -455,20 +471,33 @@ fn conn(_state: usize, d: &'static Delivery) {
             c.conn = cap(tag!("conn"));
             c.shell = cap(tag!("shell"));
             c.server = cap(tag!("server"));
-            // From now on the stack talks to us, not to the server.
-            let mut m = Message::new(tag!("route"));
-            m.caps[0] = cap(tag!("route"));
-            if rt::send(c.conn, NO_CAP, &m).is_err() {
-                return finish(0);
-            }
             // We echo, and nobody waits for go-aheads.
             out(&[IAC, WILL, ECHO, IAC, WILL, SGA]);
         }
-        (0 | ROUTE, t) if t == tag!("data") => {
+        (0, t) if t == tag!("data") => input(unsafe { d.payload() }),
+        (0, t) if t == tag!("routed") => {
+            c.routed = true;
+            let held = unsafe { &*core::ptr::addr_of!(HELD) };
+            let n = c.held_len;
+            c.held_len = 0;
+            input(&held[..n]);
+            if c.held_closed {
+                finish(0);
+            }
+        }
+        (ROUTE, t) if t == tag!("data") => {
             // SAFETY: the payload belongs to this delivery.
-            input(unsafe { d.payload() });
-            if d.badge == ROUTE {
-                routed_message();
+            let p = unsafe { d.payload() };
+            routed_message();
+            if c.routed {
+                input(p);
+            } else {
+                // Before `#routed`: after what the server still has for us.
+                let held = unsafe { &mut *core::ptr::addr_of_mut!(HELD) };
+                let n = p.len().min(held.len() - c.held_len);
+                held[c.held_len..c.held_len + n].copy_from_slice(&p[..n]);
+                c.held_len += n;
+                let _ = rt::send(c.conn, NO_CAP, &Message::with(tag!("read"), [(p.len() - n) as u64]));
             }
         }
         (ROUTE, t) if t == tag!("sent") => {
@@ -476,7 +505,15 @@ fn conn(_state: usize, d: &'static Delivery) {
             routed_message();
             flush();
         }
-        (0 | ROUTE, t) if t == tag!("closed") => finish(0),
+        (0, t) if t == tag!("closed") => finish(0),
+        (ROUTE, t) if t == tag!("closed") => {
+            routed_message();
+            if c.routed {
+                finish(0);
+            } else {
+                c.held_closed = true;
+            }
+        }
         (TTY, t) if t == tag!("write") => {
             // SAFETY: the payload belongs to this delivery.
             let p = unsafe { d.payload() };

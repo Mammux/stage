@@ -80,6 +80,12 @@ fn http_port(port: u16) -> u16 {
     port + 1
 }
 
+/// The host port forwarded to the guest's SSH server (SSH design,
+/// step 6): the echo port + 2.
+fn ssh_port(port: u16) -> u16 {
+    port + 2
+}
+
 /// The host port forwarded to the guest's telnet server (SSH design,
 /// step 3): the echo port + 3.
 fn telnet_port(port: u16) -> u16 {
@@ -125,7 +131,7 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:23", http_port(port), telnet_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23", http_port(port), ssh_port(port), telnet_port(port)),
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -227,6 +233,51 @@ fn check_supervise(out: &str) -> Result<String, String> {
 
 fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
+}
+
+/// The SSH client to test with: `$STAGE_SSH`, or `ssh`. The hybrid key
+/// exchange needs OpenSSH 9.9 or later.
+fn ssh_client() -> String {
+    env::var("STAGE_SSH").unwrap_or_else(|_| "ssh".into())
+}
+
+/// The host's OpenSSH against the guest (SSH design, step 6): once with
+/// each key exchange, without any key to log in with, so each run ends at
+/// user authentication. `ssh -v` tells how far it got.
+fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let port = ssh_port(port);
+    let ssh = ssh_client();
+    let known = root().join("target/ssh/known_hosts");
+    let mut out = String::from("\n");
+    for kex in ["mlkem768x25519-sha256", "curve25519-sha256"] {
+        let run = Command::new(&ssh)
+            .args(["-v", "-F", "/dev/null", "-p", &port.to_string()])
+            .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", "GlobalKnownHostsFile=/dev/null"])
+            .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "PubkeyAuthentication=no"])
+            .args(["-o", "ConnectTimeout=20", "-o", &format!("KexAlgorithms={kex}")])
+            .args(["stage@127.0.0.1", "true"])
+            .stdin(Stdio::null())
+            .output();
+        let Ok(o) = run else {
+            out.push_str(&format!("host: ssh: cannot run {ssh}\n"));
+            continue;
+        };
+        let log = String::from_utf8_lossy(&o.stderr);
+        let step = |what: &str, ok: bool| format!("host: ssh {kex}: {what}{}\n", if ok { "" } else { " FAILED" });
+        out.push_str(&step("key exchange", log.contains(&format!("kex: algorithm: {kex}"))));
+        out.push_str(&step("host key known", log.contains(&format!("'[127.0.0.1]:{port}' is known and matches the ED25519 host key"))));
+        out.push_str(&step("server-sig-algs", log.contains("server-sig-algs=<ssh-ed25519>")));
+        out.push_str(&step("user authentication reached", log.contains("SSH2_MSG_SERVICE_ACCEPT received") && log.contains("Authentications that can continue: publickey")));
+        if !log.contains("Authentications that can continue") {
+            for l in log.lines().filter(|l| !l.starts_with("debug1: Reading") && !l.contains("identity file")).take(60) {
+                out.push_str(&format!("host: ssh: {l}\n"));
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
 }
 
 /// Two telnet sessions (SSH design, step 3). Session a looks around,
@@ -673,6 +724,15 @@ const TESTS: &[Test] = &[
         check: Some(check_telnet),
         net: Some(("mem\r", "mem: kernel heap", talk_telnet)),
     },
+    Test {
+        args: "demo=ssh",
+        secs: 120,
+        input: exit_input,
+        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|sshd: keys exchanged (strict kex)|caretaker(s) revoked, 1 domain(s) killed",
+        ready: "stage> ",
+        check: Some(check_telnet),
+        net: Some(("mem\r", "mem: kernel heap", talk_ssh)),
+    },
     Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
@@ -692,9 +752,10 @@ fn main() {
             match &raw {
                 Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
                 None => println!(
-                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} the telnet server",
+                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} SSH, port {} telnet",
                     net_port(),
                     http_port(net_port()),
+                    ssh_port(net_port()),
                     telnet_port(net_port())
                 ),
             }

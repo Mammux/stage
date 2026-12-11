@@ -13,5 +13,20 @@ jobs:
         run: cargo test-host
       - name: Loom model checks
         run: RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release
+      - name: Cache OpenSSH 9.9 client
+        id: ossh
+        uses: actions/cache@v4
+        with:
+          path: ~/ossh
+          key: openssh-9.9p1-ubuntu-24.04
+      - name: Build OpenSSH 9.9 client (demo=ssh needs mlkem768x25519-sha256)
+        if: steps.ossh.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get install -y libssl-dev zlib1g-dev
+          curl -fsSL https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable/openssh-9.9p1.tar.gz -o /tmp/ossh.tgz
+          echo "b343fbcdbff87f15b1986e6e15d6d4fc9a7d36066be6b7fb507087ba8f966c02  /tmp/ossh.tgz" | sha256sum -c
+          tar -C /tmp -xzf /tmp/ossh.tgz
+          cd /tmp/openssh-9.9p1 && ./configure --without-pam >/dev/null && make -j4 ssh >/dev/null
+          mkdir -p ~/ossh && cp ssh ~/ossh/ssh
       - name: Kernel demos in QEMU (-smp 1 and -smp 4)
-        run: cargo xtask test --release
+        run: STAGE_SSH=$HOME/ossh/ssh cargo xtask test --release

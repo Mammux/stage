@@ -158,8 +158,10 @@ static mut EXEC: Executor<4, 192> = Executor::new();
 static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
 /// The network's children: the driver and up to four web server workers.
 static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2", "web3"]);
-/// The remote shell servers (SSH design, step 3): the telnet server.
-static mut SRVSUP: Supervisor<1> = Supervisor::new(["telnetd"]);
+/// The remote shell servers (SSH design, steps 3 and 6): telnet and SSH.
+static mut SRVSUP: Supervisor<2> = Supervisor::new(["telnetd", "sshd"]);
+const TELNETD: usize = 0;
+const SSHD: usize = 1;
 static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
 
@@ -170,7 +172,7 @@ pub fn b() -> &'static mut Boot {
 pub fn sup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
 }
-fn srvsup() -> &'static mut Supervisor<1> {
+fn srvsup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SRVSUP) }
 }
 fn netsup() -> &'static mut Supervisor<5> {
@@ -527,15 +529,63 @@ async fn boot() -> Result<(), &'static str> {
         start_entropy().await.map_err(|_| "start the entropy source")?;
     }
     start_sshkeys().await.map_err(|_| "start the host key keeper")?;
-    if b().net && !b().telnet_off {
+    if b().net {
         srvsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
-        rt::supervisor::start(srvsup, 0, start_server).await.map_err(|_| "start telnetd")?;
+        if !b().telnet_off {
+            rt::supervisor::start(srvsup, TELNETD, start_server).await.map_err(|_| "start telnetd")?;
+        }
+        // No SSH without a source of entropy: weak keys would be worse.
+        if b().entropy != NO_CAP {
+            rt::supervisor::start(srvsup, SSHD, start_server).await.map_err(|_| "start sshd")?;
+        } else {
+            println!("root: no entropy source, so no SSH server");
+        }
     }
     wire(console, shell, shell_dom)
 }
 
-async fn start_server(_i: usize) -> Result<Child, Error> {
-    start_telnetd().await
+async fn start_server(i: usize) -> Result<Child, Error> {
+    match i {
+        TELNETD => start_telnetd().await,
+        _ => start_sshd().await,
+    }
+}
+
+/// The SSH server (SSH design, step 6) in a domain of its own: like the
+/// telnet server, plus the key keeper and the entropy actor (with GRANT,
+/// for the caretakers it puts in front of them for each connection).
+async fn start_sshd() -> Result<Child, Error> {
+    let (dom, t) = load_program("sshd").await?;
+    let up = async {
+        let copied = [
+            only(dom, rights::SPAWN | rights::GRANT),
+            only(t, rights::SEND | rights::GRANT),
+            only(SPAWN, rights::SEND | rights::GRANT),
+            rt::mint(b().sshkeys, CLIENT | 17, rights::SEND | rights::GRANT)?,
+            rt::mint(b().entropy, CLIENT | 16, rights::SEND | rights::GRANT)?,
+        ];
+        let [own, me, spawn, keys, entropy] = copied;
+        let granted = (|| {
+            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
+            named(t, [(tag!("spawn"), spawn), (tag!("keys"), keys)])?;
+            named(t, [(tag!("entropy"), entropy), (0, NO_CAP)])
+        })();
+        for c in copied {
+            let _ = rt::drop_cap(c);
+        }
+        granted.map_err(|_| Error::BadCap)?;
+        let devices = b().disk as u64 | (b().net as u64) << 1;
+        let d = call(t, &Message::with(tag!("start"), [b().timebase, devices])).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: t, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, t, e)),
+    }
 }
 
 async fn restart_server(i: usize) {
@@ -605,15 +655,29 @@ fn load_for(d: &Delivery) {
     if d.badge != ROOT_SERVER {
         return refuse(b"not permitted");
     }
-    let name: &'static str = match name {
-        "shell" => "shell",
-        "telnetd" => "telnetd",
+    // An SSH connection actor needs more stack for ML-KEM and a longer
+    // slice for a whole key exchange (SSH design, step 5).
+    let (name, slice_ms, stack_kib): (&'static str, u64, u64) = match name {
+        "shell" => ("shell", 0, 0),
+        "telnetd" => ("telnetd", 0, 0),
+        "sshd" => ("sshd", 100, 48),
         _ => return refuse(b"not a session program"),
     };
     let (Ok(parent), Ok(k)) = (rt::keep(d.caps[0]), rt::keep(d.reply)) else { return };
     let task = async move {
-        let r = load_under(name, parent).await;
+        let mut r = load_with(name, parent, slice_ms).await;
         let _ = rt::drop_cap(parent);
+        if let (Ok((dom, _)), true) = (r, stack_kib > 0) {
+            let mut m = Message::with(tag!("stack"), [stack_kib]);
+            m.caps[0] = dom;
+            if let Err(e) = call(MEMORY, &m).await {
+                if let Ok((dom, actor)) = r {
+                    let _ = rt::drop_cap(dom);
+                    let _ = rt::drop_cap(actor);
+                }
+                r = Err(e);
+            }
+        }
         match r {
             Ok((dom, actor)) => {
                 let mut m = Message::new(tag!("loaded"));

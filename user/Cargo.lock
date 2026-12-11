@@ -614,6 +614,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-sshd"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+ "stage-sshcrypto",
+]
+
+[[package]]
 name = "stage-sshkeys"
 version = "0.1.0"
 dependencies = [

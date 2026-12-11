@@ -31,7 +31,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
-| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1 to 5 of 8 (session shells, stack routes, telnet, entropy, crypto and keys); telnet on host port echo + 3 (5558) |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1 to 6 of 8 (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport); telnet on host port echo + 3 (5558), SSH on echo + 2 (5557), login not yet |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -54,6 +54,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends; echod routed the connection to a capability of its own (`#route`) and the route was released; a STATS capability is refused `#lossy` and answers `#stats` | same |
 | sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
 | entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
+| ssh, the host's OpenSSH client against the SSH transport, once per key exchange | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication; the host key matches `target/ssh/known_hosts`; `server-sig-algs` arrives; the guest reports strict key exchange; the connection domain is killed and its caretakers revoked; as many frames are in use afterwards as before | same |
 | telnet, two telnet sessions from the host while the console shell runs | session a is offered echo, lists the disk, runs `hello`, is refused `revoke`, and `exit` closes its connection; session b is dropped while `hello` runs; both sessions end with 6 caretakers revoked and 2 domains killed, and as many frames are in use afterwards as before | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 
@@ -1215,8 +1216,8 @@ Step 3, the telnet server:
   STATS badge, and gives the shell the forward capabilities, plus its own
   domain (SPAWN) and the connection actor as `console`, `tty` and
   `report`. No name server, tracer, other shards or web workers.
-* **The connection actor** routes the connection to itself (`#route`), so
-  the server never sees session bytes. It offers WILL ECHO and WILL SGA,
+* **The connection actor.** The server routes the connection to it
+  (`#route`), so the server never sees session bytes. It offers WILL ECHO and WILL SGA,
   drops IAC sequences, turns CR LF, CR NUL and bare LF into CR, doubles
   0xFF on output, keeps at most 16 KiB unacknowledged at the stack, and
   tells the server `#ended` when the peer closes or the shell exits.
@@ -1271,3 +1272,39 @@ Step 5, crypto and keys:
 * **demo=keys** checks the keeper and runs `user/cryptobench`.
 * **Code size** (`.text`, riscv64imac, optimised): `sshkeys` 29 KiB,
   `cryptobench` (all of `sshcrypto`) 73 KiB, `entropy` 7 KiB, `rng` 6 KiB.
+
+Step 6, the SSH transport:
+
+* **`user/sshd`**, one program in two roles like `telnetd`. The server,
+  supervised by root next to `telnetd`, listens on port 22 of shard 0 (at
+  most eight connections) and asks root to `#load` `sshd` again as the
+  connection actor, with a 48 KiB stack and a 100 ms slice. It gives the
+  connection actor its connection and caretakers in front of the key
+  keeper and the entropy actor. `ssh=off` is not needed: without entropy
+  there is no server.
+* **Routing in order.** The server keeps what the stack sent before the
+  connection actor existed (the client speaks first), routes the
+  connection to the actor and waits for the stack's answer, then hands
+  over the early bytes and `#routed`. The actor holds routed bytes until
+  then. `telnetd` now does the same.
+* **The transport** (RFC 4253 with OpenSSH's extensions): version lines,
+  `KEXINIT`, `mlkem768x25519-sha256` (preferred) or `curve25519-sha256`,
+  the exchange hash signed by the keeper (`ssh-ed25519`), `NEWKEYS`,
+  `chacha20-poly1305@openssh.com` both ways, strict key exchange
+  (`kex-strict-s-v00@openssh.com`: `KEXINIT` first, sequence numbers reset
+  at every `NEWKEYS`) and `EXT_INFO` with `server-sig-algs`. It rekeys
+  after 1 GiB either way. `ssh-userauth` is accepted, and every
+  authentication request answers failure with `publickey` (login is step
+  7). The actor takes at most 40 KiB of input ahead (credit) and keeps at
+  most 16 KiB unacknowledged at the stack.
+* **`sshcrypto::rng`.** The connection actor draws 32 bytes from the
+  entropy actor once and runs its own ChaCha20 with fast key erasure for
+  cookies and ephemeral keys.
+* **demo=ssh.** `cargo xtask test` runs the host's `ssh -v` against host
+  port echo + 2 (5557 by default) twice, with `mlkem768x25519-sha256` and
+  with `curve25519-sha256`. It checks the host key against
+  `target/ssh/known_hosts`, `server-sig-algs`, and that user authentication
+  is reached; then that the connection domain is killed and its
+  caretakers revoked, and as many frames are in use as before. It needs
+  OpenSSH 9.9 or newer: `$STAGE_SSH` names the `ssh` to run (CI builds
+  9.9p1).
