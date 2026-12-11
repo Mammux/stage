@@ -776,29 +776,56 @@ cargo xtask load --port 5556 --http / --conns 2000 --requests 20
   shell's `ping`. The shell gets a capability to every shard (`net`,
   `net1`..`net3`); `netstat` sums them and `netloss` goes to all.
 * **Delayed ACK** (RFC 1122): data is acknowledged by the next segment
-  we send, or after 40 ms; a second unacknowledged segment, a FIN or a
+  we send, or after 100 ms; a second unacknowledged segment, a FIN or a
   connection not yet established is acknowledged at once. A keep-alive
-  request then costs two frames instead of three.
-* **Driver transmit path.** Frames wait in a queue of 1,024 while all
-  256 transmit buffers are in flight (QEMU's main thread is often busy),
-  and the device is notified once per batch of `#tx` messages (`#kick` to
-  itself), not per frame. Each shard may have `1024 / shards` frames on the
-  way; the driver gives transmit credit back (`#tcredit`) as frames reach
-  the device, so the queue cannot overflow. A shard whose backlog is long
-  holds back its frame credit, so the driver stops handing it frames that
-  would make it send more.
+  request then costs two frames instead of three. (Each queued delayed
+  ACK records the `rcv_nxt` it acknowledges; without that, an entry whose
+  ACK had already gone out with a segment fired early for the
+  connection's next request, and half of all requests got a pure ACK.)
+* **Frame rings.** Frames go between the driver and each shard through a
+  shared-memory ring with the socket rings' layout (`sockring::frame`):
+  received frames as `FRAME` completions in receive chunks, which come
+  back as `FREE`, and frames to send as `TX` submissions in transmit
+  chunks. Root allocates each ring in the shard's domain and gives each
+  side a capability. As with the socket rings, a side sends a wake-up only
+  when the other found its queue empty and armed it, so under load the
+  driver and the shards exchange no messages. The driver stops taking
+  submissions while its transmit queue (1,024 frames, behind 256 transmit
+  buffers) is full, and stops passing frames to a shard with no free
+  receive chunk; QEMU then holds further frames back. A consumer that
+  copies a chunk takes the entry only afterwards (`Consumer::peek`, then
+  `advance`): otherwise the producer may reuse the chunk mid-copy.
 * The network domains (driver, shards, `httpd`) get a 100 ms handler
   slice (`#domain` word 3), and QEMU 256 MiB of memory.
 
-An earlier version of this step had 1 to 3 s stalls: the driver's
-transmit queue overflowed under 2,000 connections and the frames lost
-were only sent again after the 1 s retransmission timeout. Transmit
-credit removed them. Through slirp, `demo=net load=http` now runs about
-8,300 requests a second at `-smp 1` and 9,200 at `-smp 4` (p99 about
-240 ms and 130 ms), with no retransmissions. That is not 2.5x: QEMU's main
-thread, which runs slirp and the device emulation, is 90 to 95 percent
-busy at both. The 2.5x target is therefore measured with the raw-frame
-load generator (step 6's, moved ahead), which bypasses slirp.
+**Raw frames.** `cargo xtask run --raw` puts the network card on a
+`-netdev stream` Unix socket instead of slirp, and `cargo xtask rawload`
+(`xtask/src/raw.rs`, step 6's generator, moved ahead) plays the rest of
+the network: it answers ARP and runs thousands of minimal TCP clients,
+each from an address of its own, sending keep-alive `GET`s and checking
+every answer. The test `demo=net load=raw` runs 2,000 connections with 20
+requests each; its `-smp 4` run reports the speed-up over the `-smp 1`
+run. (QEMU 8.2 crashes if a stream socket closes while it holds frames
+for it, so the generator reads until the guest is quiet and keeps the
+socket open.)
+
+```sh
+cargo xtask run --release --raw --args demo=net        # in one terminal
+cargo xtask rawload --conns 2000 --requests 160         # in another
+```
+
+| 2,000 connections, release build | `-smp 1` | `-smp 4` |
+|---|---|---|
+| through slirp (`load=http`) | about 16,000/s | about 16,000/s |
+| raw frames (`load=raw`) | 51,000 to 58,000/s | 95,000 to 110,000/s |
+
+Through slirp, QEMU's main thread (slirp and the device emulation) is the
+limit at both hart counts. With raw frames, 4 harts give 1.7 to 1.9 times
+the requests of one, short of the design's 2.5x; at `-smp 4` the harts
+are about half idle, and every frame passes through the one driver
+actor, all interrupts go to hart 0, and every device notification takes
+QEMU's global lock. An earlier version of this step had 1 to 3 s stalls:
+the driver dropped frames when its transmit queue overflowed.
 
 ## Disk and file system (milestone 7)
 
