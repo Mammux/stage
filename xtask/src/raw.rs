@@ -123,6 +123,8 @@ struct Gen<'a> {
     debug: bool,
     /// `STAGE_RAW_RATE`: print progress ten times a second.
     debug_rate: bool,
+    kinds: [u64; 3],
+    ack_states: [u64; 7],
 }
 
 fn sum16(b: &[u8], mut s: u32) -> u32 {
@@ -292,6 +294,11 @@ impl Gen<'_> {
         let ack = u32::from_be_bytes([t[8], t[9], t[10], t[11]]);
         let flags = t[13];
         let data = &t[((t[12] >> 4) as usize * 4).min(t.len())..];
+        if self.debug_rate {
+            let k = if !data.is_empty() { 0 } else if flags & (SYN | FIN | RST) != 0 { 1 } else { 2 };
+            self.kinds[k] += 1;
+            if k == 2 { let st = self.conns[i].st as usize; self.ack_states[st.min(6)] += 1; }
+        }
         let now = Instant::now();
         self.conns[i].heard = now;
         if flags & RST != 0 {
@@ -566,6 +573,8 @@ pub fn run(spec: &Spec) -> Report {
         timed_from: None,
         debug: std::env::var("STAGE_RAW_DEBUG").is_ok(),
         debug_rate: std::env::var("STAGE_RAW_RATE").is_ok(),
+        kinds: [0; 3],
+        ack_states: [0; 7],
     };
     // Tell the guest where the gateway is (and learn its address from the
     // answer) before the first SYN.
@@ -632,6 +641,9 @@ pub fn run(spec: &Spec) -> Report {
             Ok(false) => g.wait(),
             Err(_) => break,
         }
+    }
+    if g.debug_rate {
+        eprintln!("frames from the guest: data {}, syn/fin/rst {}, pure ack {} (by state Idle,SynSent,Waiting,Held,Closing,Done,Failed: {:?})", g.kinds[0], g.kinds[1], g.kinds[2], g.ack_states);
     }
     g.report.answered = g.answered;
     g.report.latencies_us.sort_unstable();

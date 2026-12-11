@@ -10,8 +10,9 @@
 //! notification bit 0 and answers `#ok(mac)`.
 //!
 //! - `#attach(credit, shard)` with caps [stack shard, this actor]:
-//!   received frames go to the stack's shards as `#frame(len)` with the
-//!   Ethernet frame as payload, at most `credit` of them per shard (0: no
+//!   received frames go to the stack's shards in batches, as `#frames(n)`
+//!   with the Ethernet frames as payload, each behind a 2-byte length
+//!   (little-endian), at most `credit` frames per shard (0: no
 //!   limit) until the shard gives some back with `#fcredit(n, shard)`.
 //!   Frames beyond that stay in the device's receive queue, where QEMU
 //!   holds further ones back instead of dropping them, so a busy stack
@@ -23,14 +24,16 @@
 //!   and slirp's single source address still spreads evenly. ARP goes to
 //!   every shard (each needs the gateway's address); everything else
 //!   (ICMP, UDP, port 7) to shard 0, which serves the message API.
-//! - `#tx(shard)` with an Ethernet frame as payload: copied into a free
-//!   transmit buffer and handed to the device. While all buffers are in
-//!   flight it waits in a queue of `TXQ_LEN` frames, and the transmit
-//!   queue's interrupt is on until the queue is empty. Each shard may
-//!   have `TXQ_LEN / shards` frames on the way (its transmit credit, set
-//!   by root); the driver gives credit back with `#tcredit(n)` as frames
-//!   go to the device, so the queue never overflows. The
-//!   device is notified once per batch of `#tx` messages (`#kick`).
+//! - `#txv(shard, n)` with Ethernet frames as payload, each behind a
+//!   2-byte length: each copied into a free transmit buffer and handed to
+//!   the device. While all buffers are in flight a frame waits in a queue
+//!   of `TXQ_LEN` frames, and the transmit queue's interrupt is on until
+//!   the queue is empty. Each shard may have `TXQ_LEN / shards` frames on
+//!   the way (its transmit credit, set by root); the driver gives credit
+//!   back with `#tcredit(n)` as frames go to the device, so the queue
+//!   never overflows. The device is notified once per run of `#txv`
+//!   messages (`#kick`). Batching matters: the driver is the one actor
+//!   every frame passes through, and a message costs more than the copy.
 //! - `#stats` with a continuation: `#stats(rx, tx, rx_dropped, tx_dropped)`.
 //!
 //! On `#notify` the driver turns the receive queue's interrupts off
@@ -89,13 +92,18 @@ pub const TXQ_LEN: usize = 1024;
 /// Transmit credit goes back to a shard this many frames at a time.
 const TX_BATCH: u32 = 16;
 /// Frames handled per handler run before the driver yields with `#poll`.
-const BATCH: usize = 64;
+const BATCH: usize = 256;
 /// `VRING_AVAIL_F_NO_INTERRUPT`.
 const NO_INTERRUPT: u16 = 1;
 const BUF: usize = 2048;
 /// Largest Ethernet frame the stack sends.
 const FRAME_MAX: usize = 1514;
 /// Frames waiting for a transmit buffer.
+/// Received frames batched for each shard.
+static mut RXB: [[u8; PAYLOAD_MAX]; MAX_SHARDS] = [[0; PAYLOAD_MAX]; MAX_SHARDS];
+fn rxb() -> &'static mut [[u8; PAYLOAD_MAX]; MAX_SHARDS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(RXB) }
+}
 static mut TXQ: [(u16, u8, [u8; FRAME_MAX]); TXQ_LEN] = [(0, 0, [0; FRAME_MAX]); TXQ_LEN];
 fn txq() -> &'static mut [(u16, u8, [u8; FRAME_MAX]); TXQ_LEN] {
     unsafe { &mut *core::ptr::addr_of_mut!(TXQ) }
@@ -145,6 +153,9 @@ struct Net {
     kick_pending: bool,
     /// Transmit credit to give back to each shard (`#tcredit`).
     tx_owed: [u32; MAX_SHARDS],
+    /// Bytes and frames in each shard's receive batch (`RXB`).
+    rxb_len: [usize; MAX_SHARDS],
+    rxb_n: [u64; MAX_SHARDS],
     /// Frames in `TXQ`: first and count.
     txq_head: usize,
     txq_len: usize,
@@ -175,6 +186,8 @@ static mut N: Net = Net {
     blocked: false,
     kick_pending: false,
     tx_owed: [0; MAX_SHARDS],
+    rxb_len: [0; MAX_SHARDS],
+    rxb_n: [0; MAX_SHARDS],
     txq_head: 0,
     txq_len: 0,
     phys: [0; DMA_PAGES],
@@ -471,15 +484,39 @@ impl Net {
         }
     }
 
+    /// Add a frame to shard `k`'s batch, sending the batch first if the
+    /// frame does not fit.
     fn deliver(&mut self, k: usize, frame: &[u8]) {
-        let m = Message::with(tag!("frame"), [frame.len() as u64]);
-        if self.shards[k] == NO_CAP || rt::send_buf(self.shards[k], NO_CAP, &m, frame).is_err() {
-            self.rx_dropped += 1;
-        } else {
-            self.rx += 1;
+        if self.rxb_len[k] + 2 + frame.len() > PAYLOAD_MAX {
+            self.flush_rx(k);
+        }
+        let (b, at) = (&mut rxb()[k], self.rxb_len[k]);
+        b[at..at + 2].copy_from_slice(&(frame.len() as u16).to_le_bytes());
+        b[at + 2..at + 2 + frame.len()].copy_from_slice(frame);
+        self.rxb_len[k] += 2 + frame.len();
+        self.rxb_n[k] += 1;
+        if self.credit[k] != i64::MAX {
+            self.credit[k] -= 1;
+        }
+    }
+
+    /// Send shard `k` its batch: `#frames(n)`, each frame behind a 2-byte
+    /// length.
+    fn flush_rx(&mut self, k: usize) {
+        let (len, n) = (self.rxb_len[k], self.rxb_n[k]);
+        if n == 0 {
+            return;
+        }
+        self.rxb_len[k] = 0;
+        self.rxb_n[k] = 0;
+        let m = Message::with(tag!("frames"), [n]);
+        if self.shards[k] == NO_CAP || rt::send_buf(self.shards[k], NO_CAP, &m, &rxb()[k][..len]).is_err() {
+            self.rx_dropped += n;
             if self.credit[k] != i64::MAX {
-                self.credit[k] -= 1;
+                self.credit[k] += n as i64;
             }
+        } else {
+            self.rx += n;
         }
     }
 
@@ -493,7 +530,7 @@ impl Net {
         while n < BATCH {
             let Some((i, len)) = self.peek_used(RX) else { break };
             let frame = if i < BUFS && len > HDR {
-                unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::buf_off(RX, i) + HDR), (len - HDR).min(PAYLOAD_MAX)) }
+                unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::buf_off(RX, i) + HDR), (len - HDR).min(PAYLOAD_MAX - 2)) }
             } else {
                 &[][..]
             };
@@ -519,6 +556,9 @@ impl Net {
             }
             self.post(RX, i);
             reposted = true;
+        }
+        for k in 0..self.nshards.max(1) {
+            self.flush_rx(k);
         }
         if reposted {
             self.kick(RX);
@@ -627,7 +667,17 @@ fn net(_state: usize, d: &Delivery) {
             rt::println!("net: #phys failed");
             let _ = rt::send(n.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }
-        t if t == tag!("tx") => n.transmit(unsafe { d.payload() }, d.data[0] as usize),
+        t if t == tag!("txv") => {
+            // Frames behind 2-byte lengths.
+            let p = unsafe { d.payload() };
+            let mut at = 0;
+            while at + 2 <= p.len() {
+                let l = u16::from_le_bytes([p[at], p[at + 1]]) as usize;
+                let Some(f) = p.get(at + 2..at + 2 + l) else { break };
+                at += 2 + l;
+                n.transmit(f, d.data[0] as usize);
+            }
+        }
         t if t == tag!("stats") => {
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [n.rx, n.tx, n.rx_dropped, n.tx_dropped]));
         }

@@ -57,8 +57,11 @@ const MAX_RTO_MS: u32 = 60_000;
 const INIT_RTO_MS: u32 = 1000;
 const TIME_WAIT_MS: u32 = 2000;
 /// Delayed acknowledgements (RFC 1122 4.2.3.2): an answer sent within this
-/// many ticks carries the ACK, which saves a frame per request.
-const DELACK_TICKS: u32 = 4;
+/// many ticks (100 ms) carries the ACK, which saves a frame per request.
+/// Under load an answer takes tens of milliseconds, so 40 ms (Linux's
+/// minimum) sent an extra ACK for most requests; this stays well below
+/// the 200 ms minimum retransmission timeout of common clients.
+const DELACK_TICKS: u32 = 10;
 const MAX_RETRIES: u8 = 8;
 /// Notification bit of the wheel's alarm.
 pub const ALARM_BIT: u64 = 1;
@@ -191,8 +194,11 @@ static mut PEND: [(u32, u16); 2 * MAX_CONNS] = [(0, 0); 2 * MAX_CONNS];
 /// come but which a handler run had no budget left to handle.
 static mut WHEEL: [u32; (L0 + L1 + 1) as usize] = [0; (L0 + L1 + 1) as usize];
 /// Delayed acknowledgements in the order they are due: (index + 1,
-/// generation, due tick). All have the same delay, so a queue suffices.
-static mut DELACK: [(u32, u16, u32); MAX_CONNS] = [(0, 0, 0); MAX_CONNS];
+/// generation, due tick, the `rcv_nxt` to acknowledge). All have the same
+/// delay, so a queue suffices. An entry whose ACK went out with a segment
+/// stays until due; `rcv_nxt` tells it from a later delayed ACK of the
+/// same connection, which must not go out early.
+static mut DELACK: [(u32, u16, u32, u32); MAX_CONNS] = [(0, 0, 0, 0); MAX_CONNS];
 const DUE: u32 = L0 + L1;
 /// Frames and messages a handler run may send before it hands the rest of
 /// its work to a `#more` to itself, to stay well inside the 20 ms slice.
@@ -210,7 +216,7 @@ fn hash_table() -> &'static mut [u32; HASH_SLOTS] {
 fn wheel() -> &'static mut [u32; (L0 + L1 + 1) as usize] {
     unsafe { &mut *core::ptr::addr_of_mut!(WHEEL) }
 }
-fn delack() -> &'static mut [(u32, u16, u32); MAX_CONNS] {
+fn delack() -> &'static mut [(u32, u16, u32, u32); MAX_CONNS] {
     unsafe { &mut *core::ptr::addr_of_mut!(DELACK) }
 }
 fn pend() -> &'static mut [(u32, u16); 2 * MAX_CONNS] {
@@ -639,7 +645,7 @@ impl Stack {
     pub fn run_due(&mut self) {
         // Delayed acknowledgements whose time has come.
         while self.tcp.delack_head != self.tcp.delack_tail {
-            let (e, gen, due) = delack()[self.tcp.delack_head as usize % MAX_CONNS];
+            let (e, gen, due, rcv) = delack()[self.tcp.delack_head as usize % MAX_CONNS];
             if seq_lt(self.tcp.now_tick, due) {
                 break;
             }
@@ -649,7 +655,7 @@ impl Stack {
             self.tcp.delack_head = self.tcp.delack_head.wrapping_add(1);
             let i = e as usize - 1;
             let c = tcb(i);
-            if c.gen == gen && c.ack_delayed && !matches!(c.state, State::Free | State::TimeWait) {
+            if c.gen == gen && c.ack_delayed && c.rcv_nxt == rcv && !matches!(c.state, State::Free | State::TimeWait) {
                 self.ack_now(i);
             }
         }
@@ -1236,7 +1242,7 @@ impl Stack {
         let c = tcb(i);
         c.ack_delayed = true;
         let due = self.tick_now().wrapping_add(DELACK_TICKS);
-        delack()[self.tcp.delack_tail as usize % MAX_CONNS] = (i as u32 + 1, c.gen, due);
+        delack()[self.tcp.delack_tail as usize % MAX_CONNS] = (i as u32 + 1, c.gen, due, c.rcv_nxt);
         self.tcp.delack_tail = self.tcp.delack_tail.wrapping_add(1);
         self.arm_alarm();
     }

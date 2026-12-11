@@ -58,7 +58,7 @@
 #![no_std]
 #![no_main]
 
-use rt::abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use rt::abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::println;
 
 pub(crate) const MY_IP: u32 = 0x0a00_020f; // 10.0.2.15
@@ -123,6 +123,9 @@ pub(crate) struct Stack {
     more_after_flush: bool,
     /// Frames we may still send to the driver before it gives credit back.
     tx_credit: u64,
+    /// Frames batched for the driver (`TXB`): bytes and count.
+    txb_len: usize,
+    txb_n: u64,
 }
 
 /// Frames waiting for the driver's mailbox (length, bytes).
@@ -130,6 +133,12 @@ static mut BACKLOG: [(u16, [u8; FRAME_MAX]); 512] = [(0, [0; FRAME_MAX]); 512];
 /// Past this many frames in the backlog, handler runs stop taking on new
 /// work (submissions, timers) until it drains, so it never overflows.
 const BACKLOG_PAUSE: usize = 32;
+/// The batch of frames on its way to the driver.
+static mut TXB: [u8; PAYLOAD_MAX] = [0; PAYLOAD_MAX];
+fn txb() -> &'static mut [u8; PAYLOAD_MAX] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TXB) }
+}
+
 fn backlog() -> &'static mut [(u16, [u8; FRAME_MAX]); 512] {
     unsafe { &mut *core::ptr::addr_of_mut!(BACKLOG) }
 }
@@ -165,6 +174,8 @@ static mut S: Stack = Stack {
     more_pending: false,
     more_after_flush: false,
     tx_credit: 0,
+    txb_len: 0,
+    txb_n: 0,
 };
 
 // ---- Byte helpers --------------------------------------------------------
@@ -229,23 +240,34 @@ impl Stack {
 
     // ---- Link layer: Ethernet and ARP ----------------------------------
 
-    /// Send a frame through the driver. Without transmit credit, or if its
-    /// mailbox is full, the frame waits in a small backlog, sent in order
-    /// once `#tcredit` or the driver's `#writable` comes; past that, it is
-    /// dropped and TCP sends it again.
+    /// Send a frame through the driver. Frames collect in a batch that
+    /// goes out as one `#txv` message when full and at the end of the
+    /// handler run (each frame behind a 2-byte length). Without transmit
+    /// credit, or if the driver's mailbox is full, frames wait in a small
+    /// backlog, sent in order once `#tcredit` or the driver's `#writable`
+    /// comes; past that, they are dropped and TCP sends them again.
     fn send_frame(&mut self, frame: &[u8]) {
         self.sends += 1;
         if self.backlog_len == 0 && self.tx_credit > 0 {
-            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::with(tag!("tx"), [self.shard]), frame) {
-                Ok(_) => {
-                    self.frames_out += 1;
-                    self.tx_credit -= 1;
-                    return;
-                }
-                Err(Error::Full) => {}
-                Err(_) => return,
+            if self.txb_len + 2 + frame.len() > PAYLOAD_MAX {
+                self.flush_txb();
+            }
+            if self.backlog_len == 0 {
+                let b = txb();
+                b[self.txb_len..self.txb_len + 2].copy_from_slice(&(frame.len() as u16).to_le_bytes());
+                b[self.txb_len + 2..self.txb_len + 2 + frame.len()].copy_from_slice(frame);
+                self.txb_len += 2 + frame.len();
+                self.txb_n += 1;
+                self.tx_credit -= 1;
+                return;
             }
         }
+        // The batch is older than anything in the backlog.
+        self.flush_txb();
+        self.to_backlog(frame);
+    }
+
+    fn to_backlog(&mut self, frame: &[u8]) {
         let b = backlog();
         if self.backlog_len == b.len() {
             self.tx_dropped += 1;
@@ -255,6 +277,33 @@ impl Stack {
         slot.0 = frame.len() as u16;
         slot.1[..frame.len()].copy_from_slice(frame);
         self.backlog_len += 1;
+    }
+
+    /// Send the batch. If the driver's mailbox is full, its frames move to
+    /// the (then empty) backlog and get their credit back.
+    pub(crate) fn flush_txb(&mut self) {
+        if self.txb_n == 0 {
+            return;
+        }
+        let (len, n) = (self.txb_len, self.txb_n);
+        self.txb_len = 0;
+        self.txb_n = 0;
+        let m = Message::with(tag!("txv"), [self.shard, n]);
+        match rt::send_buf_or_wait(self.driver, NO_CAP, &m, &txb()[..len]) {
+            Ok(_) => self.frames_out += n,
+            Err(e) => {
+                self.tx_credit += n;
+                if matches!(e, Error::Full) {
+                    let mut at = 0;
+                    while at < len {
+                        let l = u16::from_le_bytes([txb()[at], txb()[at + 1]]) as usize;
+                        let f: &[u8] = unsafe { core::slice::from_raw_parts(txb().as_ptr().add(at + 2), l) };
+                        self.to_backlog(f);
+                        at += 2 + l;
+                    }
+                }
+            }
+        }
     }
 
     /// This run has sent enough, or the driver is behind: what is left
@@ -287,21 +336,45 @@ impl Stack {
         }
     }
 
-    /// The driver has room again: send what waited.
+    fn frame_input(&mut self, f: &[u8]) {
+        if f.len() < 14 || (f[0..6] != self.mac && f[0..6] != [0xff; 6]) {
+            return;
+        }
+        match be16(f, 12) {
+            ETH_ARP => self.arp_input(f),
+            ETH_IP => self.ip_input(f),
+            _ => {}
+        }
+    }
+
+    /// The driver has room again: send what waited, in batches.
     fn flush_backlog(&mut self) {
         let b = backlog();
         while self.backlog_len > 0 && self.tx_credit > 0 {
-            let (len, ref f) = b[self.backlog_head];
-            match rt::send_buf_or_wait(self.driver, NO_CAP, &Message::with(tag!("tx"), [self.shard]), &f[..len as usize]) {
+            // As many frames from the front as fit and have credit.
+            let (mut len, mut n) = (0, 0);
+            while n < self.backlog_len && (n as u64) < self.tx_credit {
+                let (l, ref f) = b[(self.backlog_head + n) % b.len()];
+                let l = l as usize;
+                if len + 2 + l > PAYLOAD_MAX {
+                    break;
+                }
+                txb()[len..len + 2].copy_from_slice(&(l as u16).to_le_bytes());
+                txb()[len + 2..len + 2 + l].copy_from_slice(&f[..l]);
+                len += 2 + l;
+                n += 1;
+            }
+            let m = Message::with(tag!("txv"), [self.shard, n as u64]);
+            match rt::send_buf_or_wait(self.driver, NO_CAP, &m, &txb()[..len]) {
                 Ok(_) => {
-                    self.frames_out += 1;
-                    self.tx_credit -= 1;
+                    self.frames_out += n as u64;
+                    self.tx_credit -= n as u64;
                 }
                 Err(Error::Full) => return,
                 Err(_) => {}
             }
-            self.backlog_head = (self.backlog_head + 1) % b.len();
-            self.backlog_len -= 1;
+            self.backlog_head = (self.backlog_head + n) % b.len();
+            self.backlog_len -= n;
         }
         self.give_fcredit();
         if self.more_after_flush && self.backlog_len < BACKLOG_PAUSE {
@@ -568,6 +641,7 @@ fn stack(state: usize, d: &Delivery) {
     // Servers whose rings got completions in this run get a wake-up.
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
     s.ring_wakes();
+    s.flush_txb();
 }
 
 fn handle(_state: usize, d: &Delivery) {
@@ -604,18 +678,19 @@ fn handle(_state: usize, d: &Delivery) {
         return;
     }
     match d.tag {
-        t if t == tag!("frame") => {
-            s.frames_in += 1;
-            s.frames_unacked += 1;
+        t if t == tag!("frames") => {
+            // Frames behind 2-byte lengths.
+            let p = unsafe { d.payload() };
+            let n = d.data[0];
+            s.frames_in += n;
+            s.frames_unacked += n;
             s.give_fcredit();
-            let f = unsafe { d.payload() };
-            if f.len() < 14 || (f[0..6] != s.mac && f[0..6] != [0xff; 6]) {
-                return;
-            }
-            match be16(f, 12) {
-                ETH_ARP => s.arp_input(f),
-                ETH_IP => s.ip_input(f),
-                _ => {}
+            let mut at = 0;
+            while at + 2 <= p.len() {
+                let l = u16::from_le_bytes([p[at], p[at + 1]]) as usize;
+                let Some(f) = p.get(at + 2..at + 2 + l) else { break };
+                at += 2 + l;
+                s.frame_input(f);
             }
         }
         t if t == tag!("notify") && d.kind == kind::NOTIFY => {
