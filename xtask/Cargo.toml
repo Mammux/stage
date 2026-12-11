@@ -8,4 +8,7 @@ publish = false
 [dependencies]
 abi = { package = "stage-abi", path = "../abi" }
 sshcrypto = { package = "stage-sshcrypto", path = "../sshcrypto" }
+
+# The load generators use epoll and poll (see load.rs, raw.rs).
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"

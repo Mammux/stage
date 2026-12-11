@@ -30,3 +30,16 @@ jobs:
           mkdir -p ~/ossh && cp ssh ~/ossh/ssh
       - name: Kernel demos in QEMU (-smp 1 and -smp 4)
         run: STAGE_SSH=$HOME/ossh/ssh cargo xtask test --release
+  # xtask and the kernel build (its build.rs builds the user crates) on a
+  # Windows host. QEMU is not run here; the load generators need Linux
+  # (load) or Unix (rawload) and report that on Windows.
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: rustup show
+      - name: Build xtask
+        run: cargo build --target host-tuple -p xtask
+      - name: Build the kernel
+        run: cargo build -p stage-kernel --target riscv64gc-unknown-none-elf
