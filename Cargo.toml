@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["abi", "lockfree", "sockring", "kernel", "xtask"]
+members = ["abi", "lockfree", "sockring", "kernel", "xtask", "sshcrypto"]
 # User-mode crates have their own workspace (built by kernel/build.rs).
 exclude = ["user"]
 # Plain `cargo build` / `cargo run` only touch the kernel (cross-compiled).

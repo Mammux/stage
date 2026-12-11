@@ -56,6 +56,15 @@
 //!   `tcp/rings.rs`.
 //! - `#cache` through a ring's wake capability, with caps [a read-only
 //!   buffer]: the server's file cache, for `WRITE_REF` (step 6).
+//! - `#route` through a connection capability, with caps [holder]: the
+//!   connection's `#data`, `#sent` and `#closed` go to `holder` from now
+//!   on instead of the listener (SSH design, step 2), with 32 messages of
+//!   credit of their own; the holder gives credit back with `#credit(0,
+//!   n)` through the connection capability. Up to 255 routed connections
+//!   at once (`Full` past that). `#routestats`: `(connections ever
+//!   routed, routes in use)`.
+//! - A client capability with the `STATS_BADGE` bit may only `#ping` and
+//!   ask for statistics; anything else is refused with `BadCap`.
 //! - `#lossy(n)`: for testing, throw away every `n`th TCP data segment
 //!   this stack sends (0 turns it off), so retransmission has work to do.
 #![no_std]
@@ -75,7 +84,12 @@ pub(crate) const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 
 const FRAME_MAX: usize = 1514;
-const LISTENERS: usize = 4;
+const LISTENERS: usize = 8;
+
+/// The badge bit of a statistics-only client capability (SSH design,
+/// step 2): `#ping`, `#stats` and the other `*stats` only. Root mints it
+/// as `CLIENT | STATS_BADGE | n`; never on a connection capability.
+pub const STATS_BADGE: u64 = 1 << 61;
 
 struct Pending {
     next_hop: u32,
@@ -579,7 +593,7 @@ fn handle(_state: usize, d: &Delivery) {
         answer(d.reply, res);
         return;
     }
-    if d.is_request() && d.badge & tcp::CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close")].contains(&d.tag) {
+    if d.is_request() && d.badge & tcp::CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close"), tag!("route"), tag!("credit")].contains(&d.tag) {
         let Some(i) = Stack::conn_of(d.badge) else {
             if d.reply != NO_CAP {
                 answer(d.reply, Err(Error::Dead));
@@ -592,6 +606,11 @@ fn handle(_state: usize, d: &Delivery) {
                 s.tcp_close(i);
                 Ok(())
             }
+            t if t == tag!("route") => s.tcp_route(i, d.caps[0]),
+            t if t == tag!("credit") => {
+                s.route_credit(i, d.data[1]);
+                Ok(())
+            }
             _ => {
                 s.tcp_read(i, d.data[0]);
                 Ok(())
@@ -599,6 +618,15 @@ fn handle(_state: usize, d: &Delivery) {
         };
         if d.reply != NO_CAP {
             answer(d.reply, r);
+        }
+        return;
+    }
+    // A statistics-only client (SSH design, step 2) may ask, not change.
+    if d.badge & (tcp::CONN_BADGE | STATS_BADGE) == STATS_BADGE
+        && ![tag!("ping"), tag!("stats"), tag!("tcpstats"), tag!("ringstats"), tag!("refstats"), tag!("routestats")].contains(&d.tag)
+    {
+        if d.reply != NO_CAP {
+            answer(d.reply, Err(Error::BadCap));
         }
         return;
     }
@@ -694,7 +722,12 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("sendto") => {
             s.udp_send(d.data[0] as u32, d.data[1] as u16, d.data[2] as u16, unsafe { d.payload() });
         }
-        t if t == tag!("lossy") => s.tcp.lossy = d.data[0],
+        t if t == tag!("lossy") => {
+            s.tcp.lossy = d.data[0];
+            if d.reply != NO_CAP {
+                answer(d.reply, Ok(()));
+            }
+        }
         t if t == tag!("ping") => s.ping(d.data[0] as u32, d.reply),
         t if t == tag!("stats") => {
             let _ = rt::send(d.reply, NO_CAP, &s.stats());
@@ -705,6 +738,9 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("ringstats") => {
             let (n, sub, comp, wakes, rx) = s.ring_stats();
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringstats"), [n, sub, comp, wakes, rx]));
+        }
+        t if t == tag!("routestats") => {
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("routestats"), [s.tcp.routed, s.routes_used()]));
         }
         t if t == tag!("refstats") => {
             let (n, bytes, copied) = s.ref_stats();

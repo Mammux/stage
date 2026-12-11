@@ -52,7 +52,7 @@ pub fn decode_request(d: &Delivery) -> Result<Option<Incoming<'_>>, DecodeError>
 pub enum Response<'a> {
     File { index: u64, size: u64 },
     Done { status: u64, sector: u64, data: &'a [u8] },
-    Files { count: u64, listing: &'a [u8] },
+    Files { count: u64, free_bytes: u64, listing: &'a [u8] },
     Error(FsError),
 }
 
@@ -61,7 +61,7 @@ impl<'a> Response<'a> {
         match self {
             Self::File { index, size } => Outbound::new(Message::with(tag!("file"), [index, size]), &[]),
             Self::Done { status, sector, data } => Outbound::new(Message::with(tag!("done"), [status, sector]), data),
-            Self::Files { count, listing } => Outbound::new(Message::with(tag!("files"), [count]), listing),
+            Self::Files { count, free_bytes, listing } => Outbound::new(Message::with(tag!("files"), [count, free_bytes]), listing),
             Self::Error(error) => Outbound::new(Message::with(tag!("error"), [error.code()]), &[]),
         }
     }
@@ -77,7 +77,7 @@ impl<'a> Response<'a> {
         match d.tag {
             t if t == tag!("file") => Ok(Self::File { index: d.data[0], size: d.data[1] }),
             t if t == tag!("done") => Ok(Self::Done { status: d.data[0], sector: d.data[1], data: unsafe { d.payload() } }),
-            t if t == tag!("files") => Ok(Self::Files { count: d.data[0], listing: unsafe { d.payload() } }),
+            t if t == tag!("files") => Ok(Self::Files { count: d.data[0], free_bytes: d.data[1], listing: unsafe { d.payload() } }),
             t if t == tag!("error") => Ok(Self::Error(FsError::from_code(d.data[0] as i64))),
             _ => Err(DecodeError::UnknownTag(d.tag)),
         }
@@ -180,9 +180,9 @@ mod tests {
     #[test]
     fn response_codecs_preserve_words_payload_and_error_values() {
         let listing = b"hello 42\n";
-        let encoded = Response::Files { count: 1, listing }.encode();
+        let encoded = Response::Files { count: 1, free_bytes: 4096, listing }.encode();
         assert_eq!(encoded.message.tag, tag!("files"));
-        assert_eq!(encoded.message.data[0], 1);
+        assert_eq!(&encoded.message.data[..2], &[1, 4096]);
         assert_eq!(encoded.payload, listing);
 
         let file = Response::File { index: 4, size: 8192 }.encode();
@@ -204,9 +204,9 @@ mod tests {
 
     #[test]
     fn response_payload_borrows_the_delivery_page() {
-        let page = delivery(tag!("files"), kind::REPLY, [2, 0, 0, 0, 0], b"a 1\nb 2\n");
+        let page = delivery(tag!("files"), kind::REPLY, [2, 4096, 0, 0, 0], b"a 1\nb 2\n");
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d), Ok(Response::Files { count: 2, listing: b"a 1\nb 2\n" }));
+        assert_eq!(Response::decode(d), Ok(Response::Files { count: 2, free_bytes: 4096, listing: b"a 1\nb 2\n" }));
 
         let page = delivery(tag!("error"), kind::REPLY, [Error::Full.code() as u64, 0, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };

@@ -18,7 +18,8 @@
 //! of pooled envelope nodes)`.
 //!
 //! Banker (milestone 6): `#domain(cpu_ms, pages, kmem_bytes)` may carry a banker actor
-//! cap in caps[0]; the banker answers `#exhausted` with `#grant(ms)` or
+//! cap in caps[0], and a parent domain capability with SPAWN in caps[1]:
+//! destroying the parent destroys the new domain too (SSH design, step 1); the banker answers `#exhausted` with `#grant(ms)` or
 //! `#kill` and the domain cap. `#actor` takes a mailbox bound in data[2].
 //!
 //! Domain capabilities carry rights (design review 2, change I): `#actor`
@@ -54,17 +55,31 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
         let reply = env.reply.take();
         let d = env.msg.data;
         let res = match env.msg.tag {
-            t if t == tag!("domain") => match Domain::new() {
-                Ok(dom) => {
-                    budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
-                    // Word 4: home hart + 1 (0 for none).
-                    if d[4] != 0 {
-                        let h = (d[4] - 1) as usize % crate::sched::harts().len();
-                        dom.home.store(h as u32, core::sync::atomic::Ordering::Relaxed);
+            t if t == tag!("domain") => match &env.caps[1] {
+                // A parent domain needs SPAWN; anything else there is refused.
+                Some(Cap::Domain(_, r)) if r & rights::SPAWN == 0 => Err(Error::BadCap),
+                Some(c) if !matches!(c, Cap::Domain(..)) => Err(Error::BadCap),
+                parent => match Domain::new() {
+                    Ok(dom) => {
+                        let adopted = match parent {
+                            Some(Cap::Domain(p, _)) => p.adopt(&dom),
+                            _ => Ok(()),
+                        };
+                        match adopted {
+                            Ok(()) => {
+                                budget(&dom, d[0], d[1], d[2], d[3], &env.caps[0]);
+                                // Word 4: home hart + 1 (0 for none).
+                                if d[4] != 0 {
+                                    let h = (d[4] - 1) as usize % crate::sched::harts().len();
+                                    dom.home.store(h as u32, core::sync::atomic::Ordering::Relaxed);
+                                }
+                                Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
-                    Ok((Message::new(tag!("domain")), Some(Cap::Domain(dom, rights::DOMAIN_ALL))))
-                }
-                Err(_) => Err(Error::Full),
+                    Err(_) => Err(Error::Full),
+                },
             },
             t if t == tag!("grant") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
@@ -194,6 +209,12 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let m = Message::with(tag!("stats"), [crate::mem::heap_used() as u64, used as u64, frames as u64, live, pooled]);
                 Ok((m, None))
             }
+            // Actor slots and domains in use (SSH design, step 8: logins
+            // must leave both where they were).
+            (t, _) if t == tag!("counts") => {
+                let domains = crate::domain::LIVE.load(core::sync::atomic::Ordering::Relaxed);
+                Ok((Message::with(tag!("counts"), [crate::actor::live() as u64, domains]), None))
+            }
             (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
                 Some(b) => {
                     let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);
@@ -201,6 +222,22 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 None => Err(Error::Full),
             },
+            // Grow each hart's handler stack to d[0] KiB (SSH design,
+            // step 5: ML-KEM needs more than the default 16 KiB). Pages
+            // count against the domain's budget like `#alloc`'s.
+            (t, Some(dom)) if t == tag!("stack") => {
+                let want = d[0] as usize * 1024;
+                if want % PAGE_SIZE != 0 || want > abi::layout::STACK_MAX {
+                    Err(Error::BadAddr)
+                } else {
+                    let more = want.saturating_sub(dom.stack_size()) / PAGE_SIZE;
+                    if !dom.charge_pages((more * crate::sched::harts().len()) as u64) {
+                        Err(Error::Full)
+                    } else {
+                        dom.grow_stack(want).map_err(|_| Error::Full).and_then(|_| ok())
+                    }
+                }
+            }
             (t, Some(dom)) if t == tag!("alloc") => {
                 let flags = page_flags(d[2]);
                 if va % PAGE_SIZE != 0 || flags == 0 {

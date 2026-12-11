@@ -14,8 +14,15 @@
 //!    the shell's continuation as its continuation, so the program answers
 //!    the shell itself (`#exited`, or `#broken` if it dies first).
 //!
+//! `#run` may carry two capabilities (SSH design, step 1): caps[0] the
+//! console to give the program instead of the serial console, caps[1] a
+//! domain with SPAWN to create the program's domain under, so that the
+//! program dies with its caller's domain.
+//!
 //! Failures answer the shell with `#failed` and a reason as payload. One
 //! `#run` at a time; another while one is in progress fails with "busy".
+//! `#revoke` (and `#crash`, in `boot.rs`) answer `#failed("not
+//! permitted")` unless they come through an admin client badge.
 
 use protocols::fs::{Request as FsRequest, Response as FsResponse};
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
@@ -50,10 +57,15 @@ struct Run {
     entry: u64,
     name: [u8; 16],
     name_len: usize,
+    /// From `#run`'s caps (SSH design, step 1): the console the program
+    /// gets instead of the serial console, and the domain its own domain
+    /// is created under. `NO_CAP` when not given.
+    console: CapSlot,
+    parent: CapSlot,
 }
 
 static mut R: Run =
-    Run { phase: Phase::Idle, expect: 0, cont: NO_CAP, index: 0, size: 0, offset: 0, domain: NO_CAP, entry: 0, name: [0; 16], name_len: 0 };
+    Run { phase: Phase::Idle, expect: 0, cont: NO_CAP, index: 0, size: 0, offset: 0, domain: NO_CAP, entry: 0, name: [0; 16], name_len: 0, console: NO_CAP, parent: NO_CAP };
 
 fn name(r: &Run) -> &str {
     core::str::from_utf8(&r.name[..r.name_len]).unwrap_or("?")
@@ -66,6 +78,17 @@ fn fail(r: &mut Run, why: &str) {
     if r.domain != NO_CAP {
         let _ = rt::drop_cap(r.domain);
         r.domain = NO_CAP;
+    }
+    finish(r);
+}
+
+/// Forget the request's capabilities and take the next `#run`.
+fn finish(r: &mut Run) {
+    for c in [&mut r.console, &mut r.parent] {
+        if *c != NO_CAP {
+            let _ = rt::drop_cap(*c);
+            *c = NO_CAP;
+        }
     }
     r.phase = Phase::Idle;
 }
@@ -99,6 +122,10 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             }
             return;
         }
+        t if t == tag!("revoke") && !crate::boot::admin(d.badge) => {
+            let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"not permitted");
+            return;
+        }
         t if t == tag!("revoke") => {
             // Direction 10: revoke the shell's file system capability. The
             // asker's continuation goes along, so it hears `#ok` once the
@@ -129,6 +156,8 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             r.name[..r.name_len].copy_from_slice(&n[..r.name_len]);
             r.cont = cont;
             r.domain = NO_CAP;
+            r.console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).unwrap_or(NO_CAP) } else { NO_CAP };
+            r.parent = if d.caps[1] != NO_CAP { rt::keep(d.caps[1]).unwrap_or(NO_CAP) } else { NO_CAP };
             println!("root: run {}: reading it from disk", name(r));
             let (name, len) = (r.name, r.name_len);
             ask_fs(r, fs, FsRequest::Open { name: &name[..len] }, Phase::Open);
@@ -172,7 +201,9 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
                 if r.offset < r.size {
                     return read_next(r, fs);
                 }
-                return ask(r, spawn, &Message::new(tag!("domain")), &[], Phase::Domain);
+                let mut m = Message::new(tag!("domain"));
+                m.caps[1] = r.parent;
+                return ask(r, spawn, &m, &[], Phase::Domain);
             }
             (Phase::Read, FsResponse::Error(_)) => return fail(r, "disk read failed"),
             _ => return fail(r, "unexpected file system response"),
@@ -202,8 +233,9 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             };
             println!("root: run {}: {} bytes from disk, started at entry {:#x}", name(r), r.size, r.entry);
             let mut m = Message::new(tag!("start"));
-            // A SEND-only console capability of its own (it moves).
-            m.caps[0] = crate::boot::client(console, 10);
+            // A SEND-only console capability of its own (it moves), or
+            // the console the caller gave.
+            m.caps[0] = if r.console != NO_CAP { r.console } else { crate::boot::client(console, 10) };
             // The shell's continuation goes to the program.
             if rt::send(actor, r.cont, &m).is_err() {
                 fail(r, "start");
@@ -211,7 +243,7 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             let _ = rt::drop_cap(actor);
             let _ = rt::drop_cap(r.domain);
             r.domain = NO_CAP;
-            r.phase = Phase::Idle;
+            finish(r);
         }
         _ => {}
     }

@@ -31,6 +31,8 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
+| 13 | Writable storage: a copy-on-write file system on the virtio disk, write rights as a capability, see [Writable storage](#writable-storage-direction-13) | done |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | all 8 steps (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, login and channels, hardening and numbers); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -49,8 +51,15 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | unref, workers whose last capability goes, then 100,000 workers spawned, asked once and dropped (the table has 4,096 slots) | 7 of 7 checks: queued requests are handled before the end, a copy or a capability kept by another actor keeps a worker alive, a KILL-only one does not, a worker's own pending ask keeps it alive until the answer, destroying the domain holding the last capability ends it; all 100,000 reclaimed with actor slots, frames and kernel heap flat | same |
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
+| shell disk=keep, three boots on one writable copy of the disk: write, replace, write and remove a file, copy 1 MiB; reboot and read it all back, then start another 1 MiB copy and kill QEMU during it; boot again | the second boot reads the first boot's files, the copy's checksum matches the original's; after the kill the torn copy is not on the disk, the directory is the one from before and the earlier copy is intact. 1 MiB copied (read, written, committed) in ~0.35 s, ~3 MiB/s | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
-| net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
+| net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends; echod routed the connection to a capability of its own (`#route`) and the route was released; a STATS capability is refused `#lossy` and answers `#stats` | same |
+| sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 17 of 17 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, the file system refuses `write` and `rm`, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
+| entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
+| ssh, the host's OpenSSH client against Stage's SSH server | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication, with the host key from `target/ssh/known_hosts` and `server-sig-algs`; a key not in `authorized_keys` is refused; two sessions at once, a with the user key (hybrid exchange) and b with the admin key (curve25519): a lists the disk, runs `hello`, is refused `revoke`, `names` and `write`; b gets `names` and may `write` and `revoke`; `crash ssh` on the console kills a's connection actor's domain, a's client ends, b still runs `hello`, and `exit` ends b with status 0; a connection that never logs in is closed after 30 s; as many frames are in use afterwards as before | same |
+| telnet, two telnet sessions from the host while the console shell runs | session a is offered echo, lists the disk, runs `hello`, is refused `revoke`, and `exit` closes its connection; session b is dropped while `hello` runs; both sessions end with 6 caretakers revoked and 2 domains killed, and as many frames are in use afterwards as before | same |
+| ssh logins, limits, the trace, numbers and 100 logins in a row | four half-open connections from one address are served and a fifth is closed at once; a login with `trace on` shows `#logged_in` and `#ended` in the dump; 100 logins in a row (user key, hybrid exchange) all reach the prompt and exit; one admin session runs `hello` ten times and `spew` (1 MiB of output); afterwards the console's `mem` shows the same frames in use, actors and domains as before. Numbers (`-smp 1`, debug kernel): login to prompt, including the `ssh` process start, mean 76 ms (61 to 108); `run hello` 19 ms; 1 MiB of output in 0.20 s, ~4.9 MiB/s. `-smp 4`: 89 ms, 19 ms, ~5.0 MiB/s | same |
+| keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -236,7 +245,7 @@ user/       user-mode crates, a separate workspace built for riscv64imac
   console/        user-mode NS16550A console driver
   shell/          the shell
   blk/            user-mode virtio-blk driver (milestone 7)
-  fs/             read-only file system actor over the disk archive
+  fs/             file system actor: copy-on-write, writable (direction 13)
   hello/          a program that lives on the disk image
   net/            user-mode virtio-net driver
   tcpip/          the TCP/IP stack actor: ARP, IPv4, ICMP echo, UDP, minimal TCP
@@ -259,6 +268,7 @@ On Ubuntu: `apt install qemu-system-misc opensbi gdb-multiarch`.
 ```sh
 cargo run                         # boot all demos on 4 harts (the runner is QEMU)
 cargo xtask run --smp 2 --args "demo=fanout"
+cargo xtask run --args demo=shell   # the shell; files written go to target/disk-rw.img and stay
 cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code (boots with slice=100)
 cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
@@ -268,7 +278,7 @@ RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --releas
 ```
 
 The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `revoke` and `trace`), `demo=net`
+`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `write`, `cat`, `revoke` and `trace`), `demo=net`
 (the same system; its test talks to it over the network), `demo=echo`,
 a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
 which wait for typing). Try `cargo xtask run --args demo=shell`.
@@ -327,10 +337,11 @@ The file-system pilot defines typed `Request` and `Response` variants and
 decodes payloads as borrows of the current delivery; user code still uses
 the ordinary `rt::send_buf` and `rt::exec::ask` calls to transport them.
 The v1 codec deliberately preserves the existing tags, data-word positions,
-and payload format, so typed and raw clients can interoperate. The file-system
-service, shell `ls`, and root program loader use the typed codec; unrelated
-services and the file-system-to-block-driver protocol remain on the raw ABI.
-Host tests cover the codec independently of the RISC-V syscall runtime.
+and payload format, so typed and raw clients can interoperate. The `#files`
+response also exposes its existing free-byte count as a typed field. The
+file-system service, shell `ls`, and root program loader use the typed codec;
+unrelated services and the file-system-to-block-driver protocol remain on the
+raw ABI. Host tests cover the codec independently of the RISC-V syscall runtime.
 
 ## Interposition and tracing (milestone 8)
 
@@ -928,6 +939,75 @@ retransmissions. 500 MiB took 7 to 8 s at `-smp 1` (61 to 72 MiB/s) and
 transmit chunks as before, it took 10.9 s (46 MiB/s) and 5.8 to 6 s (83
 to 86 MiB/s).
 
+## Writable storage (direction 13)
+
+The shell can write files, and they survive a reboot:
+
+```
+stage> write notes.txt hello from Stage
+write: notes.txt now has 17 byte(s)
+stage> cat notes.txt
+hello from Stage
+cat: 17 byte(s)
+stage> cp www/large.txt big
+cp: copying 1048576 byte(s) from www/large.txt to big
+cp: 1048576 byte(s) to big in 0.339 s
+stage> sum big
+sum: big e27b595015df97d1 1048576 byte(s)
+stage> rm big
+rm: removed big
+stage> ls
+  ...
+8 file(s), 15295 KiB free
+```
+
+* **Disk format** (`abi::disk`, shared by the file system and the kernel
+  build, which formats the 16 MiB image): a superblock, two directory slots
+  of 4 KiB (up to 127 files each), then data. Each file is one contiguous
+  run of sectors. Nothing live is ever overwritten: new data goes to free
+  sectors, and a change becomes visible when a new directory is written to
+  the slot that is *not* current, with the next sequence number and a
+  checksum. Mounting takes the valid slot with the higher sequence number,
+  so a crash at any point leaves the old or the new directory, and the
+  files it names, intact. The design document proposed a log-structured
+  file system; this copy-on-write layout has the same never-overwrite
+  property and needs no cleaner, at the price of fragmentation (a file
+  needs one free run as long as itself).
+* **Block driver**: `#write(sector)` with up to 2 KiB of data as payload,
+  and `#flush` (`VIRTIO_BLK_F_FLUSH`, when the device offers it). Eight
+  requests can be in flight (was four).
+* **File system protocol**: reading is unchanged (`#open`, `#read`,
+  `#list`), so `run`, the SSH server and the web server did not change; an
+  index from `#open` names one version of a file, and reads with it fail
+  with `Dead` once that file is replaced or removed. `#list` also answers
+  the free bytes. `#create(name)` answers `#writer(room)` with a *handle*
+  capability for a new version of the file, which reserves the largest
+  free run. Through the handle: `#write` (up to 2 KiB, wait for `#ok`
+  before the next), `#commit` (write the rest, flush, write the directory,
+  flush; the name now means the new version) or `#abort`. `#remove(name)`
+  deletes. Commits and removes run one at a time, in order; four files can
+  be written at once, and a writer idle for 30 s can lose its place.
+* **Write rights are a capability**: only a file system capability whose
+  badge has `abi::fs::WRITE` may `#create` or `#remove`. Root gives one to
+  the console shell (through its caretaker, so `revoke` takes writing away
+  too) and to the SSH server's admin profile (`fsw`). The SSH user profile,
+  telnet's guest profile, the web server and the session shells in
+  `demo=sessions` keep read-only capabilities, and `write` there answers
+  "not permitted". A handle already handed out is not behind the
+  caretaker: revoking does not stop a write in progress.
+* **Shell**: `write <file> <text>`, `cat <file>` (the first 16 KiB), `cp
+  <from> <to>`, `sum <file>` (FNV-1a, to compare copies), `rm <file>`.
+* **Disks in xtask**: tests boot with the build's image and `snapshot=on`
+  (QEMU throws the writes away), so every test starts from the same disk;
+  so does `cargo run`. `cargo xtask run` and `cargo xtask gdb` use
+  `target/disk-rw.img`, a copy that keeps what the guest writes; it is made
+  afresh when the build's image has different contents. The test
+  `demo=shell disk=keep` boots three times on one copy and kills QEMU
+  during the second boot's copy (see the numbers above).
+* Not done: compaction (free space can fragment), files larger than the
+  largest free run, directories (names may contain `/`, as `www/` does),
+  appending to a file in place, more than one disk.
+
 ## Disk and file system (milestone 7)
 
 The shell can list the disk and start a program from it:
@@ -944,7 +1024,8 @@ run: the program exited with code 0
 
 * **Disk image**: the kernel build writes `target/disk.img`, a `STAGEARC`
   archive (the initial archive's format) with every file on a 512-byte
-  sector. `cargo xtask` and `cargo run` attach it read-only as a modern
+  sector (since direction 13, the writable format below). `cargo xtask`
+  and `cargo run` attach it read-only (now writable) as a modern
   (virtio 1.0) virtio-mmio block device. The kernel finds the device by
   probing the virtio-mmio slots for device ID 2 and spawns an IRQ line actor
   for its interrupt.
@@ -980,8 +1061,8 @@ run: the program exited with code 0
   its driver subscribed would never interrupt. The shell now queues typed-
   ahead input until the running command finishes and sends its output as one
   `#write` per handler, waiting for `#writable` if the console is full.
-* Not done: writing to the disk, `#share`d buffers (data is copied through
-  payloads), and more than one disk.
+* Not done: writing to the disk (done in direction 13, below), `#share`d
+  buffers (data is copied through payloads), and more than one disk.
 
 ## Banker, overrun and flow control (milestone 6)
 
@@ -1156,3 +1237,220 @@ the hart already runs that table with a current ASID.
   `#map_mmio` and user-mode drivers arrive in milestone 5.
 * SBI calls are a small hand-written module rather than the `sbi-rt` crate, and
   CSRs are accessed with inline assembly rather than the `riscv` crate.
+
+## Remote shells (SSH design)
+
+The plan is in the design document "Stage SSH server design": a telnet
+server first, then SSH, each session a shell of its own in a domain of
+its own with only the capabilities its login profile allows. All of it
+comes in one PR, one commit per step.
+
+Step 1, session shells:
+
+* **Child domains.** The spawn actor's `#domain` takes a parent domain
+  (with SPAWN) in caps[1]. Destroying a domain destroys the domains
+  created under it first, depth first, so a server that dies takes its
+  sessions with it, and a program run from a session dies with the session.
+* **The shell as a session shell.** The same program, started again in a
+  new domain with fewer names. A command whose capability it lacks answers
+  "not permitted"; missing hardware still says "no disk" or "no network".
+  A terminal sends typed text as `#bytes` with a payload. `run` passes the
+  shell's `tty` (a session's terminal, with GRANT) and its own domain, so
+  the program writes to the session and lives under it. `mem` shows the
+  memory actor's `#stats`.
+* **Root badges.** The console shell's root capability has badge 4; badge 6
+  (admin session) and 7 (user session) are new. `#revoke` and `#crash`
+  answer "not permitted" except to badges 4 and 6.
+* **demo=sessions.** The root actor plays the server: it makes two user
+  sessions under a server domain, types into them through `#bytes`, and
+  checks what their terminals receive.
+
+Lesson: a capability with GRANT is copied when sent, so the sender still
+holds one. Root drops its copies of a session's domain and terminal after
+wiring the shell, or the session's domain is never freed.
+
+Step 2, stack routes and statistics-only clients (on main after PR 17):
+
+* **`#route`.** Through a connection capability, with caps [holder]: shard
+  0 sends that connection's `#data`, `#sent` and `#closed` to the holder
+  instead of the listener, with 32 messages of credit of its own that the
+  holder gives back with `#credit(0, n)` through the connection
+  capability. A session's bytes then go straight to its connection actor,
+  and one session cannot use up the listener's credit. Up to 255 routes
+  at once; the holder is dropped when the connection is freed. The record
+  stays 136 bytes (the route index uses padding). `#routestats` and the
+  shell's `netstat` count them.
+* **`STATS_BADGE`.** A client capability with badge bit 61 may only
+  `#ping` and ask for statistics; anything else answers `BadCap`. Remote
+  sessions will get the stack this way. UDP listeners go from 4 to 8.
+* **The check.** `echod` routes each new connection to a capability of
+  itself badged with the connection's number (at most four at once, which
+  keeps the stack's mailbox bounded under load), and `demo=net` checks the
+  echo still works that way and the route is released. Root checks at boot
+  that a STATS capability is refused `#lossy` and answers `#stats`.
+
+Step 3, the telnet server:
+
+* **`user/telnetd`**, one program in two roles, each in a domain of its
+  own. The server, supervised by root (one-for-one, like blk and fs),
+  listens on port 23 of shard 0. For each connection it asks root to load
+  two programs under its own domain (`#load`, root's new server badge 8,
+  which loads only `shell` and `telnetd`): `telnetd` again as the
+  connection actor, and the shell. At most four sessions; a fifth is told
+  so and closed.
+* **The guest profile.** The server puts a caretaker in front of each of
+  timer, spawn, memory, file system, root's user badge (7) and the stack's
+  STATS badge, and gives the shell the forward capabilities, plus its own
+  domain (SPAWN) and the connection actor as `console`, `tty` and
+  `report`. No name server, tracer, other shards or web workers.
+* **The connection actor.** The server routes the connection to it
+  (`#route`), so the server never sees session bytes. It offers WILL ECHO and WILL SGA,
+  drops IAC sequences, turns CR LF, CR NUL and bare LF into CR, doubles
+  0xFF on output, keeps at most 16 KiB unacknowledged at the stack, and
+  tells the server `#ended` when the peer closes or the shell exits.
+* **Teardown**, whatever ended the session (exit, the peer, a `#down` from
+  either actor): revoke the session's caretakers, kill both domains, close
+  the connection. If the server dies, the kernel destroys the session
+  domains with its domain (step 1) and root restarts it.
+* `telnet=off` at boot starts no server. Host port echo + 3 (5558 by
+  default) is forwarded to guest port 23: `telnet 127.0.0.1 5558`.
+
+Step 4, entropy:
+
+* **virtio-rng.** QEMU gets `-device virtio-rng-device`. The kernel finds it
+  (virtio device ID 4) and gives root its registers and line after the
+  disk's and the network card's. `user/rng` is the driver, in a domain of
+  its own: `#read(n)` (up to 256 bytes) answers `#random` with the bytes.
+* **The entropy actor.** `user/entropy`, also in a domain of its own, is the
+  driver's only client. It seeds a ChaCha20 key (the RustCrypto `chacha20`
+  crate, pinned) with 64 device bytes, and answers `#random(n)` (up to
+  2 KiB) by running ChaCha20 for 32 + n bytes: the first 32 replace the key,
+  so earlier output cannot be recovered from its memory later. It reseeds
+  with 32 device bytes every 1 MiB and every 60 s. Without a device it
+  never answers with bytes; there is no fallback to timer jitter.
+* **demo=entropy** draws 1 MiB and checks it, and `cargo xtask test` checks
+  that two boots begin with different bytes.
+
+Step 5, crypto and keys:
+
+* **`sshcrypto`.** A `no_std` crate at the top level, shared by the guest,
+  the build script and `xtask`: X25519, the `mlkem768x25519-sha256` hybrid
+  (server side, plus a client side for tests), Ed25519 and
+  `chacha20-poly1305@openssh.com`. It wraps pinned RustCrypto and dalek
+  crates and writes no cryptography of its own. Host tests check RFC 7748,
+  RFC 8032 and the packet cipher against its definition.
+* **Keys at build time.** `kernel/build.rs` makes `target/ssh/` once: the
+  host key (`ssh_host_ed25519_key.pub`, a `known_hosts` line for
+  `[127.0.0.1]:*`), two test client keys (`id_test_admin`, `id_test_user`,
+  OpenSSH format) and `authorized_keys`, which lists them with
+  `stage-profile=admin` and `stage-profile=user` plus `$STAGE_SSH_KEYS` or
+  `~/.ssh/id_ed25519.pub` as admin. `authorized_keys` goes on the disk. The
+  host key's seed does not: the kernel maps it into the root domain on a
+  secrets page (`SECRETS_BASE`).
+* **The keeper.** `user/sshkeys`, in a domain of its own, gets the seed from
+  root once (`#start`, badge 0 only), after which root wipes the page. It
+  answers `#public` and signs exactly 32 bytes (`#sign`, an exchange hash);
+  the private key never leaves it.
+* **Bigger stacks, longer slices.** The memory actor's new `#stack(kib)`
+  grows each hart's handler stack of a domain, up to 48 KiB, charged to its
+  page budget: ML-KEM needs more than 16 KiB. A whole hybrid exchange takes
+  longer than the default 20 ms slice, so the SSH connection domain will get
+  a longer one, as the bench does (`load_with`, slice 100 ms).
+* **demo=keys** checks the keeper and runs `user/cryptobench`.
+* **Code size** (`.text`, riscv64imac, optimised): `sshkeys` 29 KiB,
+  `cryptobench` (all of `sshcrypto`) 73 KiB, `entropy` 7 KiB, `rng` 6 KiB.
+
+Step 6, the SSH transport:
+
+* **`user/sshd`**, one program in two roles like `telnetd`. The server,
+  supervised by root next to `telnetd`, listens on port 22 of shard 0 (at
+  most eight connections) and asks root to `#load` `sshd` again as the
+  connection actor, with a 48 KiB stack and a 100 ms slice. It gives the
+  connection actor its connection and caretakers in front of the key
+  keeper and the entropy actor. `ssh=off` is not needed: without entropy
+  there is no server.
+* **Routing in order.** The server keeps what the stack sent before the
+  connection actor existed (the client speaks first), routes the
+  connection to the actor and waits for the stack's answer, then hands
+  over the early bytes and `#routed`. The actor holds routed bytes until
+  then. `telnetd` now does the same.
+* **The transport** (RFC 4253 with OpenSSH's extensions): version lines,
+  `KEXINIT`, `mlkem768x25519-sha256` (preferred) or `curve25519-sha256`,
+  the exchange hash signed by the keeper (`ssh-ed25519`), `NEWKEYS`,
+  `chacha20-poly1305@openssh.com` both ways, strict key exchange
+  (`kex-strict-s-v00@openssh.com`: `KEXINIT` first, sequence numbers reset
+  at every `NEWKEYS`) and `EXT_INFO` with `server-sig-algs`. It rekeys
+  after 1 GiB either way. `ssh-userauth` is accepted, and every
+  authentication request answers failure with `publickey` (login is step
+  7). The actor takes at most 40 KiB of input ahead (credit) and keeps at
+  most 16 KiB unacknowledged at the stack.
+* **`sshcrypto::rng`.** The connection actor draws 32 bytes from the
+  entropy actor once and runs its own ChaCha20 with fast key erasure for
+  cookies and ephemeral keys.
+* **demo=ssh.** `cargo xtask test` runs the host's `ssh -v` against host
+  port echo + 2 (5557 by default) twice, with `mlkem768x25519-sha256` and
+  with `curve25519-sha256`. It checks the host key against
+  `target/ssh/known_hosts`, `server-sig-algs`, and that user authentication
+  is reached; then that the connection domain is killed and its
+  caretakers revoked, and as many frames are in use as before. It needs
+  OpenSSH 9.9 or newer: `$STAGE_SSH` names the `ssh` to run (CI builds
+  9.9p1).
+
+Step 7, SSH login and channels:
+
+* **Login.** `publickey` with `ssh-ed25519` only (RFC 4252). The
+  connection actor reads `authorized_keys` once, through a file system
+  caretaker, before the key exchange. A query without a signature gets
+  `PK_OK` only for a listed key; a signed request is checked over the
+  session identifier. Keys are compared in constant time, every entry
+  every time. The line's `stage-profile=admin|user` (default user) fixes
+  the profile; your own key (`$STAGE_SSH_KEYS` or
+  `~/.ssh/id_ed25519.pub`) is listed as admin. Six failures end the
+  connection, and one that has not logged in 30 s after accept is closed.
+  After login the server revokes the actor's entropy and file system
+  caretakers; the key keeper's stays, for rekeying.
+* **The session channel** (RFC 4254): one `session` channel with
+  `pty-req`, `shell` and `window-change` (size recorded); `env`, `exec`,
+  `subsystem`, forwarding and other channels are refused. `shell` makes
+  the server have root load a shell under its domain and wire it like
+  telnetd does, with the profile's capabilities behind caretakers and the
+  connection actor as its terminal and report.
+* **Profiles.** Admin: everything the console shell has (timer, spawn,
+  memory, file system, root badge 6, names, tracer, every stack shard as
+  a full client, the web workers), 15 caretakers. User: timer, spawn,
+  memory, file system, root badge 7 and the stack's STATS badge, 6
+  caretakers. Root grants the SSH server each source with GRANT.
+* **Flow control.** The client gets a 64 KiB window, topped up as the
+  shell takes the bytes (the shell's mailbox, through `#writable`).
+  Shell output goes out as channel data within the client's window, and
+  a shell's `#flush` is answered once its output has gone. When the
+  shell exits: `exit-status` 0, EOF, CLOSE.
+* **`crash ssh`** (console and admin shells) has root ask the SSH server
+  to kill the actor domain of its oldest logged-in connection, the way a
+  parser fault would; the server sees `#down` and tears that session
+  down.
+
+Step 8, hardening and numbers:
+
+* **Per-source limit.** At most four connections from one address that
+  have not logged in; a fifth is closed at accept (on top of the eight
+  connections in all and the 30 s grace time).
+* **Trace events.** Login and teardown are messages of their own
+  (`#logged_in(profile)` and `#ended` from the connection actor to the
+  server, then the caretakers' `#revoke` and the spawn actor's `#kill`),
+  so `trace on` and `cargo xtask trace` show them in the causal graph.
+* **Counts.** The memory actor's new `#counts` answers the actor slots
+  and domains in use; the shell's `mem` prints them on a second line.
+* **`spew`**, a disk program that writes 1 MiB to its terminal, waiting
+  for `#flush` every 16 KiB, for the throughput number. A program that
+  writes without ever flushing can outrun the session's 32 KiB output
+  buffer; what does not fit is dropped and counted, as in telnetd.
+* **demo=ssh logins** checks the limit, the trace and 100 logins in a
+  row, and measures login time and throughput (see the test table).
+  `-smp 1`, debug kernel: login to prompt about 76 ms including starting
+  `ssh` on the host, 1 MiB of output in about 0.2 s.
+
+Deviation from the design: the connection actor keeps its caretaker to
+the key keeper until the session ends, because rekeying (after 1 GiB, or
+when the client asks) needs a new signature. The entropy and file system
+caretakers are revoked at login as planned.

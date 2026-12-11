@@ -67,6 +67,8 @@ pub const fn window_index(s: CapSlot) -> Option<u32> {
 /// five data words, `t1` the two transferred capability slots (low and high
 /// 32 bits), `t2`/`t3` an optional buffer pointer and length. Result in
 /// `a0` (0 or a negative [`Error`]), second value in `a1`.
+pub mod disk;
+
 pub mod syscall {
     pub const SEND: usize = 0;
     pub const SEND_DONE: usize = 1;
@@ -162,6 +164,17 @@ pub mod caretaker {
     pub const FORWARD: u64 = 1 << 63 | 0xca7e_f0;
     /// The revoke capability, for the grantor or a supervisor.
     pub const REVOKE: u64 = 1 << 63 | 0xca7e_70;
+}
+
+/// Badges of capabilities to the file system actor (direction 13). Root
+/// mints client capabilities with `WRITE` for the console shell and the
+/// admin profile; everyone else reads only. The file system mints
+/// `HANDLE` capabilities for the files being written.
+pub mod fs {
+    /// May `#create` and `#remove`.
+    pub const WRITE: u64 = 1 << 48;
+    /// A capability to one new file version: `HANDLE | generation << 8 | slot`.
+    pub const HANDLE: u64 = 1 << 63 | 1 << 47;
 }
 
 /// Badges of the capabilities to a name server (`rt::nameserver`, design
@@ -292,8 +305,14 @@ pub mod layout {
     pub const STACK_BASE: usize = 0x3E_0000_0000;
     pub const STACK_SIZE: usize = 16 * 1024;
     pub const STACK_STRIDE: usize = 64 * 1024;
+    /// The most a domain may grow its stacks to with the memory actor's
+    /// `#stack`, which leaves a guard of at least 16 KiB below each.
+    pub const STACK_MAX: usize = 48 * 1024;
     /// The initial archive, mapped read-only into the root domain.
     pub const ARCHIVE_BASE: usize = 0x20_0000_0000;
+    /// One page of secrets in the root domain (SSH design, step 5): the
+    /// host key's 32-byte seed. The root actor passes it on and wipes it.
+    pub const SECRETS_BASE: usize = 0x28_0000_0000;
     /// Buffers (memory `#alloc_buf`): each has one address here, the same
     /// in every domain it is mapped into.
     pub const BUF_BASE: usize = 0x30_0000_0000;

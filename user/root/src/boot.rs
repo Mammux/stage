@@ -40,6 +40,7 @@
 //! once the supervisor has it back, or `#failed`.
 
 use rt::abi::layout::ARCHIVE_BASE;
+use rt::abi::fs::WRITE;
 use rt::abi::{down, kind, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, Executor, Reply};
 use rt::nameserver::{NameServer, Names};
@@ -68,20 +69,22 @@ const BLK_LINE: CapSlot = CapSlot(11);
 const UART_VA: u64 = 0x1000_0000;
 const BLK_VA: u64 = 0x1000_0000;
 const NET_VA: u64 = 0x1000_0000;
+const RNG_VA: u64 = 0x1000_0000;
 
 /// The supervised children.
 const BLK: usize = 0;
 const FS: usize = 1;
+pub const FS_CHILD: usize = FS;
 /// At most this many restarts in `PERIOD_S` seconds.
 const INTENSITY: usize = 3;
 const PERIOD_S: u64 = 10;
 
-struct Boot {
+pub struct Boot {
     started: bool,
     booted: bool,
-    timebase: u64,
+    pub timebase: u64,
     archive_len: usize,
-    disk: bool,
+    pub disk: bool,
     net: bool,
     console: CapSlot,
     blk_mmio: CapSlot,
@@ -105,6 +108,21 @@ struct Boot {
     /// A shell's `#crash`: the supervisor (0 = blk and fs, 1 = network),
     /// the child and the shell's continuation.
     crash: Option<(usize, usize, CapSlot)>,
+    /// The console shell, and whether to run the session test after boot
+    /// (`demo=sessions`).
+    pub shell: CapSlot,
+    sessions: bool,
+    /// An entropy device (SSH design, step 4), the entropy actor on top of
+    /// it, and whether to test it after boot (`demo=entropy`).
+    rng: bool,
+    pub entropy: CapSlot,
+    entropy_test: bool,
+    /// The host key's keeper (SSH design, step 5), and whether to test it
+    /// and time the cryptography after boot (`demo=keys`).
+    pub sshkeys: CapSlot,
+    keys_test: bool,
+    /// No telnet server (`telnet=off` at boot).
+    telnet_off: bool,
 }
 
 static mut B: Boot = Boot {
@@ -127,26 +145,41 @@ static mut B: Boot = Boot {
     steer_key: 0,
     harts: 1,
     crash: None,
+    shell: NO_CAP,
+    sessions: false,
+    rng: false,
+    entropy: NO_CAP,
+    entropy_test: false,
+    sshkeys: NO_CAP,
+    keys_test: false,
+    telnet_off: false,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
 static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
 /// The network's children: the driver and up to four web server workers.
 static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2", "web3"]);
+/// The remote shell servers (SSH design, steps 3 and 6): telnet and SSH.
+static mut SRVSUP: Supervisor<2> = Supervisor::new(["telnetd", "sshd"]);
+const TELNETD: usize = 0;
+const SSHD: usize = 1;
 static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
 
 /// The root actor's state. Tasks call these afresh after every `.await`.
-fn b() -> &'static mut Boot {
+pub fn b() -> &'static mut Boot {
     unsafe { &mut *core::ptr::addr_of_mut!(B) }
 }
-fn sup() -> &'static mut Supervisor<2> {
+pub fn sup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
+}
+fn srvsup() -> &'static mut Supervisor<2> {
+    unsafe { &mut *core::ptr::addr_of_mut!(SRVSUP) }
 }
 fn netsup() -> &'static mut Supervisor<5> {
     unsafe { &mut *core::ptr::addr_of_mut!(NETSUP) }
 }
-fn exec() -> &'static mut Executor<4, 192> {
+pub fn exec() -> &'static mut Executor<4, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -154,14 +187,14 @@ pub fn active() -> bool {
     b().started
 }
 
-fn fail(what: &str) {
+pub fn fail(what: &str) {
     println!("root: boot failed: {}", what);
     let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [0, 0]));
 }
 
 /// Ask and wait: the answer, or the error it carries (`Dead` if the
 /// request broke).
-async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
+pub async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
     let d = ask(target, m)?.await;
     if d.kind == kind::BROKEN {
         return Err(Error::Dead);
@@ -251,6 +284,30 @@ pub fn load(elf: &[u8], dom: CapSlot) -> Result<u64, &'static str> {
 /// (tcpip's connections); these use bit 62 plus a client number.
 pub const CLIENT: u64 = 1 << 62;
 
+/// Client badges of the root actor (SSH design, step 1): the console
+/// shell's (all operations), an admin session's and a user session's
+/// (`#ls` and `#run` only).
+pub const ROOT_CONSOLE: u64 = CLIENT | 4;
+pub const ROOT_ADMIN: u64 = CLIENT | 6;
+pub const ROOT_USER: u64 = CLIENT | 7;
+/// The remote shell servers' badge (SSH design, step 3): `#load` of a
+/// session's programs under the server's domain.
+pub const ROOT_SERVER: u64 = CLIENT | 8;
+
+/// May a request with this badge `#revoke` and `#crash`?
+pub fn admin(badge: u64) -> bool {
+    badge == ROOT_CONSOLE || badge == ROOT_ADMIN
+}
+
+/// The stack's badge bit for a statistics-only client (`tcpip`'s
+/// `STATS_BADGE`): `#ping` and `#stats`, `#tcpstats` and the like only.
+pub const STATS_BADGE: u64 = 1 << 61;
+
+/// A statistics-only client capability to a stack shard.
+pub fn stats_client(stack: CapSlot, n: u64) -> CapSlot {
+    client(stack, STATS_BADGE | n)
+}
+
 /// A badged, SEND-only copy of `slot` for a client: it can neither pass
 /// the capability on, re-badge it, nor kill the actor behind it.
 pub fn client(slot: CapSlot, n: u64) -> CapSlot {
@@ -262,7 +319,7 @@ pub fn client(slot: CapSlot, n: u64) -> CapSlot {
 
 /// A copy of `slot` with only `r` (for kernel services, which ignore
 /// badges, and for domain and DMA capabilities, which have none).
-fn only(slot: CapSlot, r: u8) -> CapSlot {
+pub fn only(slot: CapSlot, r: u8) -> CapSlot {
     rt::mint(slot, 0, r).unwrap_or_else(|_| {
         println!("root: cannot mint an attenuated capability");
         NO_CAP
@@ -270,11 +327,11 @@ fn only(slot: CapSlot, r: u8) -> CapSlot {
 }
 
 /// `#grant` with named capabilities (`rt::names`).
-fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<(), &'static str> {
+pub fn named(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<(), &'static str> {
     rt::names::grant(to, caps).map(|_| ()).map_err(|_| "grant")
 }
 
-fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Error> {
+pub fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Error> {
     let mut m = Message::with(tag, [data]);
     m.caps = caps;
     rt::send(to, NO_CAP, &m).map(|_| ())
@@ -284,19 +341,39 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Err
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
 async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
-    load_program_with(name, 0, 0).await
+    load_under(name, NO_CAP).await
+}
+
+/// `load_program` with the new domain created under `parent` (a domain
+/// capability with SPAWN, or `NO_CAP`): destroying the parent destroys it.
+pub async fn load_under(name: &str, parent: CapSlot) -> Result<(CapSlot, CapSlot), Error> {
+    load_with(name, parent, 0).await
+}
+
+/// `load_under` with a handler time slice of `slice_ms` (0: the default),
+/// for programs whose handlers run long, such as a key exchange.
+pub async fn load_with(name: &str, parent: CapSlot, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
+    load_full(name, parent, 0, slice_ms, None).await
 }
 
 /// `load_program` with a kernel-memory quota (`kmem` bytes) and a handler
 /// slice (`slice_ms`) other than the defaults (0 for the default).
 async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
-    load_program_on(name, kmem, slice_ms, None).await
+    load_full(name, NO_CAP, kmem, slice_ms, None).await
 }
 
 /// `load_program_with`, with the domain's actors kept on hart `home`.
 async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
+    load_full(name, NO_CAP, kmem, slice_ms, home).await
+}
+
+/// All of the above: the domain under `parent` (or `NO_CAP`), with a
+/// kernel-memory quota, a slice and a home hart.
+async fn load_full(name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)])).await?;
+    let mut m = Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)]);
+    m.caps[1] = parent;
+    let d = call(SPAWN, &m).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -355,12 +432,17 @@ async fn start_blk() -> Result<Child, Error> {
 async fn start_fs() -> Result<Child, Error> {
     let (dom, fs) = load_program("fs").await?;
     let up = async {
-        let mut m = Message::new(tag!("start"));
+        // Direction 13: its own capability, to mint handles for the files
+        // being written, and the timebase, to tell idle writers.
+        let mut m = Message::with(tag!("start"), [b().timebase]);
         m.caps[0] = b().names.ok_or(Error::BadCap)?.client()?;
-        call(fs, &m).await?;
+        m.caps[1] = only(fs, rights::SEND | rights::GRANT);
+        let r = call(fs, &m).await;
+        let _ = rt::drop_cap(m.caps[1]);
+        r?;
         // The shell's caretaker now forwards to this file system.
         if let Some(r) = unsafe { SHELL_FS } {
-            let _ = rt::caretaker::retarget(r.revoke, client(fs, 10), NO_CAP);
+            let _ = rt::caretaker::retarget(r.revoke, client(fs, 10 | WRITE), NO_CAP);
         }
         rt::mint(fs, CLIENT | 11, rights::SEND | rights::GRANT)
     };
@@ -439,18 +521,231 @@ async fn boot() -> Result<(), &'static str> {
         call(MEMORY, &Message::new(tag!("sync"))).await.map_err(|_| "alloc load buffer")?;
         // Direction 10: the shell gets the file system through a caretaker
         // in this domain, so that it can be revoked. The caretaker owns a
-        // badged SEND-only capability to the file system of its own; root
-        // keeps the real one for `run`.
+        // badged SEND-only capability to the file system of its own, which
+        // may write (direction 13); root keeps the real one for `run`.
         let state = core::ptr::addr_of_mut!(FS_CARE);
-        let fs = client(sup().actor(FS), 10);
+        let fs = client(sup().actor(FS), 10 | WRITE);
         let r = rt::caretaker::caretaker(SPAWN, ROOT_DOMAIN, fs_caretaker_main as *const () as u64, state, fs).await.map_err(|_| "caretaker")?;
         unsafe { SHELL_FS = Some(r) };
     }
     if b().net {
         start_net().await.map_err(|_| "start the network")?;
     }
+    if b().rng {
+        start_entropy().await.map_err(|_| "start the entropy source")?;
+    }
+    start_sshkeys().await.map_err(|_| "start the host key keeper")?;
+    if b().net {
+        srvsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+        if !b().telnet_off {
+            rt::supervisor::start(srvsup, TELNETD, start_server).await.map_err(|_| "start telnetd")?;
+        }
+        // No SSH without a source of entropy: weak keys would be worse.
+        if b().entropy != NO_CAP {
+            rt::supervisor::start(srvsup, SSHD, start_server).await.map_err(|_| "start sshd")?;
+        } else {
+            println!("root: no entropy source, so no SSH server");
+        }
+    }
     wire(console, shell, shell_dom)
 }
+
+async fn start_server(i: usize) -> Result<Child, Error> {
+    match i {
+        TELNETD => start_telnetd().await,
+        _ => start_sshd().await,
+    }
+}
+
+/// The SSH server (SSH design, step 6) in a domain of its own: like the
+/// telnet server, plus the key keeper and the entropy actor (with GRANT,
+/// for the caretakers it puts in front of them for each connection).
+async fn start_sshd() -> Result<Child, Error> {
+    let (dom, t) = load_program("sshd").await?;
+    let up = async {
+        let g = rights::SEND | rights::GRANT;
+        let fs = if b().disk { rt::mint(sup().actor(FS), CLIENT | 13, g)? } else { NO_CAP };
+        // Direction 13: the admin profile's file system capability may write.
+        let fsw = if b().disk { rt::mint(sup().actor(FS), CLIENT | WRITE | 13, g)? } else { NO_CAP };
+        let net = b().net;
+        let mint_if = |slot: CapSlot, badge: u64| if net && slot != NO_CAP { rt::mint(slot, badge, g) } else { Ok(NO_CAP) };
+        let sh = b().net_shards;
+        let w = b().web;
+        let names = match b().names {
+            Some(n) => rt::mint(n.lookup, 0, g)?,
+            None => NO_CAP,
+        };
+        // Capabilities with GRANT are copied when sent: ours are dropped
+        // after the grants. The connection actor's (keys, entropy, fs for
+        // authorized_keys), then the profiles' sources (SSH design, step 7).
+        let copied = [
+            only(dom, rights::SPAWN | rights::GRANT),
+            only(t, g),
+            only(SPAWN, g),
+            rt::mint(b().sshkeys, CLIENT | 17, g)?,
+            rt::mint(b().entropy, CLIENT | 16, g)?,
+            only(TIMER, g),
+            only(MEMORY, g),
+            fs,
+            rt::mint(SELF, ROOT_USER, g)?,
+            rt::mint(SELF, ROOT_ADMIN, g)?,
+            mint_if(b().net_stack, CLIENT | STATS_BADGE | 18)?,
+            mint_if(b().net_stack, CLIENT | 18)?,
+            names,
+            only(TRACER, g),
+            mint_if(sh[1], CLIENT | 18)?,
+            mint_if(sh[2], CLIENT | 18)?,
+            mint_if(sh[3], CLIENT | 18)?,
+            mint_if(w[0], CLIENT | 18)?,
+            mint_if(w[1], CLIENT | 18)?,
+            mint_if(w[2], CLIENT | 18)?,
+            mint_if(w[3], CLIENT | 18)?,
+            fsw,
+        ];
+        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3, fsw] = copied;
+        let granted = (|| {
+            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
+            named(t, [(tag!("spawn"), spawn), (tag!("keys"), keys)])?;
+            named(t, [(tag!("entropy"), entropy), (tag!("timer"), timer)])?;
+            named(t, [(tag!("memory"), memory), (tag!("fs"), fs)])?;
+            named(t, [(tag!("user"), user), (tag!("admin"), admin)])?;
+            named(t, [(tag!("stats"), stats), (tag!("net"), full)])?;
+            named(t, [(tag!("names"), names), (tag!("tracer"), tracer)])?;
+            named(t, [(tag!("net1"), n1), (tag!("net2"), n2)])?;
+            named(t, [(tag!("net3"), n3), (tag!("web"), w0)])?;
+            named(t, [(tag!("web1"), w1), (tag!("web2"), w2)])?;
+            named(t, [(tag!("web3"), w3), (tag!("fsw"), fsw)])
+        })();
+        for c in copied {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+        granted.map_err(|_| Error::BadCap)?;
+        let devices = b().disk as u64 | (b().net as u64) << 1;
+        let d = call(t, &Message::with(tag!("start"), [b().timebase, devices])).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: t, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, t, e)),
+    }
+}
+
+async fn restart_server(i: usize) {
+    match rt::supervisor::start(srvsup, i, start_server).await {
+        Ok(()) => println!("root: {} is back (restart {})", srvsup().label(i), srvsup().restarts(i)),
+        Err(e) => println!("root: {} could not be restarted: {:?}", srvsup().label(i), e),
+    }
+}
+
+/// The telnet server (SSH design, step 3) in a domain of its own. It
+/// gets the stack (to listen), root's server badge (to have session
+/// programs loaded under its domain), the spawn actor and its own domain
+/// (for caretakers, monitors and kills), and the guest profile's
+/// capabilities with GRANT, which it puts behind a caretaker per session.
+async fn start_telnetd() -> Result<Child, Error> {
+    let (dom, t) = load_program("telnetd").await?;
+    let up = async {
+        let fs = if b().disk { rt::mint(sup().actor(FS), CLIENT | 12, rights::SEND | rights::GRANT)? } else { NO_CAP };
+        // Capabilities with GRANT are copied when sent: ours are dropped
+        // after the grants.
+        let copied = [
+            only(dom, rights::SPAWN | rights::GRANT),
+            only(t, rights::SEND | rights::GRANT),
+            only(SPAWN, rights::SEND | rights::GRANT),
+            only(TIMER, rights::SEND | rights::GRANT),
+            only(MEMORY, rights::SEND | rights::GRANT),
+            fs,
+            rt::mint(SELF, ROOT_USER, rights::SEND | rights::GRANT)?,
+            rt::mint(b().net_stack, CLIENT | STATS_BADGE | 14, rights::SEND | rights::GRANT)?,
+        ];
+        let [own, me, spawn, timer, memory, fs, user, stats] = copied;
+        let granted = (|| {
+            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
+            named(t, [(tag!("spawn"), spawn), (tag!("timer"), timer)])?;
+            named(t, [(tag!("memory"), memory), (tag!("fs"), fs)])?;
+            named(t, [(tag!("user"), user), (tag!("stats"), stats)])
+        })();
+        for c in copied {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+        granted.map_err(|_| Error::BadCap)?;
+        let devices = b().disk as u64 | (b().net as u64) << 1;
+        let d = call(t, &Message::with(tag!("start"), [b().timebase, devices])).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: t, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, t, e)),
+    }
+}
+
+/// `#load` from a server (root's server badge): `name` (a session's
+/// program) into a new domain under the domain in caps[0]. Answers
+/// `#loaded` with caps [domain, actor].
+fn load_for(d: &Delivery) {
+    // SAFETY: the payload belongs to this delivery.
+    let name = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
+    let refuse = |why: &[u8]| {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
+    };
+    if d.badge != ROOT_SERVER {
+        return refuse(b"not permitted");
+    }
+    // An SSH connection actor needs more stack for ML-KEM and a longer
+    // slice for a whole key exchange (SSH design, step 5).
+    let (name, slice_ms, stack_kib): (&'static str, u64, u64) = match name {
+        "shell" => ("shell", 0, 0),
+        "telnetd" => ("telnetd", 0, 0),
+        "sshd" => ("sshd", 100, 48),
+        _ => return refuse(b"not a session program"),
+    };
+    let (Ok(parent), Ok(k)) = (rt::keep(d.caps[0]), rt::keep(d.reply)) else { return };
+    let task = async move {
+        let mut r = load_with(name, parent, slice_ms).await;
+        let _ = rt::drop_cap(parent);
+        if let (Ok((dom, _)), true) = (r, stack_kib > 0) {
+            let mut m = Message::with(tag!("stack"), [stack_kib]);
+            m.caps[0] = dom;
+            if let Err(e) = call(MEMORY, &m).await {
+                if let Ok((dom, actor)) = r {
+                    let _ = rt::drop_cap(dom);
+                    let _ = rt::drop_cap(actor);
+                }
+                r = Err(e);
+            }
+        }
+        match r {
+            Ok((dom, actor)) => {
+                let mut m = Message::new(tag!("loaded"));
+                m.caps = [dom, actor];
+                let _ = rt::send(k, NO_CAP, &m);
+                // Both had GRANT, so the server got copies.
+                let _ = rt::drop_cap(dom);
+                let _ = rt::drop_cap(actor);
+            }
+            Err(_) => {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"could not load it");
+            }
+        }
+    };
+    if exec().spawn(task).is_err() {
+        let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"busy");
+        let _ = rt::drop_cap(parent);
+    }
+}
+
 
 /// Frames the driver may have queued at the stack at once.
 
@@ -466,6 +761,46 @@ const NET_KMEM: u64 = 4 << 20;
 fn net_slots() -> (CapSlot, CapSlot) {
     let first = if b().disk { 12 } else { 10 };
     (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The entropy device's registers and line come after the disk's and the
+/// network card's.
+fn rng_slots() -> (CapSlot, CapSlot) {
+    let first = 10 + 2 * b().disk as u32 + 2 * b().net as u32;
+    (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The host key's keeper (SSH design, step 5), in a domain of its own.
+/// The kernel put the key's seed in the secrets page; it goes to `sshkeys`
+/// and the page is wiped, so after boot only `sshkeys` holds the key.
+async fn start_sshkeys() -> Result<(), Error> {
+    let page = unsafe { core::slice::from_raw_parts_mut(rt::abi::layout::SECRETS_BASE as *mut u8, 32) };
+    let (_, keys) = load_program("sshkeys").await?;
+    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), page);
+    for b in page.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    sent?;
+    b().sshkeys = keys;
+    Ok(())
+}
+
+/// The virtio-rng driver and the entropy actor on top of it (SSH design,
+/// step 4), each in a domain of its own. Nobody but the root actor holds
+/// the entropy actor yet; the SSH server will.
+async fn start_entropy() -> Result<(), Error> {
+    let (rng_dom, rng) = load_program("rng").await?;
+    let (_, entropy) = load_program("entropy").await?;
+    let mut m = Message::with(tag!("map_mmio"), [RNG_VA]);
+    m.caps = [rng_dom, rng_slots().0];
+    call(MEMORY, &m).await?;
+    grant(rng, tag!("start"), RNG_VA, [only(MEMORY, rights::SEND), only(rng_dom, rights::MAP | rights::GRANT)])?;
+    grant(rng, tag!("grant"), 0, [only(DMA, rights::GRANT), only(rng_slots().1, rights::SEND)])?;
+    call(rng, &Message::new(tag!("init"))).await?;
+    grant(entropy, tag!("start"), b().timebase, [client(rng, 13), only(TIMER, rights::SEND)])?;
+    call(entropy, &Message::new(tag!("init"))).await?;
+    b().entropy = entropy;
+    Ok(())
 }
 
 /// Shards of the stack, and web server workers: one per hart, at most
@@ -523,6 +858,13 @@ async fn start_net() -> Result<(), Error> {
     m.caps = [client(stack[0], 9), only(echod, rights::SEND | rights::GRANT)];
     call(echod, &m).await?;
     b().net_stack = stack[0];
+    // A statistics-only capability (SSH design, step 2), as remote
+    // sessions will get: it may ask, not change.
+    let stats = stats_client(stack[0], 14);
+    let refused = matches!(call(stats, &Message::with(tag!("lossy"), [0])).await, Err(Error::BadCap));
+    let answers = call(stats, &Message::new(tag!("stats"))).await.is_ok_and(|d| d.tag == tag!("netstats"));
+    let _ = rt::drop_cap(stats);
+    println!("root: a STATS capability to the stack is refused #lossy: {}, answers #stats: {}", refused, answers);
     for k in 0..shards as usize {
         rt::supervisor::start(netsup, WEB + k, start_net_child).await?;
     }
@@ -626,7 +968,7 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
     named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (tag!("memory"), only(MEMORY, rights::SEND))])?;
     // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
     // the trace service, `names` to the name server.
-    named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
+    named(shell, [(tag!("root"), client(SELF, ROOT_CONSOLE & !CLIENT)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
     if let Some(n) = b().names {
         named(shell, [(tag!("names"), n.client().unwrap_or(NO_CAP)), (0, NO_CAP)])?;
     }
@@ -648,15 +990,30 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         named(shell, [(tag!("web"), c(0)), (tag!("web1"), c(1))])?;
         named(shell, [(tag!("web2"), c(2)), (tag!("web3"), c(3))])?;
     }
-    grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
+    ready(shell).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");
+    b().shell = shell;
     b().booted = true;
     Ok(())
 }
 
+/// `#ready(disk, network)`: the shell may show its prompt.
+pub fn ready(shell: CapSlot) -> Result<u64, Error> {
+    rt::send(shell, NO_CAP, &Message::with(tag!("ready"), [b().disk as u64, b().net as u64]))
+}
+
 async fn boot_task() {
     if let Err(what) = boot().await {
-        fail(what);
+        return fail(what);
+    }
+    if b().sessions {
+        crate::sessions::test().await;
+    }
+    if b().entropy_test {
+        crate::entropy::test().await;
+    }
+    if b().keys_test {
+        crate::keys::test().await;
     }
 }
 
@@ -666,14 +1023,27 @@ fn crash(d: &Delivery) {
     let refuse = |why: &[u8]| {
         let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
     };
+    if !admin(d.badge) {
+        return refuse(b"not permitted");
+    }
     // SAFETY: the payload belongs to this delivery.
     let label = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
+    if label == "ssh" {
+        // SSH design, step 7: kill the domain of the oldest SSH
+        // connection's actor (a parser fault, as far as sshd can tell).
+        // sshd answers the asker: `#killed(connection)` or `#failed`.
+        let actor = srvsup().actor(SSHD);
+        if actor == NO_CAP || rt::send(actor, d.reply, &Message::new(tag!("kill_conn"))).is_err() {
+            refuse(b"sshd is not running");
+        }
+        return;
+    }
     let found = match sup().index(label).filter(|_| b().disk) {
         Some(i) => Some((0, i)),
         None => netsup().index(label).filter(|_| b().net).map(|i| (1, i)),
     };
     let Some((which, i)) = found else {
-        return refuse(b"no such service (try blk, fs, net, web, web1..web3)");
+        return refuse(b"no such service (try blk, fs, net, web, web1..web3, ssh)");
     };
     if b().crash.is_some() {
         return refuse(b"busy");
@@ -695,6 +1065,9 @@ pub fn handle(d: &'static Delivery) {
     if exec().deliver(d) {
         return;
     }
+    if crate::sessions::handle(d) {
+        return;
+    }
     let b = b();
     if d.tag == tag!("boot") && !b.started && d.is_request() {
         b.started = true;
@@ -702,6 +1075,11 @@ pub fn handle(d: &'static Delivery) {
         b.timebase = d.data[1];
         b.disk = d.data[2] & 1 != 0;
         b.net = d.data[2] & 2 != 0;
+        b.sessions = d.data[2] & 4 != 0;
+        b.rng = d.data[2] & 8 != 0;
+        b.entropy_test = d.data[2] & 16 != 0;
+        b.keys_test = d.data[2] & 32 != 0;
+        b.telnet_off = d.data[2] & 64 != 0;
         b.harts = d.data[3].max(1);
         println!(
             "root: booting from a {} byte archive{}{}",
@@ -748,11 +1126,28 @@ pub fn handle(d: &'static Delivery) {
         }
         Event::None => {}
     }
+    match srvsup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", srvsup().label(i), down::name(why));
+            if exec().spawn(restart_server(i)).is_err() {
+                println!("root: no room to restart {}", srvsup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", srvsup().label(i), down::name(why));
+            return;
+        }
+        Event::None => {}
+    }
     if !b.booted {
         return;
     }
     if d.tag == tag!("crash") && d.is_request() {
         return crash(d);
+    }
+    if d.tag == tag!("load") && d.is_request() {
+        return load_for(d);
     }
     let fs = if b.disk { sup().actor(FS) } else { NO_CAP };
     crate::run::handle(d, MEMORY, SPAWN, b.console, fs)

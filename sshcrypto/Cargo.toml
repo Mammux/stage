@@ -1,0 +1,21 @@
+[package]
+name = "stage-sshcrypto"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "The cryptography of Stage's SSH server (SSH design, step 5)"
+
+[lib]
+test = true
+bench = false
+
+# Pinned to exact versions: a crypto update is a change of its own.
+[dependencies]
+sha2 = { version = "=0.10.9", default-features = false }
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
+x25519-dalek = { version = "=2.0.1", default-features = false, features = ["static_secrets", "zeroize"] }
+ml-kem = { version = "=0.3.7", default-features = false, features = ["hazmat", "zeroize"] }
+chacha20 = { version = "=0.9.1", default-features = false, features = ["zeroize"] }
+poly1305 = { version = "=0.8.0", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.8", default-features = false }

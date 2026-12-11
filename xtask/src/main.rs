@@ -15,7 +15,7 @@
 //!   it (`raw.rs`).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -80,18 +80,30 @@ fn http_port(port: u16) -> u16 {
     port + 1
 }
 
+/// The host port forwarded to the guest's SSH server (SSH design,
+/// step 6): the echo port + 2.
+fn ssh_port(port: u16) -> u16 {
+    port + 2
+}
+
+/// The host port forwarded to the guest's telnet server (SSH design,
+/// step 3): the echo port + 3.
+fn telnet_port(port: u16) -> u16 {
+    port + 3
+}
+
 /// The Unix socket of the network card in raw-frame mode:
 /// `STAGE_RAW_SOCKET`, or `target/net.sock`.
 fn raw_socket() -> PathBuf {
     env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
 }
 
-/// A port no one on the host is listening on, with the one after it free
-/// too (for the web server), for a test run.
+/// A port no one on the host is listening on, with the three after it
+/// free too (web server, SSH, telnet), for a test run.
 fn free_port() -> u16 {
     for _ in 0..20 {
         let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
-        if p < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+        if p < u16::MAX - 3 && (1..=3).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
             return p;
         }
     }
@@ -101,16 +113,48 @@ fn free_port() -> u16 {
 /// QEMU for `kernel`. The network card is on slirp with ports forwarded
 /// from `port`, or with `raw`, on that Unix socket (QEMU listens; frames
 /// go with a 4-byte length in front).
-fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>) -> Command {
+/// The disk QEMU gets: the image the build made, with writes thrown away
+/// when QEMU exits (`None`, for tests), or a file of its own that keeps
+/// them (direction 13).
+fn disk_arg(disk: Option<&Path>) -> String {
+    match disk {
+        Some(p) => format!("file={},if=none,format=raw,id=hd0", p.display()),
+        None => format!("file={},if=none,format=raw,id=hd0,snapshot=on", root().join("target/disk.img").display()),
+    }
+}
+
+/// The disk `cargo xtask run` and `gdb` use (direction 13): a copy of the
+/// build's image that keeps what the guest writes. It is made afresh when
+/// it is missing or when the build's image has different contents (the
+/// programs or web files on it changed), not on every build.
+fn working_disk() -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let built = root().join("target/disk.img");
+    let disk = root().join("target/disk-rw.img");
+    let from = root().join("target/disk-rw.from");
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::fs::read(&built).expect("the build's disk image").hash(&mut h);
+    let id = format!("{:016x}", h.finish());
+    if !disk.exists() || std::fs::read_to_string(&from).ok().as_deref() != Some(id.as_str()) {
+        std::fs::copy(&built, &disk).expect("copy the disk image");
+        std::fs::write(&from, &id).expect("write target/disk-rw.from");
+        println!("disk: fresh copy of the build's image in {} (writes are kept there)", disk.display());
+    } else {
+        println!("disk: {} (writes are kept; delete it to start over)", disk.display());
+    }
+    disk
+}
+
+fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>, disk: Option<&Path>) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
     c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
         .arg(kernel)
         // Milestone 7: the disk image the kernel build writes, as a modern
-        // (virtio 1.0) virtio-mmio block device.
+        // (virtio 1.0) virtio-mmio block device; writable since direction 13.
         .args(["-global", "virtio-mmio.force-legacy=false", "-drive"])
-        .arg(format!("file={},if=none,format=raw,id=hd0,readonly=on", root().join("target/disk.img").display()))
+        .arg(disk_arg(disk))
         .args(["-device", "virtio-blk-device,drive=hd0"])
         // A virtio-net card on QEMU's user network (guest 10.0.2.15,
         // gateway 10.0.2.2), with host port `port` forwarded to the
@@ -119,9 +163,12 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23", http_port(port), ssh_port(port), telnet_port(port)),
         })
-        .args(["-device", "virtio-net-device,netdev=net0"]);
+        .args(["-device", "virtio-net-device,netdev=net0"])
+        // SSH design, step 4: an entropy source (QEMU's own random
+        // generator behind a virtio-rng device).
+        .args(["-device", "virtio-rng-device"]);
     if let Some(p) = raw {
         let _ = std::fs::remove_file(p);
     }
@@ -176,6 +223,46 @@ fn shell_input() -> Vec<u8> {
         .to_vec()
 }
 
+/// Direction 13, first boot on a fresh copy of the disk: write a file,
+/// replace it, write and remove another, copy 1 MiB.
+const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\rexit\r";
+/// Second boot: read it all back, then start another 1 MiB copy, during
+/// which the test kills QEMU.
+const STORAGE_2: &str = "ls\rcat notes.txt\rsum www/large.txt\rsum big\rcp www/large.txt torn\r";
+const STORAGE_KILL: &str = "cp: copying 1048576 byte(s) from www/large.txt to torn";
+/// Third boot: what the crash left.
+const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
+
+/// Direction 13: three boots on one writable copy of the disk image. The
+/// output is all three, plus `host: storage:` lines for what only the
+/// host can compare across boots.
+fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
+    let disk = root().join(format!("target/storage-test-{smp}.img"));
+    std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
+    let limit = Duration::from_secs(t.secs);
+    let run = |input: &str, stop| run_until(qemu(k, smp, boot, free_port(), None, Some(&disk)), limit, input.as_bytes(), t.ready, None, stop);
+    let (ok1, out1) = run(STORAGE_1, None);
+    let (_, out2) = run(STORAGE_2, Some(STORAGE_KILL));
+    let (ok3, out3) = run(STORAGE_3, None);
+    let _ = std::fs::remove_file(&disk);
+    let sum = |out: &str, name: &str| {
+        let p = format!("sum: {name} ");
+        out.lines().find_map(|l| l.split_once(p.as_str()).map(|(_, r)| r.trim().to_string()))
+    };
+    let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).map(|l| l.split_once("directory").map(|(_, r)| r.to_string()).unwrap_or_default());
+    let mut report = String::new();
+    let mut check = |what: &str, ok: bool| report.push_str(&format!("host: storage: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("the second boot reads notes.txt as the first boot left it", out2.contains("hello again from the first boot"));
+    let (orig, copy) = (sum(&out2, "www/large.txt"), sum(&out2, "big"));
+    check("the 1 MiB copy reads back the same after a reboot", orig.is_some() && orig == copy);
+    check("the second boot was killed during a copy", out2.contains("<killed>") && !out2.contains("byte(s) to torn"));
+    check("after the kill, the torn copy is not on the disk", !out3.contains("  torn ") && out3.contains("hello again from the first boot"));
+    check("after the kill, the directory is the one from before", dir(&out2).is_some() && dir(&out2) == dir(&out3));
+    check("after the kill, the earlier copy is intact", sum(&out3, "big") == orig && orig.is_some());
+    let out = format!("{out1}\n----- second boot -----\n{out2}\n----- third boot -----\n{out3}\n{report}");
+    (ok1 && ok3, out)
+}
+
 /// Milestone 8: the trace of `run hello` shows the causal chain from the
 /// UART interrupt to the disk read to the reply.
 fn check_trace(out: &str) -> Result<String, String> {
@@ -189,7 +276,7 @@ fn check_trace(out: &str) -> Result<String, String> {
 /// through the root actor's own capability, still works.
 fn check_revoke(out: &str) -> Result<String, String> {
     let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
-    let listed = at("file(s)", 0)?;
+    let listed = at("file(s), ", 0)?;
     let revoked = at("revoke: the root actor revoked our file system capability", listed)?;
     let dead = at("ls: Dead", revoked)?;
     at("exited with code 0", dead)?;
@@ -206,10 +293,10 @@ fn check_revoke(out: &str) -> Result<String, String> {
 fn check_supervise(out: &str) -> Result<String, String> {
     let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
     let blk = at("crash blk: the supervisor restarted blk (restart 1)", 0)?;
-    let listed = at("file(s)\r\n", blk)?;
+    let listed = at("file(s), ", blk)?;
     let ran = at("exited with code 0", listed)?;
     let fs = at("crash fs: the supervisor restarted fs (restart 1)", ran)?;
-    let listed = at("file(s)\r\n", fs)?;
+    let listed = at("file(s), ", fs)?;
     let ran = at("exited with code 0", listed)?;
     // blk and fs, then the web workers when the network is up (one per hart).
     at(" registered: blk fs", ran)?;
@@ -218,6 +305,480 @@ fn check_supervise(out: &str) -> Result<String, String> {
 
 fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
+}
+
+/// The SSH client to test with: `$STAGE_SSH`, or `ssh`. The hybrid key
+/// exchange needs OpenSSH 9.9 or later.
+fn ssh_client() -> String {
+    env::var("STAGE_SSH").unwrap_or_else(|_| "ssh".into())
+}
+
+/// The host's OpenSSH against the guest (SSH design, step 6): once with
+/// each key exchange, without any key to log in with, so each run ends at
+/// user authentication. `ssh -v` tells how far it got.
+/// `ssh` with the test's options: the guest's host key from
+/// `target/ssh/known_hosts`, no prompts.
+fn ssh_cmd(port: u16, extra: &[&str]) -> Command {
+    let known = root().join("target/ssh/known_hosts");
+    let mut c = Command::new(ssh_client());
+    // The null device: no config file, no global known hosts.
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    c.args(["-F", null, "-p", &port.to_string()])
+        .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", &format!("GlobalKnownHostsFile={null}")])
+        .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
+        .args(extra);
+    c
+}
+
+fn ssh_key(name: &str) -> String {
+    root().join(format!("target/ssh/id_test_{name}")).display().to_string()
+}
+
+/// An interactive SSH session (`ssh -tt`) driven through its stdin, its
+/// output collected by a thread.
+struct Sess {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+impl Sess {
+    /// Log in with test key `who` (`port` is the SSH host port).
+    fn open(port: u16, who: &str, kex: &str) -> Option<Sess> {
+        use std::io::Read;
+        let mut child = ssh_cmd(port, &["-tt", "-i", &ssh_key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                s2.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Some(Sess { child, input, seen })
+    }
+
+    /// How many times `want` has been seen.
+    fn count(&self, want: &str) -> usize {
+        self.seen.lock().unwrap().windows(want.len()).filter(|w| *w == want.as_bytes()).count()
+    }
+
+    /// Wait until `want` has been seen `n` times.
+    fn until_n(&self, want: &str, n: usize, secs: u64) -> bool {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if self.count(want) >= n {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    fn until(&self, want: &str, secs: u64) -> bool {
+        self.until_n(want, 1, secs)
+    }
+
+    fn say(&mut self, text: &str) {
+        use std::io::Write;
+        let _ = self.input.write_all(text.as_bytes());
+        let _ = self.input.flush();
+    }
+
+    /// Did the client end by itself within `secs`, and how?
+    fn ended(&mut self, secs: u64) -> Option<std::process::ExitStatus> {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(secs) {
+            if let Ok(Some(st)) = self.child.try_wait() {
+                return Some(st);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        None
+    }
+
+    fn bytes(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+
+fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::Read;
+    let port = ssh_port(port);
+    let ssh = ssh_client();
+    let base = |extra: &[&str]| ssh_cmd(port, extra);
+    let key = ssh_key;
+    let mut out = String::from("\n");
+    // A connection that never logs in: the server ends it after 30 s.
+    let idle = std::net::TcpStream::connect(("127.0.0.1", port));
+    let idle_t0 = Instant::now();
+    // The transport with both key exchanges, up to user authentication.
+    for kex in ["mlkem768x25519-sha256", "curve25519-sha256"] {
+        let run = base(&["-v", "-o", "PubkeyAuthentication=no", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1", "true"]).stdin(Stdio::null()).output();
+        let Ok(o) = run else {
+            out.push_str(&format!("host: ssh: cannot run {ssh}\n"));
+            return out;
+        };
+        let log = String::from_utf8_lossy(&o.stderr);
+        let step = |what: &str, ok: bool| format!("host: ssh {kex}: {what}{}\n", if ok { "" } else { " FAILED" });
+        out.push_str(&step("key exchange", log.contains(&format!("kex: algorithm: {kex}"))));
+        out.push_str(&step("host key known", log.contains(&format!("'[127.0.0.1]:{port}' is known and matches the ED25519 host key"))));
+        out.push_str(&step("server-sig-algs", log.contains("server-sig-algs=<ssh-ed25519>")));
+        out.push_str(&step("user authentication reached", log.contains("SSH2_MSG_SERVICE_ACCEPT received") && log.contains("Authentications that can continue: publickey")));
+        if !log.contains("Authentications that can continue") {
+            for l in log.lines().filter(|l| !l.starts_with("debug1: Reading") && !l.contains("identity file")).take(60) {
+                out.push_str(&format!("host: ssh: {l}\n"));
+            }
+        }
+    }
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: ssh {name}{}\n", if ok { "" } else { " FAILED" }));
+    // A key that is not in authorized_keys.
+    let stranger = key("stranger");
+    let o = base(&["-i", &stranger, "-o", "IdentitiesOnly=yes", "stage@127.0.0.1", "true"]).stdin(Stdio::null()).output();
+    let refused = o.as_ref().is_ok_and(|o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Permission denied (publickey)"));
+    step("stranger: key refused", refused, &mut out);
+    // Two sessions at once: a (user key, hybrid exchange) and b (admin
+    // key, curve25519).
+    let open = |who: &str, kex: &str| Sess::open(port, who, kex);
+    let Some(mut a) = open("user", "mlkem768x25519-sha256") else {
+        out.push_str("host: ssh: cannot start a session\n");
+        return out;
+    };
+    step("a (user): logged in, prompt", a.until("Type help.", 20) && a.until("stage> ", 10), &mut out);
+    let Some(mut b) = open("admin", "curve25519-sha256") else {
+        out.push_str("host: ssh: cannot start a second session\n");
+        return out;
+    };
+    step("b (admin): logged in, prompt", b.until("Type help.", 20) && b.until("stage> ", 10), &mut out);
+    a.say("ls\n");
+    step("a (user): ls listed the disk", a.until("file(s)", 10), &mut out);
+    a.say("run hello\n");
+    step("a (user): run hello ran", a.until("exited with code 0", 15), &mut out);
+    a.say("revoke\n");
+    step("a (user): revoke not permitted", a.until("revoke: not permitted", 10), &mut out);
+    a.say("names\n");
+    step("a (user): names not permitted", a.until("names: not permitted", 10), &mut out);
+    b.say("names\n");
+    step("b (admin): names answered", b.until("names:", 10) && !b.until("names: not permitted", 1), &mut out);
+    // Direction 13: only the admin profile's file system capability writes.
+    a.say("write a.txt from a\n");
+    step("a (user): write not permitted", a.until("write a.txt: not permitted", 10), &mut out);
+    b.say("write b.txt from b\n");
+    step("b (admin): write permitted", b.until("write: b.txt now has", 10), &mut out);
+    b.say("revoke\n");
+    step("b (admin): revoke permitted", b.until("revoke: the root actor revoked", 10), &mut out);
+    // Kill a's connection actor's domain mid-session: a ends, b goes on.
+    type_in(b"crash ssh\r");
+    let a_end = a.ended(15);
+    step("a (user): ended when its connection actor was killed", a_end.is_some(), &mut out);
+    b.say("run hello\n");
+    step("b (admin): still works after a was killed", b.until("exited with code 0", 15), &mut out);
+    b.say("exit\n");
+    let b_end = b.ended(15);
+    step("b (admin): exit ended the session with status 0", b_end.is_some_and(|s| s.success()), &mut out);
+    // By now the idle connection is over its grace time.
+    let idle_closed = idle.is_ok_and(|mut s| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(40).saturating_sub(idle_t0.elapsed()).max(Duration::from_secs(1))));
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break idle_t0.elapsed() >= Duration::from_secs(29),
+                Ok(_) => continue,
+                Err(e) => break e.kind() == std::io::ErrorKind::ConnectionReset && idle_t0.elapsed() >= Duration::from_secs(29),
+            }
+        }
+    });
+    step("idle: closed after the 30 s login grace time", idle_closed, &mut out);
+    let shown = |s: &Sess| String::from_utf8_lossy(&s.seen.lock().unwrap()).replace('\r', "").lines().map(|l| format!("host: ssh |{l}\n")).collect::<String>();
+    if out.contains("FAILED") {
+        out.push_str(&shown(&a));
+        out.push_str(&shown(&b));
+    }
+    // Let teardown finish, then measure again.
+    std::thread::sleep(Duration::from_secs(3));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
+}
+
+/// SSH design, step 8: limits, trace events, numbers and churn. One
+/// address may hold at most 4 connections that have not logged in; the
+/// trace shows a login's `#logged_in` and `#ended`; then 100 logins in a
+/// row, `run hello` ten times and 1 MiB of output in one session, and the
+/// console's `mem` before and after.
+fn talk_logins(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::Read;
+    use std::net::TcpStream;
+    let port = ssh_port(port);
+    let mut out = String::from("\n");
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: ssh logins: {name}{}\n", if ok { "" } else { " FAILED" }));
+    // Four half-open connections from one address, then a fifth.
+    let greeted = |s: &mut TcpStream| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = [0u8; 64];
+        matches!(s.read(&mut buf), Ok(n) if n > 0 && buf.starts_with(b"SSH-2.0-"))
+    };
+    let mut held: Vec<TcpStream> = (0..4).filter_map(|_| TcpStream::connect(("127.0.0.1", port)).ok()).collect();
+    let four = held.len() == 4 && held.iter_mut().all(greeted);
+    step("four half-open connections from one address are served", four, &mut out);
+    let fifth = TcpStream::connect(("127.0.0.1", port)).is_ok_and(|mut s| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = [0u8; 64];
+        matches!(s.read(&mut buf), Ok(0) | Err(_))
+    });
+    step("a fifth is closed at once", fifth, &mut out);
+    drop(held);
+    std::thread::sleep(Duration::from_secs(2));
+    // One login with the trace on.
+    type_in(b"trace on\r");
+    std::thread::sleep(Duration::from_secs(1));
+    let traced = Sess::open(port, "user", "curve25519-sha256").is_some_and(|mut s| {
+        let ok = s.until("stage> ", 20);
+        s.say("exit\n");
+        ok && s.ended(15).is_some_and(|st| st.success())
+    });
+    step("a login with the trace on", traced, &mut out);
+    std::thread::sleep(Duration::from_secs(1));
+    type_in(b"trace dump\r");
+    std::thread::sleep(Duration::from_secs(4));
+    // 100 logins in a row: login and shell up to the prompt, then exit.
+    let mut times = Vec::new();
+    let mut good = 0;
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let Some(mut s) = Sess::open(port, "user", "mlkem768x25519-sha256") else { continue };
+        let up = s.until("stage> ", 20);
+        let t = t0.elapsed();
+        s.say("exit\n");
+        if up && s.ended(15).is_some_and(|st| st.success()) {
+            good += 1;
+            times.push(t.as_secs_f64() * 1000.0);
+        }
+    }
+    step(&format!("100 logins in a row: {good} logged in and exited"), good == 100, &mut out);
+    if !times.is_empty() {
+        times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        out.push_str(&format!("host: ssh logins: login to prompt (ssh process start, hybrid key exchange, publickey, shell): mean {mean:.0} ms, median {:.0} ms, min {:.0} ms, max {:.0} ms\n", times[times.len() / 2], times[0], times[times.len() - 1]));
+    }
+    // Throughput in one session.
+    match Sess::open(port, "admin", "mlkem768x25519-sha256") {
+        Some(mut s) => {
+            let up = s.until("stage> ", 20);
+            let t0 = Instant::now();
+            let mut ran = 0;
+            for k in 1..=10 {
+                s.say("run hello\n");
+                if s.until_n("exited with code 0", k, 15) {
+                    ran += 1;
+                }
+            }
+            let hello = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+            step(&format!("run hello ten times: {ran} ran, {hello:.0} ms each"), up && ran == 10, &mut out);
+            let before = s.bytes();
+            let t0 = Instant::now();
+            s.say("run spew\n");
+            let done = s.until("spew: done", 120);
+            let secs = t0.elapsed().as_secs_f64();
+            let got = s.bytes() - before;
+            step(&format!("1 MiB of output: {got} bytes in {:.2} s, {:.2} MiB/s", secs, got as f64 / secs / 1048576.0), done && got >= 1 << 20, &mut out);
+            s.say("exit\n");
+            step("the throughput session exited", s.ended(15).is_some_and(|st| st.success()), &mut out);
+        }
+        None => step("throughput session", false, &mut out),
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
+}
+
+/// After `talk_logins`: frames, actors and domains back where they were,
+/// and the trace has the login's `#logged_in` and `#ended`.
+fn check_logins(out: &str) -> Result<String, String> {
+    let frames = check_telnet(out)?;
+    let counts: Vec<(u64, u64)> = out
+        .lines()
+        .filter_map(|l| l.split("mem: ").nth(1))
+        .filter_map(|r| {
+            let mut w = r.split(' ');
+            let a = w.next()?.parse().ok()?;
+            (w.next()? == "actor(s),").then_some(())?;
+            Some((a, w.next()?.parse().ok()?))
+        })
+        .collect();
+    let (Some(a), Some(b)) = (counts.first(), counts.last()) else {
+        return Err("no actor and domain counts from mem".into());
+    };
+    if counts.len() < 2 || a != b {
+        return Err(format!("actors and domains before and after: {counts:?}"));
+    }
+    let tag = |name: &str| format!("{:x}", abi::tag_of(name));
+    let traced = |name: &str| out.lines().filter_map(|l| l.split("TRACE ").nth(1)).filter(|r| r.split(' ').nth(5) == Some(tag(name).as_str())).count();
+    let (login, ended) = (traced("logged_in"), traced("ended"));
+    if login == 0 || ended == 0 {
+        return Err(format!("trace: {login} #logged_in, {ended} #ended"));
+    }
+    Ok(format!("{frames}; {} actor(s) and {} domain(s) before and after; trace: {login} #logged_in, {ended} #ended", a.0, a.1))
+}
+
+/// Two telnet sessions (SSH design, step 3). Session a looks around,
+/// runs a program and exits; session b is dropped while a program runs.
+/// Then the console shell's `mem` again, for `check_telnet`.
+fn talk_telnet(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let port = telnet_port(port);
+    let mut out = String::from("\n");
+    // Read until `want` shows up (or the peer closes, or 10 s pass).
+    fn until(s: &mut TcpStream, seen: &mut Vec<u8>, want: &str) -> bool {
+        let t0 = Instant::now();
+        let mut buf = [0u8; 4096];
+        while t0.elapsed() < Duration::from_secs(10) {
+            if seen.windows(want.len()).any(|w| w == want.as_bytes()) {
+                return true;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+        seen.windows(want.len()).any(|w| w == want.as_bytes())
+    }
+    let open = || -> std::io::Result<TcpStream> {
+        let s = TcpStream::connect(("127.0.0.1", port))?;
+        s.set_read_timeout(Some(Duration::from_millis(200)))?;
+        Ok(s)
+    };
+    let (Ok(mut a), Ok(mut b)) = (open(), open()) else {
+        out.push_str("host: telnet: cannot connect\n");
+        return out;
+    };
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: telnet {name}{}\n", if ok { "" } else { " FAILED" }));
+    step("a: greeted", until(&mut a, &mut sa, "Type help.") && until(&mut a, &mut sa, "stage> "), &mut out);
+    step("b: greeted", until(&mut b, &mut sb, "Type help."), &mut out);
+    // Telnet negotiation came first: IAC WILL ECHO.
+    step("a: offered to echo", sa.windows(3).any(|w| w == [255, 251, 1]), &mut out);
+    let _ = a.write_all(b"ls\r\n");
+    step("a: ls listed the disk", until(&mut a, &mut sa, "file(s)"), &mut out);
+    let _ = a.write_all(b"run hello\r\0");
+    step("a: run hello ran", until(&mut a, &mut sa, "exited with code 0"), &mut out);
+    let _ = a.write_all(b"revoke\r\n");
+    step("a: revoke not permitted", until(&mut a, &mut sa, "revoke: not permitted"), &mut out);
+    let _ = b.write_all(b"run hello\r\n");
+    drop(b);
+    step("b: dropped during run hello", true, &mut out);
+    let _ = a.write_all(b"exit\r\n");
+    let mut rest = Vec::new();
+    let _ = a.set_read_timeout(Some(Duration::from_secs(10)));
+    let closed = a.read_to_end(&mut rest).is_ok();
+    sa.extend_from_slice(&rest);
+    step("a: exit closed the connection", closed && sa.windows(3).any(|w| w == b"bye"), &mut out);
+    // Let both sessions' teardown finish, then measure again.
+    std::thread::sleep(Duration::from_secs(3));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
+}
+
+/// Every frame the telnet sessions used came back: the console shell's
+/// `mem` shows as many frames in use after the sessions as before.
+fn check_telnet(out: &str) -> Result<String, String> {
+    let frames: Vec<u64> = out
+        .lines()
+        .filter_map(|l| l.split("mem: kernel heap").nth(1))
+        .filter_map(|r| r.split("; ").nth(1)?.split(' ').next()?.parse().ok())
+        .collect();
+    match (frames.first(), frames.last()) {
+        (Some(a), Some(b)) if frames.len() >= 2 && b <= a => Ok(format!("frames in use: {a} before the sessions, {b} after")),
+        _ => Err(format!("frames in use before and after the sessions: {frames:?}")),
+    }
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
+}
+
+/// `demo=keys`: the guest's key must be the one the build put in
+/// `target/ssh`, and its signature must check on the host.
+fn check_keys(out: &str) -> Result<String, String> {
+    let field = |name: &str| {
+        let pre = format!("keys: {name} ");
+        out.lines()
+            .find_map(|l| l.split(pre.as_str()).nth(1))
+            .and_then(|s| unhex(s.trim()))
+            .ok_or(format!("no {name} printed"))
+    };
+    let (public, message, signature) = (field("public")?, field("message")?, field("signature")?);
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/ssh/ssh_host_ed25519_key.pub");
+    let line = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let blob = line.split_whitespace().nth(1).ok_or("no key in the .pub file")?;
+    let blob = base64(blob).ok_or("bad base64 in the .pub file")?;
+    if blob.len() < 32 || blob[blob.len() - 32..] != public[..] {
+        return Err("the guest's public key is not the one in target/ssh".into());
+    }
+    if !sshcrypto::ed25519::verify(&public, &message, &signature) {
+        return Err("the signature does not check".into());
+    }
+    Ok("the host key matches target/ssh and its signature checks".into())
+}
+
+fn base64(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0);
+    for &c in s.as_bytes().iter().filter(|&&c| c != b'=') {
+        acc = acc << 6 | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The first bytes of the last `demo=entropy` boot, to compare the next
+/// one with.
+static ENTROPY_FIRST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn check_entropy(out: &str) -> Result<String, String> {
+    let first = out
+        .lines()
+        .find_map(|l| l.split("entropy: first bytes ").nth(1))
+        .map(|s| s.trim().to_string())
+        .ok_or("no first bytes printed")?;
+    let mut last = ENTROPY_FIRST.lock().unwrap();
+    let r = match last.as_deref() {
+        Some(prev) if prev == first => Err(format!("two boots began with the same bytes {first}")),
+        Some(prev) => Ok(format!("first bytes {first}, the boot before began {prev}")),
+        None => Ok(format!("first bytes {first}")),
+    };
+    *last = Some(first);
+    r
 }
 
 fn exit_input() -> Vec<u8> {
@@ -442,10 +1003,19 @@ const TESTS: &[Test] = &[
         net: None,
     },
     Test {
+        args: "demo=shell disk=keep",
+        secs: 90,
+        input: no_input,
+        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk",
+        ready: "stage> ",
+        check: None,
+        net: None,
+    },
+    Test {
         args: "demo=net",
         secs: 60,
         input: net_input,
-        expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed",
+        expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed|bytes, routed to its own capability|1 connection(s) routed to a holder of their own, 0 route(s) in use|refused #lossy: true, answers #stats: true",
         ready: "stage> ",
         check: None,
         net: Some(("netloss 10\r", "netloss: dropping", net_check)),
@@ -454,7 +1024,7 @@ const TESTS: &[Test] = &[
         args: "demo=net load=echo",
         secs: 240,
         input: exit_input,
-        expect: "host: load 1000 connection(s): 1000 answered, 1000 completed, peak 1000 open at once|host: load 8 connection(s): 8 answered, 8 completed|netstat: 0 open, at most 1000 at once|0 send chunk(s) in use",
+        expect: "host: load 1000 connection(s): 1000 answered, 1000 completed, peak 1000 open at once|host: load 8 connection(s): 8 answered, 8 completed|netstat: 0 open, at most 1000 at once|0 send chunk(s) in use|0 route(s) in use",
         ready: "stage> ",
         check: None,
         net: Some(("netstat\r", "netstat:", load_echo)),
@@ -504,6 +1074,41 @@ const TESTS: &[Test] = &[
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_events)),
     },
+    // SSH design, step 1: two session shells with the user profile beside
+    // the console shell, ended by exit and by killing their domains.
+    Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
+    // SSH design, step 4: the entropy actor on virtio-rng; two boots must
+    // not start with the same bytes.
+    Test {
+        args: "demo=telnet",
+        secs: 90,
+        input: exit_input,
+        expect: "host: telnet a: greeted|host: telnet a: ls listed the disk|host: telnet a: run hello ran|host: telnet a: revoke not permitted|host: telnet a: exit closed the connection|host: telnet b: dropped during run hello|telnetd: session 0 ended|telnetd: session 1 ended|6 caretaker(s) revoked, 2 domain(s) killed",
+        ready: "stage> ",
+        check: Some(check_telnet),
+        net: Some(("mem\r", "mem: kernel heap", talk_telnet)),
+    },
+    Test {
+        args: "demo=ssh",
+        secs: 240,
+        input: exit_input,
+        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|host: ssh stranger: key refused|host: ssh a (user): logged in, prompt|host: ssh b (admin): logged in, prompt|host: ssh a (user): ls listed the disk|host: ssh a (user): run hello ran|host: ssh a (user): revoke not permitted|host: ssh a (user): names not permitted|host: ssh b (admin): names answered|host: ssh a (user): write not permitted|host: ssh b (admin): write permitted|host: ssh b (admin): revoke permitted|host: ssh a (user): ended when its connection actor was killed|host: ssh b (admin): still works after a was killed|host: ssh b (admin): exit ended the session with status 0|host: ssh idle: closed after the 30 s login grace time|did not log in within 30 s|sshd: keys exchanged (strict kex)|sshd: refused a public key that is not in authorized_keys|with the user profile|with the admin profile|actor domain killed on request|(its connection actor went down)|(the shell exited)",
+        ready: "stage> ",
+        check: Some(check_telnet),
+        net: Some(("mem\r", "mem: kernel heap", talk_ssh)),
+    },
+    // SSH design, step 8: limits, trace, numbers, 100 logins.
+    Test {
+        args: "demo=ssh logins",
+        secs: 900,
+        input: exit_input,
+        expect: "host: ssh logins: four half-open connections from one address are served|host: ssh logins: a fifth is closed at once|host: ssh logins: a login with the trace on|host: ssh logins: 100 logins in a row: 100 logged in and exited|host: ssh logins: run hello ten times: 10 ran|host: ssh logins: 1 MiB of output|host: ssh logins: the throughput session exited|refused: 4 not logged in from there",
+        ready: "stage> ",
+        check: Some(check_logins),
+        net: Some(("mem\r", "mem: kernel heap", talk_logins)),
+    },
+    Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
+    Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
@@ -520,15 +1125,23 @@ fn main() {
             let raw = o.raw.then(raw_socket);
             match &raw {
                 Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
-                None => println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port())),
+                None => println!(
+                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} SSH, port {} telnet",
+                    net_port(),
+                    http_port(net_port()),
+                    ssh_port(net_port()),
+                    telnet_port(net_port())
+                ),
             }
-            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref()).status().expect("run qemu");
+            let disk = working_disk();
+            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref(), Some(&disk)).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let mut q = qemu(&k, o.smp, &o.args, net_port(), None);
+            let disk = working_disk();
+            let mut q = qemu(&k, o.smp, &o.args, net_port(), None, Some(&disk));
             q.args(["-s", "-S"]).stdin(Stdio::null());
             let mut child = q.spawn().expect("run qemu");
             let gdb = ["riscv64-unknown-elf-gdb", "gdb-multiarch"]
@@ -560,18 +1173,22 @@ fn main() {
                     // A test whose arguments say `load=raw` gets the card on
                     // a socket of its own (named after the port).
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref()), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    let (ok, out) = if args.contains("disk=keep") {
+                        storage_test(&k, smp, &boot, t)
+                    } else {
+                        run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref(), None), Duration::from_secs(t.secs), &(t.input)(), t.ready, net)
+                    };
                     if let Some(p) = raw {
                         // That QEMU is gone: a later test may get the same
                         // port, and must not reuse its connection.
                         raw::forget(&p);
                         let _ = std::fs::remove_file(p);
                     }
-                    let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
+                    let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e)) && !out.lines().any(|l| l.starts_with("host:") && l.ends_with(" FAILED"));
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
-                    for line in out.lines().filter(|l| l.contains("RESULT") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
+                    for line in out.lines().filter(|l| l.contains("RESULT") || l.starts_with("cp: ") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
                         println!("       {line}");
                     }
                     match checked {
@@ -596,7 +1213,7 @@ fn main() {
             let k = build_kernel(o.release);
             let input = o.input.unwrap_or_else(|| "run hello".into());
             let typed = format!("{}\rtrace dump\rexit\r", input.replace('\n', "\r").trim_end_matches('\r'));
-            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
+            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None, None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
             let t = trace::parse(&out, &root());
             if t.events.is_empty() {
                 println!("{out}\nno trace in the output");
@@ -685,7 +1302,13 @@ fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
+fn run_with_timeout(cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
+    run_until(cmd, limit, input, ready, net, None)
+}
+
+/// `run_with_timeout`, and if `stop` appears in the output, kill QEMU at
+/// once, as if the power failed (counts as success).
+fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>, stop: Option<&str>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -744,6 +1367,14 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
     let ok = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st.success();
+        }
+        if let Some(m) = stop {
+            if String::from_utf8_lossy(&out.lock().unwrap()).contains(m) {
+                let _ = child.kill();
+                let _ = child.wait();
+                out.lock().unwrap().extend_from_slice(b"\n<killed>");
+                break true;
+            }
         }
         if start.elapsed() > limit {
             let _ = child.kill();
