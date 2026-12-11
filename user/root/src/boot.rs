@@ -417,10 +417,6 @@ async fn boot() -> Result<(), &'static str> {
 }
 
 /// Frames the driver may have queued at the stack at once.
-const FRAME_CREDIT: u64 = 256;
-/// Frames the shards together may have on the way to the driver: its
-/// transmit queue's length (`TXQ_LEN` in user/net).
-const TX_CREDIT: u64 = 1024;
 
 /// Handler slice of the driver's, the shards' and the web server's
 /// domains. Their handler runs are bounded by batches, but a batch of
@@ -446,12 +442,13 @@ async fn start_net() -> Result<(), Error> {
     let (net_dom, net) = load_program_with("net", 0, NET_SLICE_MS).await?;
     let shards = b().harts.min(MAX_SHARDS);
     let mut stack = [NO_CAP; MAX_SHARDS as usize];
+    let mut stack_dom = [NO_CAP; MAX_SHARDS as usize];
     // Each shard is the stack's program in a domain of its own. The stack
     // and the echo service keep up to their listener credit of messages
     // with payloads queued at each other: more than the default 1 MiB of
     // kernel memory.
-    for s in stack.iter_mut().take(shards as usize) {
-        *s = load_program_with("tcpip", NET_KMEM, NET_SLICE_MS).await?.1;
+    for k in 0..shards as usize {
+        (stack_dom[k], stack[k]) = load_program_with("tcpip", NET_KMEM, NET_SLICE_MS).await?;
     }
     let (_, echod) = load_program_with("echod", NET_KMEM, 0).await?;
     let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
@@ -459,13 +456,21 @@ async fn start_net() -> Result<(), Error> {
     call(MEMORY, &m).await?;
     grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(net_dom, rights::MAP | rights::GRANT)])?;
     grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
-    // Each shard takes up to FRAME_CREDIT frames at a time (and gives
-    // credit back as it handles them), so its mailbox keeps room for its
-    // clients.
+    // Frames go between the driver and each shard through a frame ring
+    // (`sockring::frame`): a buffer the shard's domain pays for, with one
+    // capability for each side.
     for (k, &s) in stack.iter().enumerate().take(shards as usize) {
-        let mut m = Message::with(tag!("attach"), [FRAME_CREDIT, k as u64]);
+        let mut m = Message::with(tag!("attach"), [0, k as u64]);
         m.caps = [client(s, 7), only(net, rights::SEND)];
         rt::send(net, NO_CAP, &m)?;
+        let mut m = Message::with(tag!("alloc_buf"), [sockring::PAGES as u64]);
+        m.caps[0] = stack_dom[k];
+        let buf = rt::keep(call(MEMORY, &m).await?.caps[0])?;
+        let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
+        m.caps[0] = buf;
+        let d = call(MEMORY, &m).await?;
+        grant(s, tag!("fring_attach"), 0, [d.caps[0], NO_CAP])?;
+        grant(net, tag!("ring_attach"), k as u64, [d.caps[1], NO_CAP])?;
     }
     let d = call(net, &Message::new(tag!("init"))).await?;
     let mac = d.data[0];
@@ -473,7 +478,7 @@ async fn start_net() -> Result<(), Error> {
     // raised no interrupt: let it look once.
     grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
     for (k, &s) in stack.iter().enumerate().take(shards as usize) {
-        let mut m = Message::with(tag!("start"), [b().timebase, mac, k as u64, TX_CREDIT / shards]);
+        let mut m = Message::with(tag!("start"), [b().timebase, mac, k as u64]);
         m.caps = [client(net, 8), only(TIMER, rights::SEND)];
         rt::send(s, NO_CAP, &m)?;
         // The shard's own capability, unbadged, to mint connection

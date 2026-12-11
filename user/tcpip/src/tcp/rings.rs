@@ -272,7 +272,7 @@ impl Stack {
                 self.want_more();
                 break;
             }
-            let Some(e) = sqc.pop() else {
+            let Some(e) = sqc.peek() else {
                 match sqc.arm() {
                     Armed::Go => continue,
                     Armed::Sleep | Armed::WakeComing => break,
@@ -280,7 +280,9 @@ impl Stack {
             };
             taken += 1;
             rings()[r].submissions += 1;
+            // Taken only once its transmit chunk has been copied.
             self.submission(r, e);
+            sqc.advance();
         }
         if rings()[r].want_room {
             rings()[r].want_room = false;

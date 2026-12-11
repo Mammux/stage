@@ -21,9 +21,9 @@
 //! Who owns which chunk: the stack hands out pieces of receive chunks in
 //! `DATA` (small pieces of several connections share a chunk) and gets
 //! each back in `CONSUMED`. The server fills transmit chunks and
-//! names them in `WRITE`; the stack copies the bytes when it takes the
-//! entry, so a chunk is the server's again once the stack's consumer index
-//! has passed it. Neither side keeps its free list in shared memory.
+//! names them in `WRITE`; the stack copies the bytes before it takes the
+//! entry ([`Consumer::peek`], then [`Consumer::advance`]), so a chunk is
+//! the server's again once the stack's consumer index has passed it. Neither side keeps its free list in shared memory.
 //!
 //! The memory is shared with the other side, which may be buggy: a reader
 //! copies each entry out once ([`Consumer::pop`]) and checks every index
@@ -76,6 +76,26 @@ pub mod cq {
     /// The peer closed `conn`, or it was reset; nothing more comes for it.
     pub const CLOSED: u16 = 4;
 }
+
+/// Frame rings (web server design, step 4): the same layout between the
+/// network driver (the "stack" side: it takes submissions and completes)
+/// and a shard of the TCP stack (the "server" side). Each entry is one
+/// Ethernet frame in one chunk; `conn`, `gen`, `a` and `b` are unused.
+/// The driver owns the receive arena's chunks until it hands one over in
+/// `FRAME`, and gets it back in `FREE`; a transmit chunk is the shard's
+/// again once the driver's consumer index has passed its `TX`. At most
+/// `RX_CHUNKS + TX_CHUNKS` entries are ever outstanding, fewer than
+/// either queue holds, so neither side ever finds a queue full.
+pub mod frame {
+    /// Submission: transmit the `len` bytes of transmit `chunk`.
+    pub const TX: u16 = 1;
+    /// Submission: receive `chunk` is free again.
+    pub const FREE: u16 = 2;
+    /// Completion: receive `chunk` holds a frame of `len` bytes.
+    pub const FRAME: u16 = 1;
+}
+
+const _: () = assert!(RX_CHUNKS + TX_CHUNKS <= SQ_LEN && RX_CHUNKS <= CQ_LEN);
 
 /// One queue entry. A connection is named by its index and the low 16
 /// bits of its generation, so an entry for an earlier user of the same
@@ -212,6 +232,15 @@ impl Producer {
 impl Consumer {
     /// Take the next entry (a copy).
     pub fn pop(&mut self) -> Option<Entry> {
+        let e = self.peek()?;
+        self.advance();
+        Some(e)
+    }
+
+    /// The next entry (a copy), left in the queue. Use this when the
+    /// entry names memory the producer may reuse once it is taken (a
+    /// transmit chunk), and [`Consumer::advance`] once done with it.
+    pub fn peek(&self) -> Option<Entry> {
         let q = &self.0;
         let h = q.head().load(Relaxed);
         let t = q.tail().load(Acquire);
@@ -225,9 +254,14 @@ impl Consumer {
         }
         // SAFETY: in range; the producer does not reuse the slot until
         // the head moves past it.
-        let e = unsafe { q.slots.add((h % q.len) as usize).read_volatile() };
-        q.head().store(h.wrapping_add(1), Release);
-        Some(e)
+        Some(unsafe { q.slots.add((h % q.len) as usize).read_volatile() })
+    }
+
+    /// Done with the entry [`Consumer::peek`] returned: the producer may
+    /// reuse its slot and whatever it names.
+    pub fn advance(&mut self) {
+        let h = self.0.head().load(Relaxed);
+        self.0.head().store(h.wrapping_add(1), Release);
     }
 
     pub fn is_empty(&self) -> bool {

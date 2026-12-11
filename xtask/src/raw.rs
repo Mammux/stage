@@ -419,6 +419,9 @@ impl Gen<'_> {
         } else if self.timed_from.is_some() {
             self.report.exchanges += 1;
             self.report.latencies_us.push(now.duration_since(c.sent_at).as_micros() as u64);
+            if self.debug_rate && now.duration_since(c.sent_at) > Duration::from_millis(500) {
+                eprintln!("slow answer conn {} ip {:x}:{} took {:?} (done {}) rcv_nxt {} snd_nxt {}", i, c.ip, c.sport, now.duration_since(c.sent_at), c.done, c.rcv_nxt, c.snd_nxt);
+            }
         }
         if c.done == 1 && self.spec.barrier {
             c.st = St::Held;
@@ -469,6 +472,9 @@ impl Gen<'_> {
             }
             if now.duration_since(c.heard) > RESEND && now.duration_since(c.sent_at) > RESEND {
                 let (seq, flags, data) = c.last.clone();
+                if self.debug_rate {
+                    eprintln!("resend conn {} state {:?} after {:?} silence, done {}", i, c.st, now.duration_since(c.heard), c.done);
+                }
                 self.conns[i].sent_at = now;
                 self.segment(i, seq, flags, &data);
             }

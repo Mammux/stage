@@ -204,6 +204,7 @@ name = "stage-net"
 version = "0.1.0"
 dependencies = [
  "stage-rt",
+ "stage-sockring",
 ]
 
 [[package]]
@@ -211,6 +212,7 @@ name = "stage-root"
 version = "0.1.0"
 dependencies = [
  "stage-rt",
+ "stage-sockring",
 ]
 
 [[package]]

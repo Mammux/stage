@@ -687,6 +687,7 @@ impl Stack {
                     return self.free(i, true);
                 }
                 self.tcp.retransmits += 1;
+
                 let flight = c.snd_max.wrapping_sub(c.snd_una);
                 c.ssthresh = (flight / 2).max(2 * c.mss as u32);
                 c.cwnd = c.mss as u32;
