@@ -315,8 +315,23 @@ async fn push(text: [u8; 128], len: usize) {
         if !sh().caps.has(name) {
             continue;
         }
-        let Ok(a) = ask_buf(cap(name), &Message::new(tag!("push")), &text[..len]) else { continue };
+        // A worker restarted since boot is found by name; the capability
+        // from boot points at the old one.
+        let mut target = cap(name);
+        let mut looked_up = NO_CAP;
+        let mut a = ask_buf(target, &Message::new(tag!("push")), &text[..len]);
+        if a.is_err() && sh().caps.has(tag!("names")) {
+            if let Ok(c) = rt::nameserver::lookup(cap(tag!("names")), name, false).await {
+                looked_up = c;
+                target = c;
+                a = ask_buf(target, &Message::new(tag!("push")), &text[..len]);
+            }
+        }
+        let Ok(a) = a else { continue };
         let d = a.await;
+        if looked_up != NO_CAP {
+            let _ = rt::drop_cap(looked_up);
+        }
         if d.tag == tag!("ok") {
             subs += d.data[0];
             n += 1;
@@ -450,7 +465,7 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),

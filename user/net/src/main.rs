@@ -698,6 +698,12 @@ fn mix(mut x: u64) -> u64 {
 fn net(_state: usize, d: &Delivery) {
     let n = unsafe { &mut *core::ptr::addr_of_mut!(N) };
     match d.tag {
+        // From the supervisor (the only holder of our unbadged
+        // capability): fault on purpose, to try out a restart.
+        t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
+            rt::println!("net: crashing on request");
+            rt::crash();
+        }
         t if t == tag!("start") => {
             n.mmio = d.data[0] as usize;
             n.memory = rt::keep(d.caps[0]).expect("memory cap");
@@ -715,7 +721,8 @@ fn net(_state: usize, d: &Delivery) {
             }
             if n.me == NO_CAP {
                 n.me = rt::keep(d.caps[1]).unwrap_or(NO_CAP);
-                n.key = mix(rt::time() ^ 0x5bd1_e995);
+                // Root picks the key once, so it survives our restarts.
+                n.key = mix(d.data[2]);
             }
         }
         t if t == tag!("ring_attach") => {

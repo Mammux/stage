@@ -613,12 +613,33 @@ fn handle(_state: usize, d: &Delivery) {
         }
         t if t == tag!("credit") => s.tcp_credit(d.data[0] as u16, d.data[1]),
         t if t == tag!("pingto") => s.ping_timeout(d.data[0]),
-        t if t == tag!("fring_attach") => s.fring_attach(d.caps[0], d.cap_addr[0] as usize, d.cap_pages[0] as usize),
+        t if t == tag!("fring_attach") => {
+            // A (re)started driver: its capability comes along.
+            if d.caps[1] != NO_CAP {
+                if let Ok(c) = rt::keep(d.caps[1]) {
+                    if s.driver != NO_CAP {
+                        let _ = rt::drop_cap(s.driver);
+                    }
+                    s.driver = c;
+                }
+            }
+            s.fring_attach(d.caps[0], d.cap_addr[0] as usize, d.cap_pages[0] as usize);
+        }
+        // The worker of the ring for a port went down (its supervisor
+        // says so): reset that ring's connections and forget it.
+        t if t == tag!("ring_detach") => {
+            s.ring_detach(d.data[0] as u16);
+            if d.reply != NO_CAP {
+                answer(d.reply, Ok(()));
+            }
+        }
         t if t == tag!("start") => {
             s.timebase = d.data[0];
             s.shard = d.data[2];
             s.mac.copy_from_slice(&d.data[1].to_be_bytes()[2..]);
-            s.driver = rt::keep(d.caps[0]).expect("driver cap");
+            if s.driver == NO_CAP {
+                s.driver = rt::keep(d.caps[0]).expect("driver cap");
+            }
             s.timer = rt::keep(d.caps[1]).expect("timer cap");
             s.tcp_init();
         }

@@ -143,6 +143,36 @@ impl Stack {
         Ok(wake)
     }
 
+    /// The server of the ring for `port` is gone: reset every connection
+    /// of that ring (the peers learn at once), and free the ring and its
+    /// listener, so that a restarted server can attach a new one. The
+    /// buffer goes once the server's side of it is gone too.
+    pub fn ring_detach(&mut self, port: u16) {
+        let Some(r) = rings().iter().position(|s| s.used && self.tcp.listeners[s.listener as usize].port == port) else { return };
+        let l = rings()[r].listener;
+        let mut reset = 0;
+        for i in 0..MAX_CONNS {
+            let c = tcb(i);
+            if c.listener == l && !matches!(c.state, State::Free | State::TimeWait) {
+                let (ip, lport, rport, seq) = (c.ip, c.lport, c.rport, c.snd_nxt);
+                self.tcp_segment(ip, lport, rport, seq, 0, RST, 0, &[]);
+                self.free(i, false);
+                reset += 1;
+            }
+        }
+        let s = &mut rings()[r];
+        let shared = core::mem::replace(&mut s.shared, 0);
+        let (buf, worker) = (s.buf, s.worker);
+        *s = EMPTY;
+        if shared != 0 {
+            self.shared_release(shared);
+        }
+        let _ = rt::drop_cap(buf);
+        let _ = rt::drop_cap(worker);
+        self.tcp.listeners[l as usize] = Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING };
+        rt::println!("tcpip: the server on port {} went away: {} connection(s) reset", port, reset);
+    }
+
     /// Room for one more completion of ring `r`, with nothing older
     /// waiting ahead of it.
     pub(super) fn ring_room(&mut self, r: usize) -> bool {

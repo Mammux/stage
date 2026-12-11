@@ -56,6 +56,12 @@ pub struct Spec {
     /// the trigger (which makes the guest push `text`), and wait until
     /// every connection has the event.
     pub events: Option<Events>,
+    /// Call the trigger once this many timed exchanges are done (to crash
+    /// something under load).
+    pub trigger_after: Option<usize>,
+    /// Clients are numbered from this one (addresses and ports), so that a
+    /// second run does not reuse the first one's connections.
+    pub first: usize,
 }
 
 pub struct Events {
@@ -77,6 +83,8 @@ impl Spec {
             stall: Duration::from_secs(10),
             deadline: Duration::from_secs(120),
             events: None,
+            trigger_after: None,
+            first: 0,
         }
     }
 
@@ -311,7 +319,7 @@ impl Gen<'_> {
         let total = (u16::from_be_bytes([ip[2], ip[3]]) as usize).min(ip.len());
         let dst = u32::from_be_bytes([ip[16], ip[17], ip[18], ip[19]]);
         let t = &ip[ihl..total];
-        let i = dst.wrapping_sub(CLIENT_NET) as usize;
+        let i = (dst.wrapping_sub(CLIENT_NET) as usize).wrapping_sub(self.spec.first);
         if t.len() < 20 || i == 0 || i > self.conns.len() {
             return;
         }
@@ -588,10 +596,18 @@ impl Gen<'_> {
     }
 }
 
+/// Connections to the guest, kept open for as long as this process runs:
+/// QEMU 8.2 crashes if the socket closes while it holds frames for us.
+static SOCKETS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, UnixStream>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
     let mut report = Report { conns: spec.conns, ..Default::default() };
     let start = Instant::now();
-    let sock = loop {
+    // QEMU's stream netdev takes one client for its whole life, so every
+    // run against the same socket shares one connection.
+    let cached = SOCKETS.lock().unwrap().get(&spec.socket).map(|s| s.try_clone().expect("clone socket"));
+    let sock = if let Some(s) = cached { s } else { loop {
         match UnixStream::connect(&spec.socket) {
             Ok(s) => break s,
             Err(e) if start.elapsed() > Duration::from_secs(10) => {
@@ -600,14 +616,14 @@ pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
             }
             Err(_) => std::thread::sleep(Duration::from_millis(50)),
         }
-    };
+    } };
     sock.set_nonblocking(true).expect("nonblocking");
     let now = Instant::now();
     let conns = (0..spec.conns)
         .map(|i| Conn {
             st: St::Idle,
-            ip: CLIENT_NET + i as u32 + 1,
-            sport: 10_000 + (i % 50_000) as u16,
+            ip: CLIENT_NET + (spec.first + i) as u32 + 1,
+            sport: 10_000 + ((spec.first + i) % 50_000) as u16,
             snd_nxt: 0,
             last: (0, 0, Vec::new()),
             rcv_nxt: 0,
@@ -687,6 +703,12 @@ pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
             g.tick(now);
             last_tick = now;
         }
+        if let (Some(n), None) = (spec.trigger_after, pushed) {
+            if g.report.exchanges >= n {
+                trigger();
+                pushed = Some(now);
+            }
+        }
         if let Some(ev) = &spec.events {
             let settled = g.subscribed + g.conns.iter().filter(|c| c.st == St::Failed).count() == g.conns.len();
             if settled && all_in.is_none() {
@@ -755,7 +777,7 @@ pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
     }
     g.report.answered = g.answered;
     g.report.latencies_us.sort_unstable();
-    std::mem::forget(g.sock);
+    SOCKETS.lock().unwrap().entry(spec.socket.clone()).or_insert(g.sock);
     g.report
 }
 

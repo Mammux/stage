@@ -211,7 +211,8 @@ fn check_supervise(out: &str) -> Result<String, String> {
     let fs = at("crash fs: the supervisor restarted fs (restart 1)", ran)?;
     let listed = at("file(s)\r\n", fs)?;
     let ran = at("exited with code 0", listed)?;
-    at("names: 2 registered", ran)?;
+    // blk and fs, then the web workers when the network is up (one per hart).
+    at(" registered: blk fs", ran)?;
     Ok("supervise: after `crash blk` and after `crash fs` the supervisor restarted the service, and ls and run hello worked".into())
 }
 
@@ -290,6 +291,51 @@ fn load_events(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
     let spec = raw::Spec::events(raw_test_socket(port), 10_000, Duration::from_secs(60), "hello-from-stage");
     let r = raw::run(&spec, &mut || type_in(b"push hello-from-stage\r"));
     format!("\n{}", r.lines())
+}
+
+/// Faults under load (design step 5), through raw frames. Phase 1: the
+/// shell crashes web server worker 0 half way through a load; only its
+/// shard's connections may fail, and only by a reset. Phase 2: the
+/// restarted worker serves new connections. Phase 3: the shell crashes
+/// the network card's driver half way through a load; no connection
+/// fails, as TCP sends again what the old driver lost.
+fn load_crash(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let index = std::fs::read(root().join("www/index.html")).expect("www/index.html");
+    let sock = raw_test_socket(port);
+    let mut out = String::from("\nhost: phase 1, crash web during the load\n");
+    let mut spec = raw::Spec::http(sock.clone(), 2000, 20, "/", Some(index.clone()));
+    spec.trigger_after = Some(10_000);
+    out.push_str(&raw::run(&spec, &mut || type_in(b"crash web\r")).lines());
+    std::thread::sleep(Duration::from_secs(2));
+    out.push_str("host: phase 2, new connections after the restart\n");
+    let mut spec = raw::Spec::http(sock.clone(), 500, 5, "/", Some(index.clone()));
+    spec.first = 2000;
+    out.push_str(&raw::run(&spec, &mut || {}).lines());
+    out.push_str("host: phase 3, crash net during the load\n");
+    let mut spec = raw::Spec::http(sock, 2000, 20, "/", Some(index));
+    spec.first = 2500;
+    spec.trigger_after = Some(10_000);
+    out.push_str(&raw::run(&spec, &mut || type_in(b"crash net\r")).lines());
+    out
+}
+
+/// Phase 1 of `load_crash` lost connections only by resets, and phase 3
+/// lost none.
+fn check_crash(out: &str) -> Result<String, String> {
+    let p1 = out.split("host: phase 1").nth(1).and_then(|s| s.split("host: phase 2").next()).ok_or("no phase 1")?;
+    let p3 = out.split("host: phase 3").nth(1).ok_or("no phase 3")?;
+    for l in p1.lines().filter(|l| l.contains("failed:")) {
+        if !l.contains("reset by the guest") {
+            return Err(format!("phase 1: {l}"));
+        }
+    }
+    if let Some(l) = p3.lines().find(|l| l.contains("host: load") && l.contains("failed:")) {
+        return Err(format!("phase 3: {l}"));
+    }
+    if !out.contains("the supervisor restarted web") || !out.contains("the supervisor restarted net") {
+        return Err("a crash was not answered by a restart".into());
+    }
+    Ok("phase 1 lost connections only by resets, phase 3 none".into())
 }
 
 fn http_input() -> Vec<u8> {
@@ -374,6 +420,15 @@ const TESTS: &[Test] = &[
         ready: "stage> ",
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_raw)),
+    },
+    Test {
+        args: "demo=net load=raw-crash",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 500 connection(s): 500 answered, 500 completed|host: load 2000 connection(s): 2000 answered, 2000 completed|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_crash),
+        net: Some(("mem\r", "mem:", load_crash)),
     },
     Test {
         args: "demo=net load=raw-events",

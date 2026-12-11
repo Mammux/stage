@@ -79,6 +79,12 @@ impl Stack {
             return;
         }
         let f = &mut self.fring;
+        // A new driver brings a new ring: what was in flight on the old one
+        // is lost, and TCP sends it again.
+        if f.buf != NO_CAP {
+            let _ = rt::drop_cap(f.buf);
+        }
+        *f = FrameRing::new();
         f.buf = rt::keep(buf).unwrap_or(NO_CAP);
         f.base = base;
         for c in 0..TX_N {

@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 4 of 6 (2.5x not shown on a 4-core host) |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 5 of 6 (2.5x not shown on a 4-core host) |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -862,6 +862,37 @@ shell and checks that every connection gets the event, then closes them
 all: the push reached all 10,000 in 0.17 s at `-smp 1` and 0.08 s at
 `-smp 4`. By hand: `cargo xtask rawload --conns 10000 --events 60`, then
 type `push hello` in the guest.
+
+**Step 5: faults under load.** Root supervises the network the way it
+supervises the disk: a second supervisor holds the driver (`net`) and
+the four `httpd` workers (`web`, `web1` to `web3`), one-for-one, 3
+restarts in 10 s. The stack shards are not restarted; they hold the
+connections.
+
+- A worker that dies takes only its own connections with it. Before root
+  starts a new worker it asks that worker's shard for `#ring_detach(80)`:
+  the shard resets every connection on that ring, gives back the chunks
+  and the shared prefixes, and clears the listener. The new worker
+  attaches a fresh ring. The other shards and their workers never notice.
+- A driver that dies loses no connection. Root starts a fresh driver
+  domain, maps the card again, attaches new frame rings to the same shards
+  (`#fring_attach` replaces the old ring), and the virtio queues start
+  over. Frames in flight are lost and TCP sends them again. Root picks the
+  steering key once and hands it to each driver, so every connection still
+  reaches the shard that owns it.
+- The shell's `crash net|web|web1..web3` asks root to make that service
+  fault (`#crash`), and `push` looks a restarted worker up by name.
+
+The test `demo=net load=raw-crash` runs three phases on one raw-frame
+connection to the guest: 2,000 connections with 20 requests each, typing
+`crash web` after 10,000 answers; then 500 new connections; then 2,000
+more, typing `crash net` after 10,000 answers. The checks: in phase 1
+the only failures are resets by the guest (about a quarter at `-smp 4`,
+all of them at `-smp 1`, where one worker serves everything), phases 2
+and 3 have no failures at all, and no connection, receive chunk or send
+chunk is left over at the end. At `-smp 4`, `crash web` reset 475 of
+2,000 connections and `crash net` none; the driver restart shows as a
+1 s retransmission in the latency tail.
 
 ## Disk and file system (milestone 7)
 

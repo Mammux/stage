@@ -1002,6 +1002,12 @@ fn httpd(_state: usize, d: &'static Delivery) {
             let _ = rt::send(d.reply, NO_CAP, &r);
             poll();
         }
+        // From the supervisor (the only holder of our unbadged
+        // capability): fault on purpose, to try out a restart.
+        t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
+            rt::println!("httpd: crashing on request");
+            rt::crash();
+        }
         t if t == tag!("start") => {
             s.memory = rt::keep(d.caps[0]).expect("memory cap");
             s.domain = rt::keep(d.caps[1]).expect("domain cap");
