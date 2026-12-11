@@ -601,6 +601,12 @@ impl Gen<'_> {
 static SOCKETS: std::sync::Mutex<std::collections::BTreeMap<PathBuf, UnixStream>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Drop the connection to a guest that has exited (QEMU is gone, so
+/// closing it is safe).
+pub fn forget(socket: &std::path::Path) {
+    SOCKETS.lock().unwrap().remove(socket);
+}
+
 pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
     let mut report = Report { conns: spec.conns, ..Default::default() };
     let start = Instant::now();

@@ -562,6 +562,9 @@ fn main() {
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
                     let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref()), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
                     if let Some(p) = raw {
+                        // That QEMU is gone: a later test may get the same
+                        // port, and must not reuse its connection.
+                        raw::forget(&p);
                         let _ = std::fs::remove_file(p);
                     }
                     let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
