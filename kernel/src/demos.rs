@@ -78,7 +78,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" | "net" => shell_demo(cx, done, tb, 0),
+        "shell" | "net" | "telnet" => shell_demo(cx, done, tb, 0),
         "sessions" => shell_demo(cx, done, tb, 4),
         "entropy" => shell_demo(cx, done, tb, 16),
         "keys" => shell_demo(cx, done, tb, 32),
@@ -421,7 +421,11 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// root actor's device word that make it run a test after boot: 4 the
 /// session shells (SSH design, step 1), 16 the entropy actor (step 4),
 /// 32 the host key keeper and the cryptography (step 5).
+/// `telnet=off` at boot: root starts no telnet server (SSH design, step 3).
+pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
+    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6;
     use crate::cap::Cap;
     use crate::domain::Domain;
     use crate::mem::{paging::PTE_R, paging::PTE_W, virt_to_phys, PAGE_SIZE};

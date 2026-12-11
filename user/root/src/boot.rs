@@ -120,6 +120,8 @@ pub struct Boot {
     /// and time the cryptography after boot (`demo=keys`).
     pub sshkeys: CapSlot,
     keys_test: bool,
+    /// No telnet server (`telnet=off` at boot).
+    telnet_off: bool,
 }
 
 static mut B: Boot = Boot {
@@ -149,12 +151,15 @@ static mut B: Boot = Boot {
     entropy_test: false,
     sshkeys: NO_CAP,
     keys_test: false,
+    telnet_off: false,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
 static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
 /// The network's children: the driver and up to four web server workers.
 static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2", "web3"]);
+/// The remote shell servers (SSH design, step 3): the telnet server.
+static mut SRVSUP: Supervisor<1> = Supervisor::new(["telnetd"]);
 static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
 
@@ -164,6 +169,9 @@ pub fn b() -> &'static mut Boot {
 }
 pub fn sup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
+}
+fn srvsup() -> &'static mut Supervisor<1> {
+    unsafe { &mut *core::ptr::addr_of_mut!(SRVSUP) }
 }
 fn netsup() -> &'static mut Supervisor<5> {
     unsafe { &mut *core::ptr::addr_of_mut!(NETSUP) }
@@ -279,6 +287,9 @@ pub const CLIENT: u64 = 1 << 62;
 pub const ROOT_CONSOLE: u64 = CLIENT | 4;
 pub const ROOT_ADMIN: u64 = CLIENT | 6;
 pub const ROOT_USER: u64 = CLIENT | 7;
+/// The remote shell servers' badge (SSH design, step 3): `#load` of a
+/// session's programs under the server's domain.
+pub const ROOT_SERVER: u64 = CLIENT | 8;
 
 /// May a request with this badge `#revoke` and `#crash`?
 pub fn admin(badge: u64) -> bool {
@@ -516,8 +527,113 @@ async fn boot() -> Result<(), &'static str> {
         start_entropy().await.map_err(|_| "start the entropy source")?;
     }
     start_sshkeys().await.map_err(|_| "start the host key keeper")?;
+    if b().net && !b().telnet_off {
+        srvsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+        rt::supervisor::start(srvsup, 0, start_server).await.map_err(|_| "start telnetd")?;
+    }
     wire(console, shell, shell_dom)
 }
+
+async fn start_server(_i: usize) -> Result<Child, Error> {
+    start_telnetd().await
+}
+
+async fn restart_server(i: usize) {
+    match rt::supervisor::start(srvsup, i, start_server).await {
+        Ok(()) => println!("root: {} is back (restart {})", srvsup().label(i), srvsup().restarts(i)),
+        Err(e) => println!("root: {} could not be restarted: {:?}", srvsup().label(i), e),
+    }
+}
+
+/// The telnet server (SSH design, step 3) in a domain of its own. It
+/// gets the stack (to listen), root's server badge (to have session
+/// programs loaded under its domain), the spawn actor and its own domain
+/// (for caretakers, monitors and kills), and the guest profile's
+/// capabilities with GRANT, which it puts behind a caretaker per session.
+async fn start_telnetd() -> Result<Child, Error> {
+    let (dom, t) = load_program("telnetd").await?;
+    let up = async {
+        let fs = if b().disk { rt::mint(sup().actor(FS), CLIENT | 12, rights::SEND | rights::GRANT)? } else { NO_CAP };
+        // Capabilities with GRANT are copied when sent: ours are dropped
+        // after the grants.
+        let copied = [
+            only(dom, rights::SPAWN | rights::GRANT),
+            only(t, rights::SEND | rights::GRANT),
+            only(SPAWN, rights::SEND | rights::GRANT),
+            only(TIMER, rights::SEND | rights::GRANT),
+            only(MEMORY, rights::SEND | rights::GRANT),
+            fs,
+            rt::mint(SELF, ROOT_USER, rights::SEND | rights::GRANT)?,
+            rt::mint(b().net_stack, CLIENT | STATS_BADGE | 14, rights::SEND | rights::GRANT)?,
+        ];
+        let [own, me, spawn, timer, memory, fs, user, stats] = copied;
+        let granted = (|| {
+            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
+            named(t, [(tag!("spawn"), spawn), (tag!("timer"), timer)])?;
+            named(t, [(tag!("memory"), memory), (tag!("fs"), fs)])?;
+            named(t, [(tag!("user"), user), (tag!("stats"), stats)])
+        })();
+        for c in copied {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+        granted.map_err(|_| Error::BadCap)?;
+        let devices = b().disk as u64 | (b().net as u64) << 1;
+        let d = call(t, &Message::with(tag!("start"), [b().timebase, devices])).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: t, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, t, e)),
+    }
+}
+
+/// `#load` from a server (root's server badge): `name` (a session's
+/// program) into a new domain under the domain in caps[0]. Answers
+/// `#loaded` with caps [domain, actor].
+fn load_for(d: &Delivery) {
+    // SAFETY: the payload belongs to this delivery.
+    let name = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
+    let refuse = |why: &[u8]| {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
+    };
+    if d.badge != ROOT_SERVER {
+        return refuse(b"not permitted");
+    }
+    let name: &'static str = match name {
+        "shell" => "shell",
+        "telnetd" => "telnetd",
+        _ => return refuse(b"not a session program"),
+    };
+    let (Ok(parent), Ok(k)) = (rt::keep(d.caps[0]), rt::keep(d.reply)) else { return };
+    let task = async move {
+        let r = load_under(name, parent).await;
+        let _ = rt::drop_cap(parent);
+        match r {
+            Ok((dom, actor)) => {
+                let mut m = Message::new(tag!("loaded"));
+                m.caps = [dom, actor];
+                let _ = rt::send(k, NO_CAP, &m);
+                // Both had GRANT, so the server got copies.
+                let _ = rt::drop_cap(dom);
+                let _ = rt::drop_cap(actor);
+            }
+            Err(_) => {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"could not load it");
+            }
+        }
+    };
+    if exec().spawn(task).is_err() {
+        let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"busy");
+        let _ = rt::drop_cap(parent);
+    }
+}
+
 
 /// Frames the driver may have queued at the stack at once.
 
@@ -841,6 +957,7 @@ pub fn handle(d: &'static Delivery) {
         b.rng = d.data[2] & 8 != 0;
         b.entropy_test = d.data[2] & 16 != 0;
         b.keys_test = d.data[2] & 32 != 0;
+        b.telnet_off = d.data[2] & 64 != 0;
         b.harts = d.data[3].max(1);
         println!(
             "root: booting from a {} byte archive{}{}",
@@ -887,11 +1004,28 @@ pub fn handle(d: &'static Delivery) {
         }
         Event::None => {}
     }
+    match srvsup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", srvsup().label(i), down::name(why));
+            if exec().spawn(restart_server(i)).is_err() {
+                println!("root: no room to restart {}", srvsup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", srvsup().label(i), down::name(why));
+            return;
+        }
+        Event::None => {}
+    }
     if !b.booted {
         return;
     }
     if d.tag == tag!("crash") && d.is_request() {
         return crash(d);
+    }
+    if d.tag == tag!("load") && d.is_request() {
+        return load_for(d);
     }
     let fs = if b.disk { sup().actor(FS) } else { NO_CAP };
     crate::run::handle(d, MEMORY, SPAWN, b.console, fs)

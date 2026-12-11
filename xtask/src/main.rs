@@ -80,18 +80,24 @@ fn http_port(port: u16) -> u16 {
     port + 1
 }
 
+/// The host port forwarded to the guest's telnet server (SSH design,
+/// step 3): the echo port + 3.
+fn telnet_port(port: u16) -> u16 {
+    port + 3
+}
+
 /// The Unix socket of the network card in raw-frame mode:
 /// `STAGE_RAW_SOCKET`, or `target/net.sock`.
 fn raw_socket() -> PathBuf {
     env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
 }
 
-/// A port no one on the host is listening on, with the one after it free
-/// too (for the web server), for a test run.
+/// A port no one on the host is listening on, with the three after it
+/// free too (web server, SSH, telnet), for a test run.
 fn free_port() -> u16 {
     for _ in 0..20 {
         let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
-        if p < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+        if p < u16::MAX - 3 && (1..=3).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
             return p;
         }
     }
@@ -119,7 +125,7 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:23", http_port(port), telnet_port(port)),
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -221,6 +227,82 @@ fn check_supervise(out: &str) -> Result<String, String> {
 
 fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
+}
+
+/// Two telnet sessions (SSH design, step 3). Session a looks around,
+/// runs a program and exits; session b is dropped while a program runs.
+/// Then the console shell's `mem` again, for `check_telnet`.
+fn talk_telnet(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let port = telnet_port(port);
+    let mut out = String::from("\n");
+    // Read until `want` shows up (or the peer closes, or 10 s pass).
+    fn until(s: &mut TcpStream, seen: &mut Vec<u8>, want: &str) -> bool {
+        let t0 = Instant::now();
+        let mut buf = [0u8; 4096];
+        while t0.elapsed() < Duration::from_secs(10) {
+            if seen.windows(want.len()).any(|w| w == want.as_bytes()) {
+                return true;
+            }
+            match s.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(_) => break,
+            }
+        }
+        seen.windows(want.len()).any(|w| w == want.as_bytes())
+    }
+    let open = || -> std::io::Result<TcpStream> {
+        let s = TcpStream::connect(("127.0.0.1", port))?;
+        s.set_read_timeout(Some(Duration::from_millis(200)))?;
+        Ok(s)
+    };
+    let (Ok(mut a), Ok(mut b)) = (open(), open()) else {
+        out.push_str("host: telnet: cannot connect\n");
+        return out;
+    };
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: telnet {name}{}\n", if ok { "" } else { " FAILED" }));
+    step("a: greeted", until(&mut a, &mut sa, "Type help.") && until(&mut a, &mut sa, "stage> "), &mut out);
+    step("b: greeted", until(&mut b, &mut sb, "Type help."), &mut out);
+    // Telnet negotiation came first: IAC WILL ECHO.
+    step("a: offered to echo", sa.windows(3).any(|w| w == [255, 251, 1]), &mut out);
+    let _ = a.write_all(b"ls\r\n");
+    step("a: ls listed the disk", until(&mut a, &mut sa, "file(s)"), &mut out);
+    let _ = a.write_all(b"run hello\r\0");
+    step("a: run hello ran", until(&mut a, &mut sa, "exited with code 0"), &mut out);
+    let _ = a.write_all(b"revoke\r\n");
+    step("a: revoke not permitted", until(&mut a, &mut sa, "revoke: not permitted"), &mut out);
+    let _ = b.write_all(b"run hello\r\n");
+    drop(b);
+    step("b: dropped during run hello", true, &mut out);
+    let _ = a.write_all(b"exit\r\n");
+    let mut rest = Vec::new();
+    let _ = a.set_read_timeout(Some(Duration::from_secs(10)));
+    let closed = a.read_to_end(&mut rest).is_ok();
+    sa.extend_from_slice(&rest);
+    step("a: exit closed the connection", closed && sa.windows(3).any(|w| w == b"bye"), &mut out);
+    // Let both sessions' teardown finish, then measure again.
+    std::thread::sleep(Duration::from_secs(3));
+    type_in(b"mem\r");
+    std::thread::sleep(Duration::from_secs(1));
+    out
+}
+
+/// Every frame the telnet sessions used came back: the console shell's
+/// `mem` shows as many frames in use after the sessions as before.
+fn check_telnet(out: &str) -> Result<String, String> {
+    let frames: Vec<u64> = out
+        .lines()
+        .filter_map(|l| l.split("mem: kernel heap").nth(1))
+        .filter_map(|r| r.split("; ").nth(1)?.split(' ').next()?.parse().ok())
+        .collect();
+    match (frames.first(), frames.last()) {
+        (Some(a), Some(b)) if frames.len() >= 2 && b <= a => Ok(format!("frames in use: {a} before the sessions, {b} after")),
+        _ => Err(format!("frames in use before and after the sessions: {frames:?}")),
+    }
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -582,6 +664,15 @@ const TESTS: &[Test] = &[
     Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
     // SSH design, step 4: the entropy actor on virtio-rng; two boots must
     // not start with the same bytes.
+    Test {
+        args: "demo=telnet",
+        secs: 90,
+        input: exit_input,
+        expect: "host: telnet a: greeted|host: telnet a: ls listed the disk|host: telnet a: run hello ran|host: telnet a: revoke not permitted|host: telnet a: exit closed the connection|host: telnet b: dropped during run hello|telnetd: session 0 ended|telnetd: session 1 ended|6 caretaker(s) revoked, 2 domain(s) killed",
+        ready: "stage> ",
+        check: Some(check_telnet),
+        net: Some(("mem\r", "mem: kernel heap", talk_telnet)),
+    },
     Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
@@ -600,7 +691,12 @@ fn main() {
             let raw = o.raw.then(raw_socket);
             match &raw {
                 Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
-                None => println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port())),
+                None => println!(
+                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} the telnet server",
+                    net_port(),
+                    http_port(net_port()),
+                    telnet_port(net_port())
+                ),
             }
             let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref()).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
