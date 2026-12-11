@@ -59,7 +59,13 @@ pub struct Domain {
     pub dead: AtomicBool,
     /// How long one handler of the domain may run, in timer ticks.
     pub slice: AtomicU64,
+    /// The hart this domain's actors run on (`NO_HOME` when any): they are
+    /// queued there and never stolen (web server design, step 4: one
+    /// shard of the network stack per hart).
+    pub home: AtomicU32,
 }
+
+pub const NO_HOME: u32 = u32::MAX;
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
@@ -91,6 +97,7 @@ impl Domain {
             traced: AtomicBool::new(true),
             dead: AtomicBool::new(false),
             slice: AtomicU64::new(crate::timer::ms_to_ticks(DEFAULT_SLICE_MS.load(Relaxed))),
+            home: AtomicU32::new(NO_HOME),
         };
         let mut recv = Vec::new();
         for h in 0..sched::harts().len() {
@@ -309,6 +316,12 @@ impl Domain {
         }
     }
 
+    /// The hart this domain's actors are kept on, if any.
+    pub fn home(&self) -> Option<usize> {
+        let h = self.home.load(Relaxed);
+        (h != NO_HOME).then_some(h as usize)
+    }
+
     /// An actor of this domain was ended: `#fault(kind, actor, addr)`.
     /// Set the handler slice to `ms` milliseconds, within
     /// `abi::bank::SLICE_MIN_MS..=SLICE_MAX_MS`.
@@ -347,7 +360,7 @@ impl Domain {
             };
             let hart = sched::current();
             for id in parked {
-                sched::enqueue(hart, id, sched::Place::Back);
+                sched::enqueue(hart, id, sched::Place::Back, self.home());
             }
         }
     }

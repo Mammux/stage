@@ -795,6 +795,18 @@ cargo xtask load --port 5556 --http / --conns 2000 --requests 20
   receive chunk; QEMU then holds further frames back. A consumer that
   copies a chunk takes the entry only afterwards (`Consumer::peek`, then
   `advance`): otherwise the producer may reuse the chunk mid-copy.
+* **Home harts.** `#domain` data word 4 is a home hart + 1 (0 for none).
+  An actor of a domain with a home hart is queued on that hart's pinned
+  queue, which no other hart steals from, and a wake-up from another hart
+  sends an IPI if the home hart is idle; the scheduler alternates between
+  the pinned queue and the run queue. Root gives shard `k` and its
+  `httpd` worker home hart `k` (with more than one hart); the driver has
+  none and runs wherever there is room. Before this, a shard woken by the
+  driver waited in the driver's hart's LIFO slot, which cannot be stolen,
+  while other harts slept.
+* The driver keeps its free transmit buffers in a stack (it scanned all
+  256 flags twice for every frame), and yields after 64 received frames
+  or 128 ring entries, so the shards are woken sooner.
 * The network domains (driver, shards, `httpd`) get a 100 ms handler
   slice (`#domain` word 3), and QEMU 256 MiB of memory.
 
@@ -817,14 +829,16 @@ cargo xtask rawload --conns 2000 --requests 160         # in another
 | 2,000 connections, release build | `-smp 1` | `-smp 4` |
 |---|---|---|
 | through slirp (`load=http`) | about 16,000/s | about 16,000/s |
-| raw frames (`load=raw`) | 51,000 to 58,000/s | 95,000 to 110,000/s |
+| raw frames (`load=raw`) | 28,000 to 58,000/s | 64,000 to 110,000/s |
 
 Through slirp, QEMU's main thread (slirp and the device emulation) is the
-limit at both hart counts. With raw frames, 4 harts give 1.7 to 1.9 times
-the requests of one, short of the design's 2.5x; at `-smp 4` the harts
-are about half idle, and every frame passes through the one driver
-actor, all interrupts go to hart 0, and every device notification takes
-QEMU's global lock. An earlier version of this step had 1 to 3 s stalls:
+limit at both hart counts. With raw frames, 4 harts give 1.9 to 2.4 times
+the requests of one, short of the design's 2.5x. The range is wide
+because the 4-core container these were measured on varied by 40% over a
+day, and a pair of runs of the same build by up to 0.5x in the ratio. At
+`-smp 4` QEMU needs six busy host threads (four harts, its main thread
+for the device, and the generator) on four cores, the harts are still
+about 45% idle, and every frame passes through the one driver actor. An earlier version of this step had 1 to 3 s stalls:
 the driver dropped frames when its transmit queue overflowed.
 
 ## Disk and file system (milestone 7)

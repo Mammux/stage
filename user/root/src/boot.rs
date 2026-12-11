@@ -266,8 +266,13 @@ async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
 /// `load_program` with a kernel-memory quota (`kmem` bytes) and a handler
 /// slice (`slice_ms`) other than the defaults (0 for the default).
 async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
+    load_program_on(name, kmem, slice_ms, None).await
+}
+
+/// `load_program_with`, with the domain's actors kept on hart `home`.
+async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem, slice_ms])).await?;
+    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)])).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -436,6 +441,13 @@ fn net_slots() -> (CapSlot, CapSlot) {
 /// this many.
 const MAX_SHARDS: u64 = 4;
 
+/// Shard `k` and its web server worker stay on hart `k`, where they share
+/// caches and never wait for a busy hart to give them up; the driver
+/// runs wherever there is room. With one hart there is nothing to pin.
+fn home(k: usize) -> Option<u64> {
+    (b().harts > 1).then_some(k as u64)
+}
+
 /// The network card's driver, the stack's shards on top, the echo service
 /// on shard 0 and a web server worker on every shard.
 async fn start_net() -> Result<(), Error> {
@@ -448,7 +460,7 @@ async fn start_net() -> Result<(), Error> {
     // with payloads queued at each other: more than the default 1 MiB of
     // kernel memory.
     for k in 0..shards as usize {
-        (stack_dom[k], stack[k]) = load_program_with("tcpip", NET_KMEM, NET_SLICE_MS).await?;
+        (stack_dom[k], stack[k]) = load_program_on("tcpip", NET_KMEM, NET_SLICE_MS, home(k)).await?;
     }
     let (_, echod) = load_program_with("echod", NET_KMEM, 0).await?;
     let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
@@ -500,8 +512,8 @@ async fn start_net() -> Result<(), Error> {
     // allocates itself, so it gets the memory actor and its own domain
     // with MAP. It reads its files from the file system, found by name.
     // Without a disk it serves only `/stats`.
-    for &s in stack.iter().take(shards as usize) {
-        let (httpd_dom, httpd) = load_program_with("httpd", 0, NET_SLICE_MS).await?;
+    for (k, &s) in stack.iter().enumerate().take(shards as usize) {
+        let (httpd_dom, httpd) = load_program_on("httpd", 0, NET_SLICE_MS, home(k)).await?;
         grant(httpd, tag!("start"), 0, [only(MEMORY, rights::SEND), only(httpd_dom, rights::MAP | rights::GRANT)])?;
         grant(httpd, tag!("grant"), 0, [client(s, 12), only(httpd, rights::SEND | rights::GRANT)])?;
         let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);

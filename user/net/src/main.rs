@@ -92,9 +92,9 @@ const BUFS: usize = 256;
 const TXQ_LEN: usize = 1024;
 /// Ring entries taken per handler run before the driver yields with
 /// `#poll`.
-const SQ_BATCH: usize = 512;
+const SQ_BATCH: usize = 128;
 /// Frames handled per handler run before the driver yields with `#poll`.
-const BATCH: usize = 256;
+const BATCH: usize = 64;
 /// `VRING_AVAIL_F_NO_INTERRUPT`.
 const NO_INTERRUPT: u16 = 1;
 const BUF: usize = 2048;
@@ -172,6 +172,10 @@ struct Net {
     phys_badges: [u64; DMA_PAGES],
     q: [Queue; 2],
     tx_busy: [bool; BUFS],
+    /// Free transmit buffers (a stack of them), so no frame scans
+    /// `tx_busy`.
+    tx_free: [u16; BUFS],
+    tx_nfree: usize,
     live: bool,
     rx: u64,
     tx: u64,
@@ -204,6 +208,8 @@ static mut N: Net = Net {
     phys_badges: [0; DMA_PAGES],
     q: [Queue { avail_idx: 0, used_seen: 0 }, Queue { avail_idx: 0, used_seen: 0 }],
     tx_busy: [false; BUFS],
+    tx_free: [0; BUFS],
+    tx_nfree: 0,
     live: false,
     rx: 0,
     tx: 0,
@@ -282,6 +288,10 @@ impl Net {
         self.wr(STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_DRIVER_OK);
         // Finished transmissions are collected without interrupts.
         self.set_flags(TX, NO_INTERRUPT);
+        for i in 0..BUFS {
+            self.tx_free[i] = (BUFS - 1 - i) as u16;
+        }
+        self.tx_nfree = BUFS;
         // Every receive buffer goes to the device; descriptor i is buffer i.
         for i in 0..BUFS {
             self.desc(RX, i, self.pa(Self::buf_off(RX, i)), BUF as u32, DESC_F_WRITE);
@@ -361,8 +371,10 @@ impl Net {
 
     fn reclaim_tx(&mut self) {
         while let Some((i, _)) = self.next_used(TX) {
-            if i < BUFS {
+            if i < BUFS && self.tx_busy[i] {
                 self.tx_busy[i] = false;
+                self.tx_free[self.tx_nfree] = i as u16;
+                self.tx_nfree += 1;
             }
         }
     }
@@ -402,10 +414,10 @@ impl Net {
     }
 
     fn tx_room(&mut self) -> bool {
-        if self.tx_busy.iter().all(|&b| b) {
+        if self.tx_nfree == 0 {
             self.reclaim_tx();
         }
-        self.tx_busy.iter().any(|&b| !b)
+        self.tx_nfree > 0
     }
 
     /// Queued frames into the buffers that came free.
@@ -426,10 +438,12 @@ impl Net {
     }
 
     fn put_tx(&mut self, frame: &[u8]) {
-        let Some(i) = self.tx_busy.iter().position(|b| !b) else {
+        if self.tx_nfree == 0 {
             self.tx_dropped += 1;
             return;
-        };
+        }
+        self.tx_nfree -= 1;
+        let i = self.tx_free[self.tx_nfree] as usize;
         let off = Self::buf_off(TX, i);
         unsafe {
             core::ptr::write_bytes(self.mem::<u8>(off), 0, HDR);

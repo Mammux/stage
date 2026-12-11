@@ -39,6 +39,12 @@ pub struct Hart {
     /// Most recently woken actor (packed id, or EMPTY). Owner only; not stealable.
     lifo: AtomicU64,
     lifo_streak: AtomicU32,
+    /// Actors whose domain has this hart as its home, in order. Never
+    /// stolen; other harts push here and wake this one.
+    pub pinned: Mutex<VecDeque<u64>>,
+    /// Alternates between the pinned queue and the run queue first, so
+    /// neither starves the other.
+    turn: AtomicBool,
     pub idle: AtomicBool,
     /// Per-hart event counter for trace sequence numbers.
     seq: AtomicU64,
@@ -86,6 +92,10 @@ impl Hart {
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15 ^ (id as u64 + 1)),
             delivered: AtomicU64::new(0),
             steals: AtomicU64::new(0),
+            // Room for every actor that could be pinned here, so that a
+            // wake-up from an interrupt never allocates.
+            pinned: Mutex::new(VecDeque::with_capacity(256)),
+            turn: AtomicBool::new(false),
             timers: Mutex::new(TimerQueue::new()),
             ticks: AtomicU64::new(0),
             in_trap: AtomicBool::new(false),
@@ -177,7 +187,22 @@ pub enum Place {
 /// only when the FIFO part holds work, i.e. more than the one actor this
 /// hart will run next; otherwise a ping-pong pair would bounce between
 /// harts on every message.
-pub fn enqueue(hart: &Hart, id: ActorId, place: Place) {
+///
+/// An actor with a home hart goes to that hart's pinned queue instead,
+/// and an idle home hart gets an IPI.
+pub fn enqueue(hart: &Hart, id: ActorId, place: Place, home: Option<usize>) {
+    if let Some(h) = home.and_then(|h| harts().get(h)) {
+        h.pinned.lock().push_back(id.pack());
+        if h.id != hart.id {
+            // Pairs with the fence in `idle`: either we see its flag, or it
+            // sees our push.
+            fence(SeqCst);
+            if h.idle.load(Relaxed) && h.idle.swap(false, AcqRel) {
+                crate::sbi::send_ipi(1 << h.id);
+            }
+        }
+        return;
+    }
     let displaced = match place {
         Place::Next => hart.lifo.swap(id.pack(), Relaxed),
         Place::Back => id.pack(),
@@ -251,9 +276,12 @@ fn take_lifo(hart: &Hart) -> Option<ActorId> {
 }
 
 fn next(hart: &Hart) -> Option<ActorId> {
+    let pinned = || hart.pinned.lock().pop_front().map(ActorId::unpack);
+    let local = || hart.runq.pop().map(ActorId::unpack).or_else(|| hart.overflow.lock().pop_front().map(ActorId::unpack));
+    let turn = !hart.turn.load(Relaxed);
+    hart.turn.store(turn, Relaxed);
     take_lifo(hart)
-        .or_else(|| hart.runq.pop().map(ActorId::unpack))
-        .or_else(|| hart.overflow.lock().pop_front().map(ActorId::unpack))
+        .or_else(|| if turn { pinned().or_else(local) } else { local().or_else(pinned) })
         .or_else(|| steal(hart))
 }
 
@@ -308,7 +336,7 @@ fn run_actor(hart: &Hart, id: ActorId) {
     if a.has_work()
         && a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok()
     {
-        enqueue(hart, id, Place::Back);
+        enqueue(hart, id, Place::Back, a.domain.as_ref().and_then(|d| d.home()));
     }
 }
 
