@@ -20,7 +20,11 @@
 //! of 4 KiB (a longer one gets 431). A response is copied into transmit
 //! chunks while the connection has under 16 KiB unacknowledged and chunks
 //! are free; it resumes when the stack reports bytes acknowledged (`SENT`)
-//! or gives chunks back. A second request that comes before the response
+//! or gives chunks back. Step 6: the stack also holds the file cache
+//! read-only (`#cache`), so a body of 4 KiB or more goes as one
+//! `WRITE_REF` that points into it: the header is the only part copied,
+//! and the connection takes its next request once the peer has
+//! acknowledged the whole response. A second request that comes before the response
 //! is finished waits in the scratch buffer (no pipelining).
 #![no_std]
 #![no_main]
@@ -62,6 +66,14 @@ const KEEP: u8 = 1;
 const HEAD: u8 = 2;
 const HDR_SENT: u8 = 4;
 const WAITING: u8 = 8;
+/// The body went as a file-cache reference; the response is finished once
+/// the peer has acknowledged everything.
+const REF: u8 = 16;
+
+/// File bodies at least this long go by reference (`WRITE_REF`) once the
+/// stack has the file cache; shorter ones are copied into the response's
+/// chunk with the header.
+const REF_MIN: u32 = 4096;
 
 /// What a response sends after its header.
 const INLINE: u16 = 0xffff;
@@ -110,6 +122,8 @@ struct Httpd {
     cache_buf: CapSlot,
     base: usize,
     cache: usize,
+    /// The stack has a read-only copy of the file cache (`#cache`).
+    cache_shared: bool,
     ready: bool,
     more_pending: bool,
     files: [File; FILES],
@@ -152,6 +166,11 @@ struct Httpd {
     pushes: u64,
     events_out: u64,
     events_dropped: u64,
+    /// File bodies sent by reference, and their bytes; bytes copied into
+    /// transmit chunks.
+    ref_bodies: u64,
+    ref_bytes: u64,
+    copied_bytes: u64,
 }
 
 static mut H: Httpd = Httpd {
@@ -165,6 +184,7 @@ static mut H: Httpd = Httpd {
     cache_buf: NO_CAP,
     base: 0,
     cache: 0,
+    cache_shared: false,
     ready: false,
     more_pending: false,
     files: [File { name: [0; 16], name_len: 0, off: 0, len: 0 }; FILES],
@@ -198,6 +218,9 @@ static mut H: Httpd = Httpd {
     pushes: 0,
     events_out: 0,
     events_dropped: 0,
+    ref_bodies: 0,
+    ref_bytes: 0,
+    copied_bytes: 0,
 };
 static mut CONN: [Conn; CONNS] = [NO_CONN; CONNS];
 static mut SCRATCH_BUF: [[u8; SCRATCH_SIZE]; SCRATCH] = [[0; SCRATCH_SIZE]; SCRATCH];
@@ -283,6 +306,17 @@ async fn setup() -> Result<usize, Error> {
     let d = call(h().stack, &m).await?;
     h().wake = rt::keep(d.caps[0])?;
     let n = load_files().await.unwrap_or(0);
+    if n > 0 {
+        // Step 6: the stack gets the file cache read-only, so large
+        // bodies go by reference instead of through the transmit arena.
+        let mut m = Message::with(tag!("share"), [0]);
+        m.caps[0] = h().cache_buf;
+        let d = call(h().memory, &m).await?;
+        h().cache_buf = rt::keep(d.caps[0])?;
+        let mut m = Message::new(tag!("cache"));
+        m.caps[0] = d.caps[1];
+        h().cache_shared = call(h().wake, &m).await.is_ok();
+    }
     println!("httpd: serving {} file(s) on port {} through a socket ring", n, PORT);
     Ok(n)
 }
@@ -774,6 +808,11 @@ fn inline_body(status: u16, out: &mut Out) {
         s.responses[0], s.responses[1], s.responses[2], s.responses[3], s.responses[4]
     );
     let _ = writeln!(out, "bytes sent: {}", s.bytes_out);
+    let _ = writeln!(
+        out,
+        "file bodies: {} by reference ({} bytes), {} bytes copied into transmit chunks",
+        s.ref_bodies, s.ref_bytes, s.copied_bytes
+    );
     let _ = writeln!(out, "ring: {} transmit chunk(s) free of {}, {} handler run(s)", s.tx_nfree, TX_CHUNKS, s.batches);
     let _ = writeln!(
         out,
@@ -802,6 +841,17 @@ fn pump(i: usize) {
     loop {
         let c = conn(i);
         if c.state != SEND {
+            return;
+        }
+        if c.flags & REF != 0 {
+            // Nothing more may go to the stack until the reference is
+            // acknowledged.
+            if c.unacked > 0 {
+                return;
+            }
+            c.flags &= !(REF | HDR_SENT);
+            c.state = READ;
+            next_request(i);
             return;
         }
         if c.unacked + CHUNK as u32 > SENDBUF {
@@ -860,6 +910,34 @@ fn pump(i: usize) {
                 count(200);
             }
             done = head;
+            let rest = f.len - c.off;
+            if !head && h().cache_shared && rest >= REF_MIN {
+                // The header (if any) from a chunk, the body by reference.
+                let hlen = out.len as u32;
+                if hlen > 0 {
+                    let ok = submit(Entry { op: sq::WRITE, gen: c.gen, conn: i as u32, chunk, len: hlen, ..Default::default() });
+                    debug_assert!(ok);
+                } else {
+                    let s = h();
+                    s.tx_free[s.tx_nfree as usize] = chunk as u16;
+                    s.tx_nfree += 1;
+                }
+                let ok = submit(Entry { op: sq::WRITE_REF, gen: c.gen, conn: i as u32, len: rest, a: (f.off + c.off) as u64, ..Default::default() });
+                debug_assert!(ok);
+                c.unacked += hlen + rest;
+                c.off = f.len;
+                let s = h();
+                s.bytes_out += (hlen + rest) as u64;
+                s.ref_bodies += 1;
+                s.ref_bytes += rest as u64;
+                if c.flags & KEEP != 0 {
+                    c.flags |= REF;
+                } else {
+                    c.flags &= !HDR_SENT;
+                    close(i);
+                }
+                return;
+            }
             if !head {
                 let n = (f.len - c.off).min((CHUNK - out.len) as u32) as usize;
                 // SAFETY: inside the file cache.
@@ -867,6 +945,7 @@ fn pump(i: usize) {
                 out.buf[out.len..out.len + n].copy_from_slice(src);
                 out.len += n;
                 c.off += n as u32;
+                h().copied_bytes += n as u64;
                 done = c.off == f.len;
             }
         }

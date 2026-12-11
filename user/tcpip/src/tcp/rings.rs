@@ -9,8 +9,10 @@
 //!
 //! From then on the ring replaces messages for that port's connections:
 //! `ACCEPTED`, `DATA`, `SENT` and `CLOSED` go into the completion queue
-//! (receive chunks are the stack's to hand out), and `WRITE`, `CONSUMED`
-//! and `CLOSE` come from the submission queue. A full completion queue is
+//! (receive chunks are the stack's to hand out), and `WRITE`,
+//! `WRITE_SHARED`, `WRITE_REF`, `CONSUMED` and `CLOSE` come from the
+//! submission queue. `WRITE_REF` points into the server's file cache,
+//! which it gives the stack read-only with `#cache` (step 6). A full completion queue is
 //! the ring's version of no listener credit: what cannot be completed
 //! waits in the connection's receive queue or the pending list, as for a
 //! message listener, and `#closed` events wait in a list of their own. A
@@ -63,6 +65,14 @@ pub struct RingState {
     shared: u32,
     shared_from: (u32, u32),
     pub shared_writes: u64,
+    /// The server's file cache (`#cache`): capability, address, bytes.
+    cache_buf: CapSlot,
+    cache: usize,
+    cache_len: usize,
+    pub ref_writes: u64,
+    /// Bytes sent by reference, and bytes copied out of transmit chunks.
+    pub ref_bytes: u64,
+    pub tx_bytes: u64,
     // Counters.
     pub submissions: u64,
     pub completions: u64,
@@ -88,6 +98,12 @@ const EMPTY: RingState = RingState {
     shared: 0,
     shared_from: (0, 0),
     shared_writes: 0,
+    cache_buf: NO_CAP,
+    cache: 0,
+    cache_len: 0,
+    ref_writes: 0,
+    ref_bytes: 0,
+    tx_bytes: 0,
     submissions: 0,
     completions: 0,
     wakes_sent: 0,
@@ -102,6 +118,11 @@ pub fn rings() -> &'static mut [RingState; MAX_RINGS] {
 }
 fn closed_list(r: usize) -> &'static mut [(u32, u16); MAX_CONNS] {
     unsafe { &mut (*core::ptr::addr_of_mut!(CLOSED))[r] }
+}
+
+/// Where ring `r`'s file cache is mapped.
+pub(super) fn cache_at(r: usize) -> usize {
+    rings()[r].cache
 }
 
 fn ring(r: usize) -> Ring {
@@ -125,7 +146,7 @@ impl Stack {
         }
         let r = rings().iter().position(|s| !s.used).ok_or(Error::Full)?;
         let l = self.tcp.listeners.iter().position(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
-        let wake = rt::mint(self.me, RING_BADGE | r as u64, rights::SEND)?;
+        let wake = rt::mint(self.me, RING_BADGE | r as u64, rights::SEND | rights::GRANT)?;
         let s = &mut rings()[r];
         *s = EMPTY;
         s.used = true;
@@ -141,6 +162,20 @@ impl Stack {
         // Take whatever was submitted before we were ready.
         self.ring_poll(r);
         Ok(wake)
+    }
+
+    /// `#cache` through ring `r`'s wake capability, with caps [a
+    /// read-only buffer]: the file cache that `WRITE_REF` points into.
+    /// Given once.
+    pub fn ring_cache(&mut self, r: usize, buf: CapSlot, addr: u64, pages: u32) -> Result<(), Error> {
+        let s = &mut rings()[r];
+        if !s.used || s.cache_buf != NO_CAP || addr == 0 || pages == 0 {
+            return Err(Error::BadAddr);
+        }
+        s.cache_buf = rt::keep(buf)?;
+        s.cache = addr as usize;
+        s.cache_len = pages as usize * sockring::PAGE;
+        Ok(())
     }
 
     /// The server of the ring for `port` is gone: reset every connection
@@ -162,8 +197,11 @@ impl Stack {
         }
         let s = &mut rings()[r];
         let shared = core::mem::replace(&mut s.shared, 0);
-        let (buf, worker) = (s.buf, s.worker);
+        let (buf, worker, cache) = (s.buf, s.worker, s.cache_buf);
         *s = EMPTY;
+        if cache != NO_CAP {
+            let _ = rt::drop_cap(cache);
+        }
         if shared != 0 {
             self.shared_release(shared);
         }
@@ -356,6 +394,7 @@ impl Stack {
                 let n = e.len as usize;
                 // SAFETY: in the mapped ring, checked above.
                 unsafe { core::ptr::copy_nonoverlapping(ring(r).tx(e.chunk), buf.as_mut_ptr(), n) };
+                rings()[r].tx_bytes += n as u64;
                 if self.tcp_write(i, &buf[..n]).is_err() {
                     // More than the server may have outstanding: it broke
                     // the rules, so the connection goes.
@@ -394,6 +433,20 @@ impl Stack {
                 rings()[r].shared_writes += 1;
                 let c = rings()[r].shared;
                 if self.tcp_write_shared(i, c).is_err() {
+                    rings()[r].bad += 1;
+                    self.abort(i);
+                }
+            }
+            sq::WRITE_REF => {
+                let s = &rings()[r];
+                if s.cache == 0 || e.len == 0 || e.a > s.cache_len as u64 || e.len as u64 > s.cache_len as u64 - e.a {
+                    rings()[r].bad += 1;
+                    return;
+                }
+                let Some(i) = self.ring_conn(r, &e) else { return };
+                rings()[r].ref_writes += 1;
+                rings()[r].ref_bytes += e.len as u64;
+                if self.tcp_write_ref(i, r, e.a as u32, e.len).is_err() {
                     rings()[r].bad += 1;
                     self.abort(i);
                 }
@@ -459,6 +512,15 @@ impl Stack {
         rings().iter().filter(|s| s.used).fold((0, 0, 0, 0, 0), |a, s| {
             (a.0 + 1, a.1 + s.submissions, a.2 + s.completions, a.3 + s.wakes_sent, a.4 + s.rx_refs.iter().filter(|&&n| n > 0).count() as u64)
         })
+    }
+}
+
+impl Stack {
+    /// Writes by reference, their bytes, and bytes copied out of transmit
+    /// chunks, over every ring this shard has had since the last restart
+    /// of a ring's server.
+    pub fn ref_stats(&self) -> (u64, u64, u64) {
+        rings().iter().fold((0, 0, 0), |a, s| (a.0 + s.ref_writes, a.1 + s.ref_bytes, a.2 + s.tx_bytes))
     }
 }
 

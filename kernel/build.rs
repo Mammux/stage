@@ -63,6 +63,10 @@ fn main() {
     let mut www: Vec<(String, Vec<u8>)> = fs::read_dir(dir.join("../www"))
         .map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| (format!("www/{}", e.file_name().to_string_lossy()), fs::read(e.path()).unwrap())).collect())
         .unwrap_or_default();
+    // Web server step 6: a 1 MiB file to serve by reference, made here so
+    // the repository need not hold it (xtask's raw-large test builds the
+    // same bytes to check against).
+    www.push(("www/large.txt".into(), large_file()));
     www.sort();
     for (name, _) in &www {
         assert!(name.len() <= 16, "{name}: disk file names have at most 16 bytes");
@@ -138,4 +142,9 @@ fn flatten(elf: &[u8]) -> Vec<u8> {
     }
     assert_eq!(&img[..8], b"STAGEIMG", "user image does not start with its header");
     img
+}
+
+/// `www/large.txt`: 16,384 lines of 64 bytes, each its line number.
+fn large_file() -> Vec<u8> {
+    (0..16384).flat_map(|k| format!("{k:063}\n").into_bytes()).collect()
 }

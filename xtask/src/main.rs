@@ -284,6 +284,62 @@ fn load_raw(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     out
 }
 
+/// `www/large.txt` as kernel/build.rs makes it: 16,384 lines of 64 bytes.
+fn large_file() -> Vec<u8> {
+    (0..16384).flat_map(|k| format!("{k:063}\n").into_bytes()).collect()
+}
+
+/// Zero-copy files (design step 6): 500 raw-frame connections each fetch
+/// the 1 MiB `large.txt`, every byte checked. Then 100 more while the
+/// stack drops every 200th data segment it sends, so that retransmissions
+/// read the file cache again.
+fn load_large(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let sock = raw_test_socket(port);
+    let mut out = String::from("\n");
+    for (conns, first, loss) in [(500, 0, false), (100, 500, true)] {
+        if loss {
+            type_in(b"netloss 200\r");
+            std::thread::sleep(Duration::from_millis(500));
+            out.push_str("host: now with every 200th segment lost\n");
+        }
+        let mut spec = raw::Spec::http(sock.clone(), conns, 1, "/large.txt", Some(large_file()));
+        spec.first = first;
+        spec.stall = Duration::from_secs(30);
+        spec.deadline = Duration::from_secs(300);
+        let t = std::time::Instant::now();
+        let r = raw::run(&spec, &mut || {});
+        // The run's own clock starts after the barrier, which a
+        // one-request run never passes; time the whole run instead (it
+        // ends with 0.5 s of waiting for the guest to fall quiet).
+        let secs = t.elapsed().as_secs_f64() - 0.5;
+        out.push_str(&r.lines());
+        out.push_str(&format!("host: large file: {} MiB in {:.1} s, {:.0} MiB/s\n", r.answered, secs, r.answered as f64 / secs.max(1e-3)));
+    }
+    type_in(b"netloss 0\r");
+    out
+}
+
+/// Every large body went by reference: 600 writes by reference of 1 MiB,
+/// only headers copied from transmit chunks, and some retransmissions.
+fn check_large(out: &str) -> Result<String, String> {
+    check_mem(out)?;
+    let line = out.lines().rev().find(|l| l.contains("write(s) by file-cache reference")).ok_or("no netstat line about references")?;
+    let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect();
+    let [writes, bytes, copied] = nums[..] else { return Err(format!("cannot read {line:?}")) };
+    if writes < 600 || bytes < 600 * (1 << 20) || copied > 600 * 1024 {
+        return Err(format!("expected 600 writes by reference of 1 MiB and only headers copied: {line:?}"));
+    }
+    let resent = out
+        .lines()
+        .rev()
+        .find_map(|l| l.split(" retransmission(s)").next().filter(|_| l.contains(" retransmission(s)"))?.rsplit(' ').next()?.parse::<u64>().ok())
+        .unwrap_or(0);
+    if resent == 0 {
+        return Err("no retransmissions, so none read the file cache".into());
+    }
+    Ok(format!("large: {writes} write(s) by reference, {bytes} bytes; {copied} bytes copied from transmit chunks; {resent} retransmission(s)"))
+}
+
 /// Idle connections (design step 4): 10,000 subscribe to `/events`
 /// through raw frames and stay open for 60 s; then the shell's `push`
 /// sends one event, which must reach every one of them.
@@ -429,6 +485,15 @@ const TESTS: &[Test] = &[
         ready: "stage> ",
         check: Some(check_crash),
         net: Some(("mem\r", "mem:", load_crash)),
+    },
+    Test {
+        args: "demo=net load=raw-large",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 500 connection(s): 500 answered, 500 completed|host: load 100 connection(s): 100 answered, 100 completed|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_large),
+        net: Some(("mem\r", "mem:", load_large)),
     },
     Test {
         args: "demo=net load=raw-events",

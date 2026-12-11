@@ -54,6 +54,8 @@
 //!   chunks in use)`.
 //! - `#attach_ring(port)` with caps [ring buffer, server]: see
 //!   `tcp/rings.rs`.
+//! - `#cache` through a ring's wake capability, with caps [a read-only
+//!   buffer]: the server's file cache, for `WRITE_REF` (step 6).
 //! - `#lossy(n)`: for testing, throw away every `n`th TCP data segment
 //!   this stack sends (0 turns it off), so retransmission has work to do.
 #![no_std]
@@ -571,6 +573,12 @@ fn handle(_state: usize, d: &Delivery) {
         }
         return;
     }
+    if d.is_request() && d.tag == tag!("cache") && d.badge & tcp::rings::RING_BADGE == tcp::rings::RING_BADGE {
+        let r = (d.badge & 0xffff) as usize;
+        let res = if r < tcp::rings::MAX_RINGS { s.ring_cache(r, d.caps[0], d.cap_addr[0], d.cap_pages[0]) } else { Err(Error::BadCap) };
+        answer(d.reply, res);
+        return;
+    }
     if d.is_request() && d.badge & tcp::CONN_BADGE != 0 && [tag!("write"), tag!("read"), tag!("close")].contains(&d.tag) {
         let Some(i) = Stack::conn_of(d.badge) else {
             if d.reply != NO_CAP {
@@ -697,6 +705,10 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("ringstats") => {
             let (n, sub, comp, wakes, rx) = s.ring_stats();
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringstats"), [n, sub, comp, wakes, rx]));
+        }
+        t if t == tag!("refstats") => {
+            let (n, bytes, copied) = s.ref_stats();
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("refstats"), [n, bytes, copied]));
         }
         _ => {}
     }

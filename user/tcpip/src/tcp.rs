@@ -158,7 +158,11 @@ pub struct Tcb {
 /// chunks may come a shared chunk (`write_shared`): its index + 1 in the
 /// low 16 bits of `shared` and how much of it is consumed in the high
 /// 16 (0 = none). Its bytes count in `len`. A shared chunk is linked into
-/// no list; its `next` field counts the queues that hold it.
+/// no list; its `next` field counts the queues that hold it. After the
+/// chunks may come a reference into a socket ring's file cache
+/// (`write_ref`): the ring + 1 (0 = none), the offset in the cache and
+/// the bytes still queued, which count in `len` too. Nothing may be
+/// queued behind a reference.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Q {
@@ -167,6 +171,9 @@ pub struct Q {
     off: u32,
     len: u32,
     shared: u32,
+    rref: u32,
+    roff: u32,
+    rlen: u32,
 }
 
 impl Q {
@@ -487,7 +494,10 @@ impl Stack {
                 off -= slen;
             }
         }
-        let mut ch = q.head;
+        // Bytes in the chunks; what lies beyond them is the reference.
+        let cb = q.len as usize - slen - q.rlen as usize;
+        let rskip = off.saturating_sub(cb);
+        let mut ch = if off < cb { q.head } else { 0 };
         let mut skip = off + q.off as usize;
         while ch != 0 && done < out.len() {
             let k = chunk(ch);
@@ -501,6 +511,14 @@ impl Stack {
                 skip = 0;
             }
             ch = k.next;
+        }
+        if done < out.len() && q.rref != 0 && rskip < q.rlen as usize {
+            let n = (q.rlen as usize - rskip).min(out.len() - done);
+            let from = rings::cache_at(q.rref as usize - 1) + q.roff as usize + rskip;
+            // SAFETY: checked against the cache when the reference was
+            // queued; the ring keeps the cache mapped while any connection
+            // of it lives.
+            unsafe { core::ptr::copy_nonoverlapping(from as *const u8, out[done..].as_mut_ptr(), n) };
         }
     }
 
@@ -519,6 +537,11 @@ impl Stack {
                 q.shared += (k as u32) << 16;
             }
         }
+        // The chunks first, then the reference behind them.
+        let rl = q.rlen;
+        let to_ref = n.saturating_sub(q.len as usize - rl as usize);
+        n -= to_ref;
+        q.len -= rl;
         while n > 0 && q.head != 0 {
             let h = q.head;
             let avail = chunk(h).len as usize - q.off as usize;
@@ -540,6 +563,16 @@ impl Stack {
                 }
             }
         }
+        q.len += rl;
+        if to_ref > 0 {
+            q.roff += to_ref as u32;
+            q.rlen -= to_ref as u32;
+            q.len -= to_ref as u32;
+            if q.rlen == 0 {
+                q.rref = 0;
+                q.roff = 0;
+            }
+        }
     }
 
     fn q_clear(&mut self, q: &mut Q) {
@@ -553,7 +586,7 @@ impl Stack {
             self.chunk_free(ch);
             ch = next;
         }
-        *q = Q { head: 0, tail: 0, off: 0, len: 0, shared: 0 };
+        *q = Q { head: 0, tail: 0, off: 0, len: 0, shared: 0, rref: 0, roff: 0, rlen: 0 };
     }
 
     /// A chunk holding `data` for `write_shared`, held once (by the
@@ -600,7 +633,31 @@ impl Stack {
         Ok(())
     }
 
+    /// Queue `len` bytes at `off` of ring `r`'s file cache on connection
+    /// `i` and send them; the bytes are read from the cache each time a
+    /// segment is built. One reference at a time, and nothing after it
+    /// until it is acknowledged.
+    pub fn tcp_write_ref(&mut self, i: usize, r: usize, off: u32, len: u32) -> Result<(), Error> {
+        let t = tcb(i);
+        if !matches!(t.state, State::Established | State::CloseWait) || t.want_fin {
+            return Err(Error::Dead);
+        }
+        if t.sq.rref != 0 || len == 0 {
+            return Err(Error::Full);
+        }
+        t.sq.rref = r as u32 + 1;
+        t.sq.roff = off;
+        t.sq.rlen = len;
+        t.sq.len += len;
+        self.output(i);
+        Ok(())
+    }
+
     fn enqueue(&mut self, i: usize, data: &[u8]) -> Result<(), Error> {
+        if tcb(i).sq.rref != 0 {
+            // Bytes cannot go behind a reference.
+            return Err(Error::Full);
+        }
         if tcb(i).sq.len as usize + data.len() > SENDBUF {
             return Err(Error::Full);
         }

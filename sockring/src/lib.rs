@@ -68,6 +68,12 @@ pub mod sq {
     /// bytes (`chunk` and `len` must match). The server keeps the chunk
     /// until the stack has passed the run's last entry.
     pub const WRITE_SHARED: u16 = 4;
+    /// Send `len` bytes from offset `a` of the server's file cache (a
+    /// read-only buffer it gave the stack with `#cache`): nothing is
+    /// copied into the transmit arena, and a retransmission reads the
+    /// cache again. Nothing more may be written to `conn` until the peer
+    /// has acknowledged these bytes (`SENT`).
+    pub const WRITE_REF: u16 = 5;
 }
 
 /// Completion operations (stack to server).

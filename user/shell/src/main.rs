@@ -383,6 +383,9 @@ async fn netstat() {
     let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };
     if x[0] > 0 {
         say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
+        if let Some((x, _)) = shard_sum(tag!("refstats")).await {
+            say!("netstat: {} write(s) by file-cache reference ({} bytes); {} bytes copied from transmit chunks", x[0], x[1], x[2]);
+        }
     }
 }
 

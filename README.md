@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 5 of 6 (2.5x not shown on a 4-core host) |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | all 6 steps built (2.5x not shown on a 4-core host) |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -893,6 +893,28 @@ and 3 have no failures at all, and no connection, receive chunk or send
 chunk is left over at the end. At `-smp 4`, `crash web` reset 475 of
 2,000 connections and `crash net` none; the driver restart shows as a
 1 s retransmission in the latency tail.
+
+**Step 6: zero-copy files.** Each `httpd` worker shares its file cache
+read-only with its shard (`#cache` through the ring's wake capability).
+A body of 4 KiB or more then goes as one `WRITE_REF` submission (socket
+ring op 5: offset and length in the cache) after the header's `WRITE`.
+The shard puts the reference at the end of the connection's send queue
+and reads the cache whenever it builds a segment, the first time or on a
+retransmission, so the body is never copied into the transmit arena or
+the stack's pool. Nothing may follow a reference until it is
+acknowledged; the worker waits for `SENT` before it takes the next
+request on that connection. `netstat` counts writes by reference and the
+bytes copied out of transmit chunks.
+
+The disk gets a generated 1 MiB `www/large.txt` (kernel/build.rs). The
+test `demo=net load=raw-large` has 500 raw-frame connections fetch it and
+checks every byte, then 100 more while the stack drops every 200th data
+segment it sends. It checks for 600 writes by reference (600 MiB), only
+78,000 bytes (the headers) copied from transmit chunks, and some
+retransmissions. 500 MiB took 7 to 8 s at `-smp 1` (61 to 72 MiB/s) and
+4 to 5 s at `-smp 4` (106 to 131 MiB/s). With bodies copied through
+transmit chunks as before, it took 10.9 s (46 MiB/s) and 5.8 to 6 s (83
+to 86 MiB/s).
 
 ## Disk and file system (milestone 7)
 
