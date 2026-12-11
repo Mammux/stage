@@ -249,8 +249,10 @@ fn ssh_client() -> String {
 fn ssh_cmd(port: u16, extra: &[&str]) -> Command {
     let known = root().join("target/ssh/known_hosts");
     let mut c = Command::new(ssh_client());
-    c.args(["-F", "/dev/null", "-p", &port.to_string()])
-        .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", "GlobalKnownHostsFile=/dev/null"])
+    // The null device: no config file, no global known hosts.
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    c.args(["-F", null, "-p", &port.to_string()])
+        .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", &format!("GlobalKnownHostsFile={null}")])
         .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
         .args(extra);
     c
