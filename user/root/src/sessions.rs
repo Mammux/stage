@@ -82,7 +82,7 @@ fn seen(i: usize, text: &str) -> bool {
     t.out[..t.len].windows(text.len()).any(|w| w == text.as_bytes())
 }
 
-async fn sleep_ms(ms: u64) {
+pub async fn sleep_ms(ms: u64) {
     let ticks = ms * b().timebase / 1000;
     if let Ok(a) = ask(TIMER, &Message::with(tag!("after"), [ticks, tag!("woke"), 0, 0])) {
         a.await;

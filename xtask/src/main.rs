@@ -86,7 +86,10 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
         // guest's echo service on TCP and UDP port 7.
         .args(["-netdev"])
         .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7"))
-        .args(["-device", "virtio-net-device,netdev=net0"]);
+        .args(["-device", "virtio-net-device,netdev=net0"])
+        // SSH design, step 4: an entropy source (QEMU's own random
+        // generator behind a virtio-rng device).
+        .args(["-device", "virtio-rng-device"]);
     // STAGE_PCAP=file records the card's traffic for Wireshark or tcpdump.
     if let Ok(pcap) = env::var("STAGE_PCAP") {
         c.arg("-object").arg(format!("filter-dump,id=dump0,netdev=net0,file={pcap}"));
@@ -174,6 +177,26 @@ fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
 }
 
+/// The first bytes of the last `demo=entropy` boot, to compare the next
+/// one with.
+static ENTROPY_FIRST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn check_entropy(out: &str) -> Result<String, String> {
+    let first = out
+        .lines()
+        .find_map(|l| l.split("entropy: first bytes ").nth(1))
+        .map(|s| s.trim().to_string())
+        .ok_or("no first bytes printed")?;
+    let mut last = ENTROPY_FIRST.lock().unwrap();
+    let r = match last.as_deref() {
+        Some(prev) if prev == first => Err(format!("two boots began with the same bytes {first}")),
+        Some(prev) => Ok(format!("first bytes {first}, the boot before began {prev}")),
+        None => Ok(format!("first bytes {first}")),
+    };
+    *last = Some(first);
+    r
+}
+
 fn net_input() -> Vec<u8> {
     b"ping\rping 10.0.2.2\rnetstat\rexit\r".to_vec()
 }
@@ -214,6 +237,9 @@ const TESTS: &[Test] = &[
     // SSH design, step 1: two session shells with the user profile beside
     // the console shell, ended by exit and by killing their domains.
     Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
+    // SSH design, step 4: the entropy actor on virtio-rng; two boots must
+    // not start with the same bytes.
+    Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

@@ -30,7 +30,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
-| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | step 1 of 8 (session shells) |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1 and 4 of 8 (session shells, entropy) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -52,6 +52,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
 | sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
+| entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with fewer
 than 300 envelope nodes ever allocated, because pools recycle them.
@@ -863,3 +864,19 @@ Step 1, session shells:
 Lesson: a capability with GRANT is copied when sent, so the sender still
 holds one. Root drops its copies of a session's domain and terminal after
 wiring the shell, or the session's domain is never freed.
+
+Step 4, entropy:
+
+* **virtio-rng.** QEMU gets `-device virtio-rng-device`. The kernel finds it
+  (virtio device ID 4) and gives root its registers and line after the
+  disk's and the network card's. `user/rng` is the driver, in a domain of
+  its own: `#read(n)` (up to 256 bytes) answers `#random` with the bytes.
+* **The entropy actor.** `user/entropy`, also in a domain of its own, is the
+  driver's only client. It seeds a ChaCha20 key (the RustCrypto `chacha20`
+  crate, pinned) with 64 device bytes, and answers `#random(n)` (up to
+  2 KiB) by running ChaCha20 for 32 + n bytes: the first 32 replace the key,
+  so earlier output cannot be recovered from its memory later. It reseeds
+  with 32 device bytes every 1 MiB and every 60 s. Without a device it
+  never answers with bytes; there is no fallback to timer jitter.
+* **demo=entropy** draws 1 MiB and checks it, and `cargo xtask test` checks
+  that two boots begin with different bytes.

@@ -52,12 +52,14 @@ pub struct Services {
     pub blk: Option<(dtb::Region, actor::ActorId)>,
     /// The first virtio network device, the same way.
     pub net: Option<(dtb::Region, actor::ActorId)>,
+    /// The first virtio entropy device (SSH design, step 4), the same way.
+    pub rng: Option<(dtb::Region, actor::ActorId)>,
     /// The trace service (milestone 8).
     pub trace: Option<actor::ActorId>,
 }
 
 /// Find the first virtio-mmio slot with device `id` behind it (magic
-/// "virt"; 1 is a network card, 2 a block device). Empty slots report
+/// "virt"; 1 is a network card, 2 a block device, 4 an entropy source). Empty slots report
 /// device ID 0.
 fn find_virtio(info: &dtb::BootInfo, id: u32) -> Option<(dtb::Region, usize)> {
     info.virtio.iter().zip(info.virtio_irq.iter()).find_map(|(r, irq)| {
@@ -133,7 +135,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let timer_actor = actor::spawn(timer::behaviour());
     let demo = info.arg("demo").unwrap_or("all");
     // demo=shell runs the console driver in user mode instead.
-    let kernel_console = demo != "shell" && demo != "net";
+    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy");
     let mut console = None;
     let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
@@ -157,10 +159,15 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         kprintln!("virtio: network device @ {:#x}, irq {irq}", r.base);
         net = Some((r, actor::spawn(irq::line(irq))));
     }
+    let mut rng = None;
+    if let (Some(_), Some((r, irq))) = (info.plic, find_virtio(info, 4)) {
+        kprintln!("virtio: entropy device @ {:#x}, irq {irq}", r.base);
+        rng = Some((r, actor::spawn(irq::line(irq))));
+    }
     let tracer = actor::spawn(trace::behaviour());
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, trace: Some(tracer) });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, rng, trace: Some(tracer) });
 
     demos::start(hart, demo, info.timebase_hz);
 

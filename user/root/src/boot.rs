@@ -67,6 +67,7 @@ const BLK_LINE: CapSlot = CapSlot(11);
 const UART_VA: u64 = 0x1000_0000;
 const BLK_VA: u64 = 0x1000_0000;
 const NET_VA: u64 = 0x1000_0000;
+const RNG_VA: u64 = 0x1000_0000;
 
 /// The supervised children.
 const BLK: usize = 0;
@@ -93,6 +94,11 @@ pub struct Boot {
     /// (`demo=sessions`).
     pub shell: CapSlot,
     sessions: bool,
+    /// An entropy device (SSH design, step 4), the entropy actor on top of
+    /// it, and whether to test it after boot (`demo=entropy`).
+    rng: bool,
+    pub entropy: CapSlot,
+    entropy_test: bool,
 }
 
 static mut B: Boot = Boot {
@@ -109,6 +115,9 @@ static mut B: Boot = Boot {
     crash: None,
     shell: NO_CAP,
     sessions: false,
+    rng: false,
+    entropy: NO_CAP,
+    entropy_test: false,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
@@ -428,12 +437,40 @@ async fn boot() -> Result<(), &'static str> {
     if b().net {
         start_net().await.map_err(|_| "start the network")?;
     }
+    if b().rng {
+        start_entropy().await.map_err(|_| "start the entropy source")?;
+    }
     wire(console, shell, shell_dom)
 }
 
 fn net_slots() -> (CapSlot, CapSlot) {
     let first = if b().disk { 12 } else { 10 };
     (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The entropy device's registers and line come after the disk's and the
+/// network card's.
+fn rng_slots() -> (CapSlot, CapSlot) {
+    let first = 10 + 2 * b().disk as u32 + 2 * b().net as u32;
+    (CapSlot(first), CapSlot(first + 1))
+}
+
+/// The virtio-rng driver and the entropy actor on top of it (SSH design,
+/// step 4), each in a domain of its own. Nobody but the root actor holds
+/// the entropy actor yet; the SSH server will.
+async fn start_entropy() -> Result<(), Error> {
+    let (rng_dom, rng) = load_program("rng").await?;
+    let (_, entropy) = load_program("entropy").await?;
+    let mut m = Message::with(tag!("map_mmio"), [RNG_VA]);
+    m.caps = [rng_dom, rng_slots().0];
+    call(MEMORY, &m).await?;
+    grant(rng, tag!("start"), RNG_VA, [only(MEMORY, rights::SEND), only(rng_dom, rights::MAP | rights::GRANT)])?;
+    grant(rng, tag!("grant"), 0, [only(DMA, rights::GRANT), only(rng_slots().1, rights::SEND)])?;
+    call(rng, &Message::new(tag!("init"))).await?;
+    grant(entropy, tag!("start"), b().timebase, [client(rng, 13), only(TIMER, rights::SEND)])?;
+    call(entropy, &Message::new(tag!("init"))).await?;
+    b().entropy = entropy;
+    Ok(())
 }
 
 /// The network card's driver, the stack on top and the echo service on
@@ -520,6 +557,9 @@ async fn boot_task() {
     if b().sessions {
         crate::sessions::test().await;
     }
+    if b().entropy_test {
+        crate::entropy::test().await;
+    }
 }
 
 /// `#crash` from the shell: make the named child fault, and answer once
@@ -567,6 +607,8 @@ pub fn handle(d: &'static Delivery) {
         b.disk = d.data[2] & 1 != 0;
         b.net = d.data[2] & 2 != 0;
         b.sessions = d.data[2] & 4 != 0;
+        b.rng = d.data[2] & 8 != 0;
+        b.entropy_test = d.data[2] & 16 != 0;
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,
