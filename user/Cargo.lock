@@ -31,6 +31,7 @@ dependencies = [
 name = "stage-fs"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -49,9 +50,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-protocols"
+version = "0.1.0"
+dependencies = [
+ "stage-abi",
+]
+
+[[package]]
 name = "stage-root"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -66,6 +75,7 @@ dependencies = [
 name = "stage-shell"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 

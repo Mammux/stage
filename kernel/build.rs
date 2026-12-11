@@ -22,7 +22,7 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());

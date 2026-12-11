@@ -17,6 +17,7 @@
 //! Failures answer the shell with `#failed` and a reason as payload. One
 //! `#run` at a time; another while one is in progress fails with "busy".
 
+use protocols::fs::{Request as FsRequest, Response as FsResponse};
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
 use rt::println;
 
@@ -78,14 +79,20 @@ fn ask(r: &mut Run, target: CapSlot, m: &Message, payload: &[u8], next: Phase) {
 }
 
 fn read_next(r: &mut Run, fs: CapSlot) {
-    ask(r, fs, &Message::with(tag!("read"), [r.index, r.offset]), &[], Phase::Read);
+    ask_fs(r, fs, FsRequest::Read { file: r.index, offset: r.offset }, Phase::Read);
+}
+
+fn ask_fs(r: &mut Run, fs: CapSlot, request: FsRequest<'_>, next: Phase) {
+    let wire = request.encode();
+    ask(r, fs, &wire.message, wire.payload, next);
 }
 
 pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, fs: CapSlot) {
     let r = unsafe { &mut *core::ptr::addr_of_mut!(R) };
     match d.tag {
         t if t == tag!("ls") => {
-            if rt::send(fs, d.reply, &Message::new(tag!("list"))).is_err() {
+            let request = FsRequest::List.encode();
+            if rt::send_buf(fs, d.reply, &request.message, request.payload).is_err() {
                 let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the file system is restarting");
             }
             return;
@@ -122,7 +129,7 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             r.domain = NO_CAP;
             println!("root: run {}: reading it from disk", name(r));
             let (name, len) = (r.name, r.name_len);
-            ask(r, fs, &Message::new(tag!("open")), &name[..len], Phase::Open);
+            ask_fs(r, fs, FsRequest::Open { name: &name[..len] }, Phase::Open);
             return;
         }
         _ => {}
@@ -135,39 +142,41 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
         // (direction 11: its supervisor restarts it; try again).
         return fail(r, "a service died with the request");
     }
-    if d.tag == tag!("error") {
-        let why = match r.phase {
-            Phase::Open => "no such file",
-            Phase::Read => "disk read failed",
-            _ => "a service returned #error",
+    if matches!(r.phase, Phase::Open | Phase::Read) {
+        let response = match FsResponse::decode(d) {
+            Ok(response) => response,
+            Err(_) => return fail(r, "unexpected file system response"),
         };
-        return fail(r, why);
-    }
-    match (r.phase, d.tag) {
-        (Phase::Open, t) if t == tag!("file") => {
-            (r.index, r.size, r.offset) = (d.data[0], d.data[1], 0);
-            if r.size > BUF_LEN {
-                return fail(r, "too big");
-            }
-            if r.size == 0 {
-                return fail(r, "empty file");
-            }
-            read_next(r, fs);
-        }
-        (Phase::Read, t) if t == tag!("done") => {
-            let data = unsafe { d.payload() };
-            if d.data[0] != 0 || data.is_empty() {
-                return fail(r, "disk read failed");
-            }
-            let n = (data.len() as u64).min(r.size - r.offset) as usize;
-            let buf = unsafe { core::slice::from_raw_parts_mut((BUF_VA + r.offset) as *mut u8, n) };
-            buf.copy_from_slice(&data[..n]);
-            r.offset += n as u64;
-            if r.offset < r.size {
+        match (r.phase, response) {
+            (Phase::Open, FsResponse::File { index, size }) => {
+                (r.index, r.size, r.offset) = (index, size, 0);
+                if r.size > BUF_LEN {
+                    return fail(r, "too big");
+                }
+                if r.size == 0 {
+                    return fail(r, "empty file");
+                }
                 return read_next(r, fs);
             }
-            ask(r, spawn, &Message::new(tag!("domain")), &[], Phase::Domain);
+            (Phase::Open, FsResponse::Error(_)) => return fail(r, "no such file"),
+            (Phase::Read, FsResponse::Done { status, data, .. }) => {
+                if status != 0 || data.is_empty() {
+                    return fail(r, "disk read failed");
+                }
+                let n = (data.len() as u64).min(r.size - r.offset) as usize;
+                let buf = unsafe { core::slice::from_raw_parts_mut((BUF_VA + r.offset) as *mut u8, n) };
+                buf.copy_from_slice(&data[..n]);
+                r.offset += n as u64;
+                if r.offset < r.size {
+                    return read_next(r, fs);
+                }
+                return ask(r, spawn, &Message::new(tag!("domain")), &[], Phase::Domain);
+            }
+            (Phase::Read, FsResponse::Error(_)) => return fail(r, "disk read failed"),
+            _ => return fail(r, "unexpected file system response"),
         }
+    }
+    match (r.phase, d.tag) {
         (Phase::Domain, t) if t == tag!("domain") => {
             let Ok(dom) = rt::keep(d.caps[0]) else {
                 return fail(r, "keep domain");

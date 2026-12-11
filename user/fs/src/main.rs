@@ -26,6 +26,8 @@
 #![no_std]
 #![no_main]
 
+use protocols::fs as fs_protocol;
+use protocols::fs::{FsError, Incoming, Request, Response};
 use rt::abi::{tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, Executor};
 
@@ -139,7 +141,59 @@ fn name(e: &ArchiveEntry) -> &[u8] {
 }
 
 fn error(reply: CapSlot, e: Error) {
-    let _ = rt::send(reply, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+    respond(reply, Response::Error(FsError::from_code(e.code())));
+}
+
+fn respond(reply: CapSlot, response: Response<'_>) {
+    let wire = response.encode();
+    let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
+}
+
+fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
+    match incoming.request {
+        Request::Open { name: want } => match fs.files[..fs.count].iter().position(|e| name(e) == want) {
+            Some(i) => respond(incoming.reply, Response::File { index: i as u64, size: fs.files[i].len }),
+            None => error(incoming.reply, Error::BadCap),
+        },
+        Request::Read { file, offset } => {
+            let i = file as usize;
+            let Some(e) = fs.files[..fs.count].get(i) else {
+                return error(incoming.reply, Error::BadCap);
+            };
+            if offset % SECTOR != 0 || offset >= e.len {
+                return error(incoming.reply, Error::BadAddr);
+            }
+            let sectors = (e.len - offset).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
+            let sector = (e.offset + offset) / SECTOR;
+            let m = Message::with(tag!("read"), [sector, sectors]);
+            // The caller's continuation goes along: the driver answers it
+            // directly. While we find a restarted driver, reads wait.
+            let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, incoming.reply, &m) };
+            match sent {
+                Ok(_) => {}
+                Err(Error::Dead) => match (fs.pending.iter().position(|p| p.0 == NO_CAP), rt::keep(incoming.reply)) {
+                    (Some(p), Ok(k)) => {
+                        fs.pending[p] = (k, sector, sectors);
+                        if !fs.reconnecting {
+                            fs.reconnecting = true;
+                            if let Err(f) = fs.exec.spawn(reconnect()) {
+                                drop(f);
+                                fs.reconnecting = false;
+                            }
+                        }
+                    }
+                    (_, Ok(k)) => error(k, Error::Full),
+                    _ => {}
+                },
+                Err(e) => error(incoming.reply, e),
+            }
+        }
+        Request::List => {
+            let mut out = [0u8; PAYLOAD_MAX];
+            let n = listing(fs, &mut out);
+            respond(incoming.reply, Response::Files { count: fs.count as u64, listing: &out[..n] });
+        }
+    }
 }
 
 /// Parse the directory sectors; returns the number of files.
@@ -196,6 +250,21 @@ fn fs(_state: usize, d: &'static Delivery) {
     if fs.exec.deliver(d) {
         return;
     }
+    if fs_protocol::is_request_tag(d.tag) {
+        match fs_protocol::decode_request(d) {
+            Ok(Some(incoming)) => {
+                handle_request(fs, incoming);
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if d.is_request() {
+                    error(d.reply, Error::BadAddr);
+                }
+                return;
+            }
+        }
+    }
     match d.tag {
         t if t == tag!("start") && fs.names == NO_CAP => {
             fs.names = rt::keep(d.caps[0]).expect("name server cap");
@@ -205,54 +274,6 @@ fn fs(_state: usize, d: &'static Delivery) {
         t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
             rt::println!("fs: crashing on request");
             rt::crash();
-        }
-        t if t == tag!("open") => {
-            let want = unsafe { d.payload() };
-            match fs.files[..fs.count].iter().position(|e| name(e) == want) {
-                Some(i) => {
-                    let m = Message::with(tag!("file"), [i as u64, fs.files[i].len]);
-                    let _ = rt::send(d.reply, NO_CAP, &m);
-                }
-                None => error(d.reply, Error::BadCap),
-            }
-        }
-        t if t == tag!("read") => {
-            let (i, off) = (d.data[0] as usize, d.data[1]);
-            let Some(e) = fs.files[..fs.count].get(i) else {
-                return error(d.reply, Error::BadCap);
-            };
-            if off % SECTOR != 0 || off >= e.len {
-                return error(d.reply, Error::BadAddr);
-            }
-            let sectors = (e.len - off).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
-            let sector = (e.offset + off) / SECTOR;
-            let m = Message::with(tag!("read"), [sector, sectors]);
-            // The caller's continuation goes along: the driver answers it.
-            // While we look for a restarted driver, reads wait.
-            let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, d.reply, &m) };
-            match sent {
-                Ok(_) => {}
-                Err(Error::Dead) => match (fs.pending.iter().position(|p| p.0 == NO_CAP), rt::keep(d.reply)) {
-                    (Some(p), Ok(k)) => {
-                        fs.pending[p] = (k, sector, sectors);
-                        if !fs.reconnecting {
-                            fs.reconnecting = true;
-                            if let Err(f) = fs.exec.spawn(reconnect()) {
-                                drop(f);
-                                fs.reconnecting = false;
-                            }
-                        }
-                    }
-                    (_, Ok(k)) => error(k, Error::Full),
-                    _ => {}
-                },
-                Err(e) => error(d.reply, e),
-            }
-        }
-        t if t == tag!("list") => {
-            let mut out = [0u8; PAYLOAD_MAX];
-            let n = listing(fs, &mut out);
-            let _ = rt::send_buf(d.reply, NO_CAP, &Message::with(tag!("files"), [fs.count as u64]), &out[..n]);
         }
         _ => {}
     }
