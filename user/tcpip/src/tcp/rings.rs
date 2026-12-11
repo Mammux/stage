@@ -57,6 +57,12 @@ pub struct RingState {
     pushed: bool,
     /// Waiting for the server to free completion slots.
     want_room: bool,
+    /// The stack's copy of the current `WRITE_SHARED` run (pool chunk, or
+    /// 0), held once by the ring, and the transmit chunk and length it
+    /// came from.
+    shared: u32,
+    shared_from: (u32, u32),
+    pub shared_writes: u64,
     // Counters.
     pub submissions: u64,
     pub completions: u64,
@@ -79,6 +85,9 @@ const EMPTY: RingState = RingState {
     closed_tail: 0,
     pushed: false,
     want_room: false,
+    shared: 0,
+    shared_from: (0, 0),
+    shared_writes: 0,
     submissions: 0,
     completions: 0,
     wakes_sent: 0,
@@ -287,6 +296,14 @@ impl Stack {
         if rings()[r].want_room {
             rings()[r].want_room = false;
         }
+        // A run of shared writes that has ended lets go of its copy (one
+        // that goes on in a later batch is copied again).
+        if sqc.is_empty() {
+            let c = core::mem::replace(&mut rings()[r].shared, 0);
+            if c != 0 {
+                self.shared_release(c);
+            }
+        }
         // A server short of submission slots or transmit chunks waits for
         // us to have taken some.
         if taken > 0 && ring(r).sq_room_wake_needed() {
@@ -312,6 +329,41 @@ impl Stack {
                 if self.tcp_write(i, &buf[..n]).is_err() {
                     // More than the server may have outstanding: it broke
                     // the rules, so the connection goes.
+                    rings()[r].bad += 1;
+                    self.abort(i);
+                }
+            }
+            sq::WRITE_SHARED => {
+                if e.chunk >= TX_CHUNKS || e.len == 0 || e.len as usize > RCHUNK {
+                    rings()[r].bad += 1;
+                    return;
+                }
+                if e.a == 0 || rings()[r].shared == 0 || rings()[r].shared_from != (e.chunk, e.len) {
+                    // A new run: copy the chunk once.
+                    let old = core::mem::replace(&mut rings()[r].shared, 0);
+                    if old != 0 {
+                        self.shared_release(old);
+                    }
+                    let mut buf = [0u8; RCHUNK];
+                    let n = e.len as usize;
+                    // SAFETY: in the mapped ring, checked above.
+                    unsafe { core::ptr::copy_nonoverlapping(ring(r).tx(e.chunk), buf.as_mut_ptr(), n) };
+                    match self.shared_new(&buf[..n]) {
+                        Some(c) => {
+                            rings()[r].shared = c;
+                            rings()[r].shared_from = (e.chunk, e.len);
+                        }
+                        None => {
+                            // No pool chunk: the subscribers miss this one.
+                            self.tcp.pool_empty += 1;
+                            return;
+                        }
+                    }
+                }
+                let Some(i) = self.ring_conn(r, &e) else { return };
+                rings()[r].shared_writes += 1;
+                let c = rings()[r].shared;
+                if self.tcp_write_shared(i, c).is_err() {
                     rings()[r].bad += 1;
                     self.abort(i);
                 }

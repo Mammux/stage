@@ -154,7 +154,11 @@ pub struct Tcb {
 }
 
 /// A queue of bytes in chunks: first and last chunk (index + 1, 0 =
-/// none), bytes of the first already consumed, bytes queued.
+/// none), bytes of the first already consumed, bytes queued. Before the
+/// chunks may come a shared chunk (`write_shared`): its index + 1 in the
+/// low 16 bits of `shared` and how much of it is consumed in the high
+/// 16 (0 = none). Its bytes count in `len`. A shared chunk is linked into
+/// no list; its `next` field counts the queues that hold it.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Q {
@@ -162,6 +166,18 @@ pub struct Q {
     tail: u32,
     off: u32,
     len: u32,
+    shared: u32,
+}
+
+impl Q {
+    /// The shared chunk (index + 1, or 0) and the bytes of it still queued.
+    fn shared(&self) -> (u32, usize) {
+        let c = self.shared & 0xffff;
+        if c == 0 {
+            return (0, 0);
+        }
+        (c, chunk(c).len as usize - (self.shared >> 16) as usize)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -457,9 +473,22 @@ impl Stack {
 
     /// Copy queued bytes `[off, off + out.len())`.
     fn q_peek(q: &Q, off: usize, out: &mut [u8]) {
+        let mut off = off;
+        let mut done = 0;
+        let (sc, slen) = q.shared();
+        if sc != 0 {
+            if off < slen {
+                let from = (q.shared >> 16) as usize + off;
+                let n = (slen - off).min(out.len());
+                out[..n].copy_from_slice(&chunk(sc).data[from..from + n]);
+                done = n;
+                off = 0;
+            } else {
+                off -= slen;
+            }
+        }
         let mut ch = q.head;
         let mut skip = off + q.off as usize;
-        let mut done = 0;
         while ch != 0 && done < out.len() {
             let k = chunk(ch);
             let len = k.len as usize;
@@ -478,6 +507,18 @@ impl Stack {
     /// Drop `n` bytes from the front of a queue.
     fn q_pop(&mut self, q: &mut Q, n: usize) {
         let mut n = n.min(q.len as usize);
+        let (sc, slen) = q.shared();
+        if sc != 0 && n > 0 {
+            let k = n.min(slen);
+            q.len -= k as u32;
+            n -= k;
+            if k == slen {
+                q.shared = 0;
+                self.shared_release(sc);
+            } else {
+                q.shared += (k as u32) << 16;
+            }
+        }
         while n > 0 && q.head != 0 {
             let h = q.head;
             let avail = chunk(h).len as usize - q.off as usize;
@@ -502,13 +543,61 @@ impl Stack {
     }
 
     fn q_clear(&mut self, q: &mut Q) {
+        let (sc, _) = q.shared();
+        if sc != 0 {
+            self.shared_release(sc);
+        }
         let mut ch = q.head;
         while ch != 0 {
             let next = chunk(ch).next;
             self.chunk_free(ch);
             ch = next;
         }
-        *q = Q { head: 0, tail: 0, off: 0, len: 0 };
+        *q = Q { head: 0, tail: 0, off: 0, len: 0, shared: 0 };
+    }
+
+    /// A chunk holding `data` for `write_shared`, held once (by the
+    /// caller, who passes it on with `shared_hold` and lets go with
+    /// `shared_release`).
+    pub fn shared_new(&mut self, data: &[u8]) -> Option<u32> {
+        if data.is_empty() || data.len() > CHUNK {
+            return None;
+        }
+        let c = self.chunk_alloc()?;
+        chunk(c).data[..data.len()].copy_from_slice(data);
+        chunk(c).len = data.len() as u32;
+        chunk(c).next = 1;
+        Some(c)
+    }
+
+    pub fn shared_release(&mut self, c: u32) {
+        chunk(c).next -= 1;
+        if chunk(c).next == 0 {
+            chunk(c).len = 0;
+            self.chunk_free(c);
+        }
+    }
+
+    /// Queue shared chunk `c` on connection `i` and send it. A connection
+    /// with bytes already queued gets a copy instead (a shared chunk can
+    /// only lead a queue).
+    pub fn tcp_write_shared(&mut self, i: usize, c: u32) -> Result<(), Error> {
+        let t = tcb(i);
+        if !matches!(t.state, State::Established | State::CloseWait) || t.want_fin {
+            return Err(Error::Dead);
+        }
+        let len = chunk(c).len;
+        if t.sq.len != 0 || t.sq.shared != 0 {
+            let mut buf = [0u8; CHUNK];
+            buf[..len as usize].copy_from_slice(&chunk(c).data[..len as usize]);
+            return self.tcp_write(i, &buf[..len as usize]);
+        }
+        chunk(c).next += 1;
+        let t = tcb(i);
+        t.sq.shared = c;
+        t.sq.len = len;
+        self.output(i);
+        Ok(())
     }
 
     fn enqueue(&mut self, i: usize, data: &[u8]) -> Result<(), Error> {

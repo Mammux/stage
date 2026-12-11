@@ -62,6 +62,12 @@ pub mod sq {
     pub const CONSUMED: u16 = 2;
     /// Close our side of `conn` once what was written has been sent.
     pub const CLOSE: u16 = 3;
+    /// As `WRITE`, but the same bytes go to many connections: the stack
+    /// keeps one copy for all of them. `a` = 0 starts a run (the stack
+    /// copies `chunk`), `a` = 1 continues the run before it with the same
+    /// bytes (`chunk` and `len` must match). The server keeps the chunk
+    /// until the stack has passed the run's last entry.
+    pub const WRITE_SHARED: u16 = 4;
 }
 
 /// Completion operations (stack to server).

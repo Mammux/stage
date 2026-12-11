@@ -135,6 +135,11 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
     c
 }
 
+/// Talks to the guest over the network, given the forwarded host port
+/// and a way to type into the guest's console; returns lines for the
+/// output.
+type Talk = fn(u16, &mut dyn FnMut(&[u8])) -> String;
+
 struct Test {
     args: &'static str,
     secs: u64,
@@ -149,7 +154,7 @@ struct Test {
     /// in the output, then talk to the guest over the network with the
     /// function (given the forwarded host port), adding what it returns to
     /// the output.
-    net: Option<(&'static str, &'static str, fn(u16) -> String)>,
+    net: Option<(&'static str, &'static str, Talk)>,
     /// A further check of the output.
     check: Option<fn(&str) -> Result<String, String>>,
 }
@@ -223,7 +228,7 @@ fn exit_input() -> Vec<u8> {
 /// then 8 connections echoing 4 KiB exchanges, more than the window, to
 /// keep the bulk path honest. Afterwards the shell's `netstat` must show
 /// every connection gone and every send chunk back.
-fn load_echo(port: u16) -> String {
+fn load_echo(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut out = String::from("\n");
     out.push_str(&load::run(&load::Spec::echo(port, 1000, 10, 64)).lines());
     out.push_str(&load::run(&load::Spec::echo(port, 8, 20, 4096)).lines());
@@ -236,7 +241,7 @@ fn load_echo(port: u16) -> String {
 /// once, each with 20 keep-alive requests for the index page, every body
 /// checked; then 8 connections fetching a 20 KB file (more than one
 /// connection may have unacknowledged), and `/stats`.
-fn load_http(port: u16) -> String {
+fn load_http(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let port = http_port(port);
     let www = root().join("www");
     let index = std::fs::read(www.join("index.html")).expect("www/index.html");
@@ -265,9 +270,9 @@ static RAW_RATE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
 /// The web server through raw frames: 2,000 connections at once, 20
 /// requests each. The second run (`-smp 4`) reports its speed-up over the
 /// first (`-smp 1`).
-fn load_raw(port: u16) -> String {
+fn load_raw(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let index = std::fs::read(root().join("www/index.html")).expect("www/index.html");
-    let r = raw::run(&raw::Spec::http(raw_test_socket(port), 2000, 20, "/", Some(index)));
+    let r = raw::run(&raw::Spec::http(raw_test_socket(port), 2000, 20, "/", Some(index)), &mut || {});
     let mut out = format!("\n{}", r.lines());
     let rate = r.exchanges as f64 / r.elapsed.as_secs_f64().max(1e-6);
     let mut first = RAW_RATE.lock().unwrap();
@@ -276,6 +281,15 @@ fn load_raw(port: u16) -> String {
         None => *first = Some(rate),
     }
     out
+}
+
+/// Idle connections (design step 4): 10,000 subscribe to `/events`
+/// through raw frames and stay open for 60 s; then the shell's `push`
+/// sends one event, which must reach every one of them.
+fn load_events(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let spec = raw::Spec::events(raw_test_socket(port), 10_000, Duration::from_secs(60), "hello-from-stage");
+    let r = raw::run(&spec, &mut || type_in(b"push hello-from-stage\r"));
+    format!("\n{}", r.lines())
 }
 
 fn http_input() -> Vec<u8> {
@@ -360,6 +374,15 @@ const TESTS: &[Test] = &[
         ready: "stage> ",
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_raw)),
+    },
+    Test {
+        args: "demo=net load=raw-events",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 10000 connection(s): 10000 answered, 10000 completed, peak 10000 open at once|host: events: 10000 subscribed, held 60 s, the push reached 10000|push: sent to 10000 subscriber(s)|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_events)),
     },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
@@ -477,7 +500,7 @@ fn main() {
 /// Talk to the guest's echo service through the forwarded port: a line
 /// over TCP (then close and wait for the guest to close too) and a
 /// datagram over UDP. Returns what to add to the output.
-fn net_check(port: u16) -> String {
+fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     const BULK: usize = 64 * 1024;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream, UdpSocket};
@@ -539,7 +562,7 @@ fn net_check(port: u16) -> String {
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, fn(u16) -> String)>) -> (bool, String) {
+fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -582,7 +605,10 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
                 while !String::from_utf8_lossy(&out.lock().unwrap()).contains(marker) && start.elapsed() < Duration::from_secs(30) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let report = talk(port);
+                let report = talk(port, &mut |b: &[u8]| {
+                    let _ = stdin.write_all(b);
+                    let _ = stdin.flush();
+                });
                 out.lock().unwrap().extend_from_slice(report.as_bytes());
             }
             let _ = stdin.write_all(&input);

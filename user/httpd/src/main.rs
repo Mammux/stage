@@ -54,6 +54,8 @@ const FREE: u8 = 0;
 const READ: u8 = 1;
 const SEND: u8 = 2;
 const CLOSING: u8 = 3;
+/// Subscribed to `/events`: waits for pushes, reads nothing more.
+const EVENTS: u8 = 4;
 
 // Connection flags.
 const KEEP: u8 = 1;
@@ -63,6 +65,8 @@ const WAITING: u8 = 8;
 
 /// What a response sends after its header.
 const INLINE: u16 = 0xffff;
+/// `/events`: a header, then the connection stays open for pushes.
+const STREAM: u16 = 0xfffe;
 
 /// One connection: 24 bytes.
 #[derive(Clone, Copy)]
@@ -135,6 +139,19 @@ struct Httpd {
     wakes_sent: u64,
     wakes_got: u64,
     batches: u64,
+    /// `/events` subscribers.
+    subscribers: u32,
+    /// A push being written: its transmit chunk, length, the next
+    /// connection to look at, whether the stack's run has begun, and the
+    /// submission slot of the run's last entry (+ 1, or 0 for none yet).
+    push_chunk: u16,
+    push_len: u32,
+    push_next: u32,
+    pushing: bool,
+    push_last: u32,
+    pushes: u64,
+    events_out: u64,
+    events_dropped: u64,
 }
 
 static mut H: Httpd = Httpd {
@@ -172,6 +189,15 @@ static mut H: Httpd = Httpd {
     wakes_sent: 0,
     wakes_got: 0,
     batches: 0,
+    subscribers: 0,
+    push_chunk: 0,
+    push_len: 0,
+    push_next: 0,
+    pushing: false,
+    push_last: 0,
+    pushes: 0,
+    events_out: 0,
+    events_dropped: 0,
 };
 static mut CONN: [Conn; CONNS] = [NO_CONN; CONNS];
 static mut SCRATCH_BUF: [[u8; SCRATCH_SIZE]; SCRATCH] = [[0; SCRATCH_SIZE]; SCRATCH];
@@ -361,6 +387,9 @@ fn give_back(e: &Entry) {
 
 fn close(i: usize) {
     let c = conn(i);
+    if c.state == EVENTS {
+        h().subscribers -= 1;
+    }
     let _ = submit(Entry { op: sq::CLOSE, gen: c.gen, conn: i as u32, ..Default::default() });
     c.state = CLOSING;
 }
@@ -374,6 +403,9 @@ fn free_conn(i: usize) {
     }
     if c.state != FREE {
         h().open -= 1;
+    }
+    if c.state == EVENTS {
+        h().subscribers -= 1;
     }
     c.state = FREE;
     c.scratch = 0;
@@ -421,7 +453,8 @@ fn poll() {
         completion(e);
     }
     resume_waiting();
-    if h().wait_head != h().wait_tail || stalled {
+    push_pump();
+    if h().wait_head != h().wait_tail || stalled || h().pushing {
         // Short of chunks or slots: the stack wakes us once it has taken
         // submissions. If it took some meanwhile, go on now.
         let rg = ring();
@@ -536,6 +569,10 @@ fn resume_waiting() {
 /// Bytes for connection `i` arrived.
 fn received(i: usize, data: &[u8]) {
     let c = conn(i);
+    if c.state == EVENTS {
+        // A subscriber has nothing more to say.
+        return;
+    }
     if c.scratch == 0 && c.state == READ {
         if let Some(end) = request_end(data) {
             request(i, &data[..end]);
@@ -642,6 +679,8 @@ fn request(i: usize, req: &[u8]) {
     c.state = SEND;
     if path == b"/stats" {
         c.file = INLINE;
+    } else if path == b"/events" && !head {
+        c.file = STREAM;
     } else {
         let name = if path == b"/" { &b"index.html"[..] } else { path.strip_prefix(b"/").unwrap_or(path) };
         let s = h();
@@ -743,6 +782,7 @@ fn inline_body(status: u16, out: &mut Out) {
         hd.server_wakes.0.load(Relaxed)
     );
     let _ = writeln!(out, "scratch buffers: {} free of {}", s.nscratch, SCRATCH);
+    let _ = writeln!(out, "events: {} subscriber(s), {} push(es), {} event(s) written, {} dropped", s.subscribers, s.pushes, s.events_out, s.events_dropped);
 }
 
 fn count(status: u16) {
@@ -782,7 +822,21 @@ fn pump(i: usize) {
         let keep = c.flags & KEEP != 0;
         let head = c.flags & HEAD != 0;
         let mut done;
-        if c.file == INLINE {
+        if c.file == STREAM {
+            let _ = write!(
+                out,
+                "HTTP/1.1 200 OK\r\nServer: stage-httpd\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n"
+            );
+            count(200);
+            let len = out.len as u32;
+            let ok = submit(Entry { op: sq::WRITE, gen: c.gen, conn: i as u32, chunk, len, ..Default::default() });
+            debug_assert!(ok);
+            c.unacked += len;
+            h().bytes_out += len as u64;
+            c.state = EVENTS;
+            h().subscribers += 1;
+            return;
+        } else if c.file == INLINE {
             // The whole response in one chunk.
             let mut body = [0u8; 1536];
             let mut b = Out { buf: &mut body, len: 0 };
@@ -834,6 +888,94 @@ fn pump(i: usize) {
     }
 }
 
+// ---- Pushes ------------------------------------------------------------------
+
+/// `#push(text)`: write `data: text` as one event into one transmit chunk,
+/// to go to every subscriber. Returns the subscribers it goes to, or
+/// `None` while an earlier push is still being written or no chunk is
+/// free.
+fn push_start(text: &[u8]) -> Option<u32> {
+    let s = h();
+    if !s.ready || s.pushing {
+        return None;
+    }
+    reclaim();
+    if s.tx_nfree == 0 {
+        return None;
+    }
+    s.tx_nfree -= 1;
+    let chunk = s.tx_free[s.tx_nfree as usize];
+    // SAFETY: a free transmit chunk; the stack reads it only once we
+    // submit it.
+    let buf = unsafe { core::slice::from_raw_parts_mut(ring().tx(chunk as u32), CHUNK) };
+    let mut out = Out { buf, len: 0 };
+    let _ = out.write_str("data: ");
+    // One line of text: an event's data ends at a line break.
+    for &b in text.iter().take(CHUNK - 16) {
+        let b = if b == b'\n' || b == b'\r' { b' ' } else { b };
+        if out.len < CHUNK - 2 {
+            out.buf[out.len] = b;
+            out.len += 1;
+        }
+    }
+    let _ = out.write_str("\n\n");
+    s.push_chunk = chunk;
+    s.push_len = out.len as u32;
+    s.push_next = 0;
+    s.push_last = 0;
+    s.pushing = true;
+    s.pushes += 1;
+    Some(s.subscribers)
+}
+
+/// Go on writing the push: one `WRITE_SHARED` per subscriber while the
+/// submission queue has room. The chunk comes back once the stack has
+/// passed the last of them.
+fn push_pump() {
+    let s = h();
+    if !s.pushing {
+        return;
+    }
+    let len = s.push_len;
+    while (s.push_next as usize) < CONNS {
+        let (p, _) = ends();
+        if p.room() < 8 {
+            // The stack wakes us once it has taken submissions.
+            return;
+        }
+        let i = s.push_next as usize;
+        let c = conn(i);
+        if c.state == EVENTS {
+            if c.unacked + len > SENDBUF {
+                // It has not read the last ones: it misses this one.
+                s.events_dropped += 1;
+            } else {
+                let slot = p.next();
+                let e = Entry { op: sq::WRITE_SHARED, gen: c.gen, conn: i as u32, chunk: s.push_chunk as u32, len, a: (s.push_last != 0) as u64, ..Default::default() };
+                let (mut p, _) = ends();
+                if !p.push(e) {
+                    return;
+                }
+                s.push_last = slot + 1;
+                c.unacked += len;
+                s.bytes_out += len as u64;
+                s.events_out += 1;
+            }
+        }
+        s.push_next += 1;
+    }
+    // Done: the chunk is free once the stack has passed the last entry.
+    s.pushing = false;
+    let last = s.push_last;
+    if last != 0 && (last - 1).wrapping_sub(s.reclaimed) as i32 >= 0 {
+        // Not passed yet: `reclaim` frees it with that slot.
+        s.tx_slot[((last - 1) % SQ_LEN) as usize] = s.push_chunk + 1;
+    } else {
+        s.tx_free[s.tx_nfree as usize] = s.push_chunk;
+        s.tx_nfree += 1;
+    }
+}
+
 // ---- The actor --------------------------------------------------------------
 
 fn httpd(_state: usize, d: &'static Delivery) {
@@ -848,6 +990,16 @@ fn httpd(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("more") && d.badge == 0 => {
             s.more_pending = false;
+            poll();
+        }
+        t if t == tag!("push") => {
+            // SAFETY: the payload belongs to this delivery.
+            let n = push_start(unsafe { d.payload() });
+            let r = match n {
+                Some(n) => Message::with(tag!("ok"), [n as u64]),
+                None => Message::with(tag!("error"), [Error::Full.code() as u64]),
+            };
+            let _ = rt::send(d.reply, NO_CAP, &r);
             poll();
         }
         t if t == tag!("start") => {

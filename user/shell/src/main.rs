@@ -14,7 +14,9 @@
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
 //! `ls`, `run <program>`, `revoke`, `names`, `trace on|off|dump`,
-//! `ping [address]`, `netstat`, `netloss <n>`, `exit`. `crash blk` and
+//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `exit`.
+//! `push` asks every web server worker to send `text` as an event to its
+//! `/events` subscribers. `crash blk` and
 //! `crash fs` ask the root actor, which supervises the block driver and
 //! the file system (direction 11), to make that service fault; it answers
 //! once it has restarted it, and the next `ls` or `run` works without a
@@ -55,7 +57,7 @@ struct Shell {
     /// connection badge).
     ok: bool,
     disk: bool,
-    caps: Names<16>,
+    caps: Names<24>,
     exec: Executor<2, 64>,
     /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
@@ -302,6 +304,27 @@ async fn ping(ip: u32) {
     }
 }
 
+/// The web server's workers we have capabilities to.
+const WORKERS: [u64; 4] = [tag!("web"), tag!("web1"), tag!("web2"), tag!("web3")];
+
+/// `push <text>`: every worker sends `text` as one event to each of its
+/// `/events` subscribers.
+async fn push(text: [u8; 128], len: usize) {
+    let (mut subs, mut n) = (0, 0);
+    for name in WORKERS {
+        if !sh().caps.has(name) {
+            continue;
+        }
+        let Ok(a) = ask_buf(cap(name), &Message::new(tag!("push")), &text[..len]) else { continue };
+        let d = a.await;
+        if d.tag == tag!("ok") {
+            subs += d.data[0];
+            n += 1;
+        }
+    }
+    say!("push: sent to {} subscriber(s) of {} worker(s)", subs, n);
+}
+
 /// The stack's shards we have capabilities to.
 const SHARDS: [u64; 4] = [tag!("net"), tag!("net1"), tag!("net2"), tag!("net3")];
 
@@ -427,7 +450,7 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, mem, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -469,6 +492,14 @@ fn run(cmd: &str) {
             }
         }
         "netstat" => return start(netstat(), After::Prompt),
+        "push" if !net => say!("push: no network"),
+        "push" => {
+            let t = rest.trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = t.len().min(buf.len());
+            buf[..n].copy_from_slice(&t[..n]);
+            return start(push(buf, n), After::Prompt);
+        }
         "spin" => {
             say!("spin: starting a helper that never returns from its handler");
             return start(spin(), After::Prompt);

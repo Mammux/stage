@@ -89,6 +89,8 @@ struct Boot {
     net_stack: CapSlot,
     /// Every shard of the stack (`NO_CAP` past the last).
     net_shards: [CapSlot; MAX_SHARDS as usize],
+    /// The web server's workers, one per shard.
+    web: [CapSlot; MAX_SHARDS as usize],
     harts: u64,
     /// A shell's `#crash`: the child and the shell's continuation.
     crash: Option<(usize, CapSlot)>,
@@ -106,6 +108,7 @@ static mut B: Boot = Boot {
     names: None,
     net_stack: NO_CAP,
     net_shards: [NO_CAP; MAX_SHARDS as usize],
+    web: [NO_CAP; MAX_SHARDS as usize],
     harts: 1,
     crash: None,
 };
@@ -519,6 +522,7 @@ async fn start_net() -> Result<(), Error> {
         let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);
         grant(httpd, tag!("names"), 0, [names, NO_CAP])?;
         call(httpd, &Message::new(tag!("init"))).await?;
+        b().web[k] = httpd;
     }
     Ok(())
 }
@@ -556,6 +560,11 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         let c = |k: usize| if sh[k] == NO_CAP { NO_CAP } else { client(sh[k], 5) };
         named(shell, [(tag!("net"), client(b().net_stack, 5)), (tag!("net1"), c(1))])?;
         named(shell, [(tag!("net2"), c(2)), (tag!("net3"), c(3))])?;
+        // `push` goes to every web server worker.
+        let w = b().web;
+        let c = |k: usize| if w[k] == NO_CAP { NO_CAP } else { client(w[k], 6) };
+        named(shell, [(tag!("web"), c(0)), (tag!("web1"), c(1))])?;
+        named(shell, [(tag!("web2"), c(2)), (tag!("web3"), c(3))])?;
     }
     grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");

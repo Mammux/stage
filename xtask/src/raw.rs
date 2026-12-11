@@ -51,6 +51,16 @@ pub struct Spec {
     pub barrier: bool,
     pub stall: Duration,
     pub deadline: Duration,
+    /// Subscribe to `/events` instead of sending requests: once every
+    /// connection has the stream's header, hold them all for `hold`, call
+    /// the trigger (which makes the guest push `text`), and wait until
+    /// every connection has the event.
+    pub events: Option<Events>,
+}
+
+pub struct Events {
+    pub hold: Duration,
+    pub text: String,
 }
 
 impl Spec {
@@ -66,6 +76,19 @@ impl Spec {
             barrier: true,
             stall: Duration::from_secs(10),
             deadline: Duration::from_secs(120),
+            events: None,
+        }
+    }
+
+    /// `conns` connections subscribed to `/events` for `hold`, then one
+    /// push of `text`.
+    pub fn events(socket: PathBuf, conns: usize, hold: Duration, text: &str) -> Spec {
+        Spec {
+            requests: 1,
+            barrier: false,
+            deadline: hold + Duration::from_secs(180),
+            events: Some(Events { hold, text: text.into() }),
+            ..Spec::http(socket, conns, 1, "/events", None)
         }
     }
 }
@@ -78,6 +101,8 @@ enum St {
     Waiting,
     /// First answer in, waiting for the barrier to lift.
     Held,
+    /// Has the `/events` header; waits for the push.
+    Subscribed,
     /// Our FIN sent, waiting for it to be acknowledged and the guest's.
     Closing,
     Done,
@@ -103,6 +128,7 @@ struct Conn {
     done: usize,
     sent_at: Instant,
     heard: Instant,
+    got_event: bool,
 }
 
 struct Gen<'a> {
@@ -124,7 +150,11 @@ struct Gen<'a> {
     /// `STAGE_RAW_RATE`: print progress ten times a second.
     debug_rate: bool,
     kinds: [u64; 3],
-    ack_states: [u64; 7],
+    ack_states: [u64; 8],
+    subscribed: usize,
+    got_event: usize,
+    /// The event's bytes as they arrive.
+    event: Vec<u8>,
 }
 
 fn sum16(b: &[u8], mut s: u32) -> u32 {
@@ -297,7 +327,7 @@ impl Gen<'_> {
         if self.debug_rate {
             let k = if !data.is_empty() { 0 } else if flags & (SYN | FIN | RST) != 0 { 1 } else { 2 };
             self.kinds[k] += 1;
-            if k == 2 { let st = self.conns[i].st as usize; self.ack_states[st.min(6)] += 1; }
+            if k == 2 { let st = self.conns[i].st as usize; self.ack_states[st.min(7)] += 1; }
         }
         let now = Instant::now();
         self.conns[i].heard = now;
@@ -346,7 +376,37 @@ impl Gen<'_> {
                 c.peer_fin = true;
             }
         }
-        if c.st == St::Waiting && !data.is_empty() {
+        if c.st == St::Subscribed && !data.is_empty() {
+            c.head.extend_from_slice(data);
+            if !c.got_event && c.head.windows(self.event.len()).any(|w| w == self.event.as_slice()) {
+                c.got_event = true;
+                self.got_event += 1;
+            }
+            if c.head.len() > 65536 {
+                c.head.clear();
+            }
+        } else if c.st == St::Waiting && !data.is_empty() && self.spec.events.is_some() {
+            c.head.extend_from_slice(data);
+            let Some(end) = c.head.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if c.head.len() > 4096 {
+                    return self.fail(i, "answer header too long");
+                }
+                return self.ack(i);
+            };
+            let head = String::from_utf8_lossy(&c.head[..end]).into_owned();
+            if !head.starts_with("HTTP/1.1 200") || !head.contains("Content-Type: text/event-stream") {
+                let first = head.lines().next().unwrap_or("").to_string();
+                return self.fail(i, &format!("answer {first:?} is no event stream"));
+            }
+            let rest = c.head.split_off(end + 4);
+            c.head = rest;
+            c.st = St::Subscribed;
+            c.done = 1;
+            self.subscribed += 1;
+            self.answered += 1;
+            self.open_now += 1;
+            self.report.peak_open = self.report.peak_open.max(self.open_now);
+        } else if c.st == St::Waiting && !data.is_empty() {
             let mut d = data;
             if c.body_len.is_none() {
                 c.head.extend_from_slice(d);
@@ -528,7 +588,7 @@ impl Gen<'_> {
     }
 }
 
-pub fn run(spec: &Spec) -> Report {
+pub fn run(spec: &Spec, trigger: &mut dyn FnMut()) -> Report {
     let mut report = Report { conns: spec.conns, ..Default::default() };
     let start = Instant::now();
     let sock = loop {
@@ -560,6 +620,7 @@ pub fn run(spec: &Spec) -> Report {
             done: 0,
             sent_at: now,
             heard: now,
+            got_event: false,
         })
         .collect();
     let request = format!("GET {} HTTP/1.1\r\nHost: stage\r\n\r\n", spec.path).into_bytes();
@@ -580,7 +641,10 @@ pub fn run(spec: &Spec) -> Report {
         debug: std::env::var("STAGE_RAW_DEBUG").is_ok(),
         debug_rate: std::env::var("STAGE_RAW_RATE").is_ok(),
         kinds: [0; 3],
-        ack_states: [0; 7],
+        ack_states: [0; 8],
+        subscribed: 0,
+        got_event: 0,
+        event: spec.events.as_ref().map_or(Vec::new(), |e| format!("data: {}\n\n", e.text).into_bytes()),
     };
     // Tell the guest where the gateway is (and learn its address from the
     // answer) before the first SYN.
@@ -594,6 +658,7 @@ pub fn run(spec: &Spec) -> Report {
     arp[38..42].copy_from_slice(&GUEST_IP.to_be_bytes());
     let mut last_tick = Instant::now();
     let mut last_arp: Option<Instant> = None;
+    let (mut all_in, mut pushed, mut closing): (Option<Instant>, Option<Instant>, bool) = (None, None, false);
     loop {
         let now = Instant::now();
         if g.guest_mac == [0xff; 6] {
@@ -621,6 +686,43 @@ pub fn run(spec: &Spec) -> Report {
             }
             g.tick(now);
             last_tick = now;
+        }
+        if let Some(ev) = &spec.events {
+            let settled = g.subscribed + g.conns.iter().filter(|c| c.st == St::Failed).count() == g.conns.len();
+            if settled && all_in.is_none() {
+                all_in = Some(now);
+                g.timed_from = Some(now);
+            }
+            if let (Some(t), None) = (all_in, pushed) {
+                if now.duration_since(t) >= ev.hold {
+                    trigger();
+                    pushed = Some(now);
+                }
+            }
+            if let (Some(t), false) = (pushed, closing) {
+                if g.got_event == g.subscribed || now.duration_since(t) > Duration::from_secs(30) {
+                    g.report.notes.push(format!(
+                        "events: {} subscribed, held {:.0} s, the push reached {} in {:.2} s",
+                        g.subscribed,
+                        ev.hold.as_secs_f64(),
+                        g.got_event,
+                        now.duration_since(t).as_secs_f64()
+                    ));
+                    closing = true;
+                    for i in 0..g.conns.len() {
+                        if g.conns[i].st == St::Subscribed {
+                            if !g.conns[i].got_event {
+                                g.fail(i, "no event");
+                                continue;
+                            }
+                            g.conns[i].st = St::Closing;
+                            g.conns[i].sent_at = now;
+                            g.conns[i].heard = now;
+                            g.send(i, FIN, &[]);
+                        }
+                    }
+                }
+            }
         }
         if g.conns.iter().all(|c| matches!(c.st, St::Done | St::Failed)) {
             break;
@@ -672,13 +774,19 @@ pub fn main(args: impl Iterator<Item = String>) -> i32 {
             "--http" => spec.path = val(),
             "--parallel" => spec.parallel = val().parse().expect("--parallel K"),
             "--no-barrier" => spec.barrier = false,
+            // Subscribe to /events and hold for SECS; the push is up to
+            // you (type `push hello` in the guest's shell).
+            "--events" => {
+                let hold = Duration::from_secs(val().parse().expect("--events SECS"));
+                spec = Spec::events(spec.socket.clone(), spec.conns, hold, "hello");
+            }
             other => {
                 eprintln!("unknown option {other}");
                 return 2;
             }
         }
     }
-    let r = run(&spec);
+    let r = run(&spec, &mut || {});
     print!("{}", r.lines());
     if r.completed == spec.conns {
         0

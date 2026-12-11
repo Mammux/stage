@@ -93,6 +93,8 @@ pub struct Report {
     pub failures: BTreeMap<String, usize>,
     pub latencies_us: Vec<u64>,
     pub elapsed: Duration,
+    /// Further `host: ` lines.
+    pub notes: Vec<String>,
 }
 
 impl Report {
@@ -124,6 +126,9 @@ impl Report {
         );
         for (why, n) in &self.failures {
             s.push_str(&format!("host: load {n} failed: {why}\n"));
+        }
+        for n in &self.notes {
+            s.push_str(&format!("host: {n}\n"));
         }
         s
     }

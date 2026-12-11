@@ -27,7 +27,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | # | Direction | State |
 |---|-----------|-------|
 | 9 | Networking: a rudimentary TCP/IP stack, see [Networking](#networking-rudimentary) | done (rudimentary) |
-| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 4 part 1 of 6 |
+| 9b | A web server for thousands of connections (design: "Stage web server for thousands of connections"), see [Scaling the network](#scaling-the-network-direction-9b) | step 4 of 6 (2.5x not shown on a 4-core host) |
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
@@ -838,8 +838,30 @@ because the 4-core container these were measured on varied by 40% over a
 day, and a pair of runs of the same build by up to 0.5x in the ratio. At
 `-smp 4` QEMU needs six busy host threads (four harts, its main thread
 for the device, and the generator) on four cores, the harts are still
-about 45% idle, and every frame passes through the one driver actor. An earlier version of this step had 1 to 3 s stalls:
-the driver dropped frames when its transmit queue overflowed.
+about 45% idle, and every frame passes through the one driver actor. An
+earlier version of this step had 1 to 3 s stalls: the driver dropped
+frames when its transmit queue overflowed. The 2.5x is to be checked on a
+host with 8 or more cores.
+
+**Server push and idle connections.** `GET /events` answers `200` with
+`Content-Type: text/event-stream` and keeps the connection open with
+nothing more to do. The shell's `push <text>` sends `#push(text)` to every
+`httpd` worker; a worker writes `data: text` once into one transmit chunk
+and submits `WRITE_SHARED` (a new socket-ring operation) for each
+subscriber, in batches as the submission queue has room. The stack copies
+the chunk once per run of `WRITE_SHARED` entries into a pool chunk shared
+by every subscriber's send queue (a queue may start with one shared chunk,
+which counts its holders); a connection that already has bytes queued gets
+a copy instead. So 10,000 subscribers cost one pool chunk per push, not
+10,000. A subscriber that has 16 KiB unacknowledged misses the event.
+`/stats` counts subscribers, pushes, events written and dropped.
+
+The test `demo=net load=raw-events` opens 10,000 raw-frame connections to
+`/events`, holds them for 60 s, types `push hello-from-stage` into the
+shell and checks that every connection gets the event, then closes them
+all: the push reached all 10,000 in 0.17 s at `-smp 1` and 0.08 s at
+`-smp 4`. By hand: `cargo xtask rawload --conns 10000 --events 60`, then
+type `push hello` in the guest.
 
 ## Disk and file system (milestone 7)
 
