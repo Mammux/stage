@@ -1,7 +1,7 @@
 //! Booting the system (milestone 5c), and supervising its services
 //! (direction 11).
 //!
-//! On `#boot(archive_len, timebase_hz, devices)` the root actor starts one
+//! On `#boot(archive_len, timebase_hz, devices, harts)` the root actor starts one
 //! `rt::exec` task that does the whole boot, one `ask` after another. For
 //! each program it finds the ELF in the initial archive (mapped read-only
 //! at `ARCHIVE_BASE`), asks the spawn actor for a domain, asks the memory
@@ -29,8 +29,9 @@
 //! and the echo service: map the card's registers into the driver's
 //! domain, hand it the memory actor, its domain, the DMA capability, its
 //! IRQ line and the stack, wait for `#init` to answer with the MAC address,
-//! then start the stack on top and the echo service on the stack. The
-//! shell gets the stack for `ping` and `netstat`. Only then does the shell
+//! then start the stack on top and the echo service on the stack, and the
+//! web server (`httpd`, port 80) on a socket ring of its own. The shell
+//! gets the stack for `ping` and `netstat`. Only then does the shell
 //! get `#ready`.
 //!
 //! After boot the root actor serves the shell: `#ls`, `#run` and `#revoke`
@@ -86,8 +87,24 @@ struct Boot {
     blk_mmio: CapSlot,
     names: Option<Names>,
     net_stack: CapSlot,
-    /// A shell's `#crash`: the child and the shell's continuation.
-    crash: Option<(usize, CapSlot)>,
+    /// Every shard of the stack (`NO_CAP` past the last).
+    net_shards: [CapSlot; MAX_SHARDS as usize],
+    /// The web server's workers, one per shard.
+    web: [CapSlot; MAX_SHARDS as usize],
+    /// The shards' domains (they pay for the frame rings), how many there
+    /// are, the card's register capability (it moves on each restart of
+    /// the driver) and its MAC address.
+    stack_dom: [CapSlot; MAX_SHARDS as usize],
+    shards: u64,
+    net_mmio: CapSlot,
+    mac: u64,
+    /// Keys the driver's flow steering. It outlives the driver, so a
+    /// restarted driver sends every connection to the same shard as before.
+    steer_key: u64,
+    harts: u64,
+    /// A shell's `#crash`: the supervisor (0 = blk and fs, 1 = network),
+    /// the child and the shell's continuation.
+    crash: Option<(usize, usize, CapSlot)>,
 }
 
 static mut B: Boot = Boot {
@@ -101,11 +118,21 @@ static mut B: Boot = Boot {
     blk_mmio: CapSlot(10),
     names: None,
     net_stack: NO_CAP,
+    net_shards: [NO_CAP; MAX_SHARDS as usize],
+    web: [NO_CAP; MAX_SHARDS as usize],
+    stack_dom: [NO_CAP; MAX_SHARDS as usize],
+    shards: 0,
+    net_mmio: NO_CAP,
+    mac: 0,
+    steer_key: 0,
+    harts: 1,
     crash: None,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
 static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
+/// The network's children: the driver and up to four web server workers.
+static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2", "web3"]);
 static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
 
@@ -115,6 +142,9 @@ fn b() -> &'static mut Boot {
 }
 fn sup() -> &'static mut Supervisor<2> {
     unsafe { &mut *core::ptr::addr_of_mut!(SUP) }
+}
+fn netsup() -> &'static mut Supervisor<5> {
+    unsafe { &mut *core::ptr::addr_of_mut!(NETSUP) }
 }
 fn exec() -> &'static mut Executor<4, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
@@ -254,8 +284,19 @@ fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(), Err
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
 async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
+    load_program_with(name, 0, 0).await
+}
+
+/// `load_program` with a kernel-memory quota (`kmem` bytes) and a handler
+/// slice (`slice_ms`) other than the defaults (0 for the default).
+async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
+    load_program_on(name, kmem, slice_ms, None).await
+}
+
+/// `load_program_with`, with the domain's actors kept on hart `home`.
+async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
-    let d = call(SPAWN, &Message::new(tag!("domain"))).await?;
+    let d = call(SPAWN, &Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)])).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
         let elf = find(name).ok_or(Error::BadCap)?;
@@ -350,14 +391,21 @@ async fn start_child(i: usize) -> Result<Child, Error> {
 /// waited for it.
 async fn restart(i: usize) {
     let r = rt::supervisor::start(sup, i, start_child).await;
-    let label = sup().label(i);
-    let n = sup().restarts(i);
+    restarted(0, i, r, sup().label(i), sup().restarts(i));
+}
+
+async fn restart_net(i: usize) {
+    let r = rt::supervisor::start(netsup, i, start_net_child).await;
+    restarted(1, i, r, netsup().label(i), netsup().restarts(i));
+}
+
+fn restarted(which: usize, i: usize, r: Result<(), Error>, label: &str, n: u64) {
     match r {
         Ok(()) => println!("root: {} is back (restart {})", label, n),
         Err(e) => println!("root: {} could not be restarted: {:?}", label, e),
     }
-    if let Some((c, k)) = b().crash {
-        if c == i {
+    if let Some((w, c, k)) = b().crash {
+        if (w, c) == (which, i) {
             b().crash = None;
             let m = if r.is_ok() { Message::with(tag!("restarted"), [n]) } else { Message::new(tag!("failed")) };
             let _ = rt::send_buf(k, NO_CAP, &m, if r.is_ok() { b"" } else { b"could not restart it" });
@@ -404,44 +452,161 @@ async fn boot() -> Result<(), &'static str> {
     wire(console, shell, shell_dom)
 }
 
+/// Frames the driver may have queued at the stack at once.
+
+/// Handler slice of the driver's, the shards' and the web server's
+/// domains. Their handler runs are bounded by batches, but a batch of
+/// sends that wake actors on other harts can take longer than the
+/// default 20 ms under TCG on a busy host.
+const NET_SLICE_MS: u64 = 100;
+
+/// Kernel-memory quota of the network stack's and services' domains.
+const NET_KMEM: u64 = 4 << 20;
+
 fn net_slots() -> (CapSlot, CapSlot) {
     let first = if b().disk { 12 } else { 10 };
     (CapSlot(first), CapSlot(first + 1))
 }
 
-/// The network card's driver, the stack on top and the echo service on
-/// the stack.
+/// Shards of the stack, and web server workers: one per hart, at most
+/// this many.
+const MAX_SHARDS: u64 = 4;
+
+/// Shard `k` and its web server worker stay on hart `k`, where they share
+/// caches and never wait for a busy hart to give them up; the driver
+/// runs wherever there is room. With one hart there is nothing to pin.
+fn home(k: usize) -> Option<u64> {
+    (b().harts > 1).then_some(k as u64)
+}
+
+/// The network's supervised children (web server design, step 5): the
+/// card's driver and one web server worker per shard.
+const NET: usize = 0;
+const WEB: usize = 1;
+
+/// The network card's driver, the stack's shards on top, the echo service
+/// on shard 0 and a web server worker on every shard. The driver and the
+/// workers are children of the network supervisor; the shards and the
+/// echo service are not supervised.
 async fn start_net() -> Result<(), Error> {
-    let (net_dom, net) = load_program("net").await?;
-    let (_, stack) = load_program("tcpip").await?;
-    let (_, echod) = load_program("echod").await?;
-    let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
-    m.caps = [net_dom, net_slots().0];
-    call(MEMORY, &m).await?;
-    grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(net_dom, rights::MAP | rights::GRANT)])?;
-    grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
-    grant(net, tag!("attach"), 0, [client(stack, 7), NO_CAP])?;
-    let d = call(net, &Message::new(tag!("init"))).await?;
-    let mac = d.data[0];
-    // Frames that arrived before the driver's interrupt was subscribed
-    // raised no interrupt: let it look once.
-    grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
-    let mut m = Message::with(tag!("start"), [b().timebase, mac]);
-    m.caps = [client(net, 8), only(TIMER, rights::SEND)];
-    rt::send(stack, NO_CAP, &m)?;
-    // The stack's own capability, unbadged, to mint connection
-    // capabilities from; without KILL.
-    let mut m = Message::new(tag!("grant"));
-    m.caps[0] = only(stack, rights::SEND | rights::GRANT);
-    call(stack, &m).await?;
+    let shards = b().harts.min(MAX_SHARDS);
+    b().shards = shards;
+    b().net_mmio = net_slots().0;
+    // Each shard is the stack's program in a domain of its own. The stack
+    // and the echo service keep up to their listener credit of messages
+    // with payloads queued at each other: more than the default 1 MiB of
+    // kernel memory.
+    for k in 0..shards as usize {
+        let (dom, s) = load_program_on("tcpip", NET_KMEM, NET_SLICE_MS, home(k)).await?;
+        b().stack_dom[k] = dom;
+        b().net_shards[k] = s;
+    }
+    let (_, echod) = load_program_with("echod", NET_KMEM, 0).await?;
+    let names = b().names.ok_or(Error::BadCap)?;
+    netsup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
+    rt::supervisor::start(netsup, NET, start_net_child).await?;
+    let stack = b().net_shards;
+    for (k, &s) in stack.iter().enumerate().take(shards as usize) {
+        let mut m = Message::with(tag!("start"), [b().timebase, b().mac, k as u64]);
+        m.caps = [client(netsup().actor(NET), 8), only(TIMER, rights::SEND)];
+        rt::send(s, NO_CAP, &m)?;
+        // The shard's own capability, unbadged, to mint connection
+        // capabilities from; without KILL.
+        let mut m = Message::new(tag!("grant"));
+        m.caps[0] = only(s, rights::SEND | rights::GRANT);
+        call(s, &m).await?;
+    }
     let mut m = Message::new(tag!("start"));
     // The echo service passes its own capability to the stack as the
     // listener, so that one keeps GRANT. Wait until it listens, so nothing
     // it prints mixes with the shell's first prompt.
-    m.caps = [client(stack, 9), only(echod, rights::SEND | rights::GRANT)];
+    m.caps = [client(stack[0], 9), only(echod, rights::SEND | rights::GRANT)];
     call(echod, &m).await?;
-    b().net_stack = stack;
+    b().net_stack = stack[0];
+    for k in 0..shards as usize {
+        rt::supervisor::start(netsup, WEB + k, start_net_child).await?;
+    }
     Ok(())
+}
+
+async fn start_net_child(i: usize) -> Result<Child, Error> {
+    match i {
+        NET => start_driver().await,
+        _ => start_web(i - WEB).await,
+    }
+}
+
+/// The network card's driver in a fresh domain, with a fresh frame ring
+/// to every shard (`sockring::frame`): a buffer the shard's domain pays
+/// for, with one capability for each side. On a restart the shard drops
+/// its old ring for the new one; frames in flight are lost and TCP sends
+/// them again. The new driver resets the card before it uses it, so the
+/// card no longer writes into the old domain's pages when they go.
+async fn start_driver() -> Result<Child, Error> {
+    let (dom, net) = load_program_with("net", 0, NET_SLICE_MS).await?;
+    let up = async {
+        let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
+        m.caps = [dom, b().net_mmio];
+        b().net_mmio = NO_CAP;
+        let d = call(MEMORY, &m).await?;
+        // The register capability comes back, for the next restart.
+        b().net_mmio = rt::keep(d.caps[0])?;
+        grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
+        grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
+        if b().steer_key == 0 {
+            b().steer_key = rt::time() ^ 0x5bd1_e995_0000_0001;
+        }
+        for k in 0..b().shards as usize {
+            let s = b().net_shards[k];
+            let mut m = Message::with(tag!("attach"), [0, k as u64, b().steer_key]);
+            m.caps = [client(s, 7), only(net, rights::SEND)];
+            rt::send(net, NO_CAP, &m)?;
+            let mut m = Message::with(tag!("alloc_buf"), [sockring::PAGES as u64]);
+            m.caps[0] = b().stack_dom[k];
+            let buf = rt::keep(call(MEMORY, &m).await?.caps[0])?;
+            let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
+            m.caps[0] = buf;
+            let d = call(MEMORY, &m).await?;
+            grant(s, tag!("fring_attach"), 0, [d.caps[0], client(net, 8)])?;
+            grant(net, tag!("ring_attach"), k as u64, [d.caps[1], NO_CAP])?;
+        }
+        let d = call(net, &Message::new(tag!("init"))).await?;
+        b().mac = d.data[0];
+        // Frames that arrived before the driver's interrupt was subscribed
+        // raised no interrupt: let it look once.
+        grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
+        Ok(NO_CAP)
+    };
+    match up.await {
+        Ok(publish) => Ok(Child { actor: net, domain: dom, publish }),
+        Err(e) => Err(abandon(dom, net, e)),
+    }
+}
+
+/// Web server worker `k` (direction 9b) in a domain of its own on hart
+/// `k`, talking to shard `k` through a socket ring it allocates itself, so
+/// it gets the memory actor and its own domain with MAP. It reads its
+/// files from the file system, found by name. Without a disk it serves
+/// only `/stats`. A worker that went down left a ring behind: the shard
+/// first resets that ring's connections and forgets it.
+async fn start_web(k: usize) -> Result<Child, Error> {
+    let s = b().net_shards[k];
+    call(s, &Message::with(tag!("ring_detach"), [80])).await?;
+    let (dom, httpd) = load_program_on("httpd", 0, NET_SLICE_MS, home(k)).await?;
+    let up = async {
+        grant(httpd, tag!("start"), 0, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
+        grant(httpd, tag!("grant"), 0, [client(s, 12), only(httpd, rights::SEND | rights::GRANT)])?;
+        let names = b().names.map(|n| n.client()).transpose()?.unwrap_or(NO_CAP);
+        grant(httpd, tag!("names"), 0, [names, NO_CAP])?;
+        call(httpd, &Message::new(tag!("init"))).await?;
+        b().web[k] = httpd;
+        // The shell's `push` finds the worker by name.
+        rt::mint(httpd, CLIENT | 6, rights::SEND | rights::GRANT)
+    };
+    match up.await {
+        Ok(publish) => Ok(Child { actor: httpd, domain: dom, publish }),
+        Err(e) => Err(abandon(dom, httpd, e)),
+    }
 }
 
 /// Connect the console driver and the shell, and give the shell its
@@ -458,7 +623,7 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
     grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start shell")?;
     named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))])?;
     named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))])?;
-    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (0, NO_CAP)])?;
+    named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (tag!("memory"), only(MEMORY, rights::SEND))])?;
     // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
     // the trace service, `names` to the name server.
     named(shell, [(tag!("root"), client(SELF, 4)), (tag!("tracer"), only(TRACER, rights::SEND))])?;
@@ -471,8 +636,17 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         named(shell, [(tag!("fs"), r.forward), (0, NO_CAP)])?;
     }
     if b().net {
-        // `ping`, `netstat` and `netloss` go to the stack.
-        named(shell, [(tag!("net"), client(b().net_stack, 5)), (0, NO_CAP)])?;
+        // `ping`, `netstat` and `netloss` go to the stack; `netstat` and
+        // `netloss` to every shard.
+        let sh = b().net_shards;
+        let c = |k: usize| if sh[k] == NO_CAP { NO_CAP } else { client(sh[k], 5) };
+        named(shell, [(tag!("net"), client(b().net_stack, 5)), (tag!("net1"), c(1))])?;
+        named(shell, [(tag!("net2"), c(2)), (tag!("net3"), c(3))])?;
+        // `push` goes to every web server worker.
+        let w = b().web;
+        let c = |k: usize| if w[k] == NO_CAP { NO_CAP } else { client(w[k], 6) };
+        named(shell, [(tag!("web"), c(0)), (tag!("web1"), c(1))])?;
+        named(shell, [(tag!("web2"), c(2)), (tag!("web3"), c(3))])?;
     }
     grant(shell, tag!("ready"), b().disk as u64, [NO_CAP, NO_CAP]).map_err(|_| "ready")?;
     println!("root: console driver and shell wired up");
@@ -494,14 +668,18 @@ fn crash(d: &Delivery) {
     };
     // SAFETY: the payload belongs to this delivery.
     let label = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
-    let Some(i) = sup().index(label).filter(|_| b().disk) else {
-        return refuse(b"no such service (try blk or fs)");
+    let found = match sup().index(label).filter(|_| b().disk) {
+        Some(i) => Some((0, i)),
+        None => netsup().index(label).filter(|_| b().net).map(|i| (1, i)),
+    };
+    let Some((which, i)) = found else {
+        return refuse(b"no such service (try blk, fs, net, web, web1..web3)");
     };
     if b().crash.is_some() {
         return refuse(b"busy");
     }
-    let actor = sup().actor(i);
-    if actor == NO_CAP || sup().gave_up() {
+    let (actor, gave_up) = if which == 0 { (sup().actor(i), sup().gave_up()) } else { (netsup().actor(i), netsup().gave_up()) };
+    if actor == NO_CAP || gave_up {
         return refuse(b"it is not running");
     }
     let Ok(k) = rt::keep(d.reply) else { return };
@@ -510,7 +688,7 @@ fn crash(d: &Delivery) {
         let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"it is not running");
         return;
     }
-    b().crash = Some((i, k));
+    b().crash = Some((which, i, k));
 }
 
 pub fn handle(d: &'static Delivery) {
@@ -524,6 +702,7 @@ pub fn handle(d: &'static Delivery) {
         b.timebase = d.data[1];
         b.disk = d.data[2] & 1 != 0;
         b.net = d.data[2] & 2 != 0;
+        b.harts = d.data[3].max(1);
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,
@@ -545,7 +724,24 @@ pub fn handle(d: &'static Delivery) {
         }
         Event::GaveUp(i, why) => {
             println!("root: {} went down ({}) too often: giving up on blk and fs", sup().label(i), down::name(why));
-            if let Some((_, k)) = b.crash.take() {
+            if let Some((_, _, k)) = b.crash.take() {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
+            }
+            return;
+        }
+        Event::None => {}
+    }
+    match netsup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", netsup().label(i), down::name(why));
+            if exec().spawn(restart_net(i)).is_err() {
+                println!("root: no room to restart {}", netsup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on the network", netsup().label(i), down::name(why));
+            if let Some((_, _, k)) = b.crash.take() {
                 let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
             }
             return;

@@ -14,7 +14,9 @@
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
 //! `ls`, `run <program>`, `revoke`, `names`, `trace on|off|dump`,
-//! `ping [address]`, `netstat`, `netloss <n>`, `exit`. `crash blk` and
+//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `exit`.
+//! `push` asks every web server worker to send `text` as an event to its
+//! `/events` subscribers. `crash blk` and
 //! `crash fs` ask the root actor, which supervises the block driver and
 //! the file system (direction 11), to make that service fault; it answers
 //! once it has restarted it, and the next `ls` or `run` works without a
@@ -56,7 +58,7 @@ struct Shell {
     /// connection badge).
     ok: bool,
     disk: bool,
-    caps: Names<14>,
+    caps: Names<24>,
     exec: Executor<2, 64>,
     /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
@@ -304,11 +306,95 @@ async fn ping(ip: u32) {
     }
 }
 
+/// The web server's workers we have capabilities to.
+const WORKERS: [u64; 4] = [tag!("web"), tag!("web1"), tag!("web2"), tag!("web3")];
+
+/// `push <text>`: every worker sends `text` as one event to each of its
+/// `/events` subscribers.
+async fn push(text: [u8; 128], len: usize) {
+    let (mut subs, mut n) = (0, 0);
+    for name in WORKERS {
+        if !sh().caps.has(name) {
+            continue;
+        }
+        // A worker restarted since boot is found by name; the capability
+        // from boot points at the old one.
+        let mut target = cap(name);
+        let mut looked_up = NO_CAP;
+        let mut a = ask_buf(target, &Message::new(tag!("push")), &text[..len]);
+        if a.is_err() && sh().caps.has(tag!("names")) {
+            if let Ok(c) = rt::nameserver::lookup(cap(tag!("names")), name, false).await {
+                looked_up = c;
+                target = c;
+                a = ask_buf(target, &Message::new(tag!("push")), &text[..len]);
+            }
+        }
+        let Ok(a) = a else { continue };
+        let d = a.await;
+        if looked_up != NO_CAP {
+            let _ = rt::drop_cap(looked_up);
+        }
+        if d.tag == tag!("ok") {
+            subs += d.data[0];
+            n += 1;
+        }
+    }
+    say!("push: sent to {} subscriber(s) of {} worker(s)", subs, n);
+}
+
+/// The stack's shards we have capabilities to.
+const SHARDS: [u64; 4] = [tag!("net"), tag!("net1"), tag!("net2"), tag!("net3")];
+
+/// Each shard's answer to `tag`, words summed; packed pairs of 32-bit
+/// counters sum without carrying into each other (none comes near 2^32).
+async fn shard_sum(tag: u64) -> Option<([u64; 5], u64)> {
+    let mut sum = [0u64; 5];
+    let mut n = 0;
+    for name in SHARDS {
+        if !sh().caps.has(name) {
+            continue;
+        }
+        let d = answer(cap(name), Message::new(tag)).await?;
+        for (s, x) in sum.iter_mut().zip(d.data) {
+            *s += x;
+        }
+        n += 1;
+    }
+    Some((sum, n))
+}
+
 async fn netstat() {
-    let Some(d) = answer(cap(tag!("net")), Message::new(tag!("stats"))).await else { return };
-    let x = d.data;
+    let Some((x, n)) = shard_sum(tag!("stats")).await else { return };
+    if n > 1 {
+        say!("netstat: {} shards, numbers summed over them", n);
+    }
     say!("netstat: {} frames in, {} out; {} pings answered; {} udp datagrams", x[0], x[1], x[2], x[3] >> 32);
     say!("netstat: {} tcp connection(s) accepted, {} closed, {} retransmission(s)", x[4] >> 32, x[4] & 0xffff_ffff, x[3] & 0xffff_ffff);
+    let Some((x, _)) = shard_sum(tag!("tcpstats")).await else { return };
+    say!(
+        "netstat: {} open, at most {} at once; {} fast retransmit(s); {} syn cookie(s), {} bad; {} wait(s) for listener credit, {} failed send(s); {} send chunk(s) in use",
+        x[0] >> 32,
+        x[0] & 0xffff_ffff,
+        x[1],
+        x[2] >> 32,
+        x[2] & 0xffff_ffff,
+        x[3] >> 32,
+        x[3] & 0xffff_ffff,
+        x[4]
+    );
+    let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };
+    if x[0] > 0 {
+        say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
+        if let Some((x, _)) = shard_sum(tag!("refstats")).await {
+            say!("netstat: {} write(s) by file-cache reference ({} bytes); {} bytes copied from transmit chunks", x[0], x[1], x[2]);
+        }
+    }
+}
+
+async fn mem() {
+    let Some(d) = answer(cap(tag!("memory")), Message::new(tag!("stats"))).await else { return };
+    let x = d.data;
+    say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x[0] - x[4], x[4], x[1], x[2], x[3]);
 }
 
 async fn time() {
@@ -384,7 +470,7 @@ fn run(cmd: &str) {
     s.commands += 1;
     let net = s.caps.has(tag!("net"));
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -414,7 +500,11 @@ fn run(cmd: &str) {
         }
         "netloss" => {
             let n = rest.trim().parse::<u64>().unwrap_or(0);
-            let _ = rt::send(cap(tag!("net")), NO_CAP, &Message::with(tag!("lossy"), [n]));
+            for name in SHARDS {
+                if sh().caps.has(name) {
+                    let _ = rt::send(cap(name), NO_CAP, &Message::with(tag!("lossy"), [n]));
+                }
+            }
             if n == 0 {
                 say!("netloss: off");
             } else {
@@ -422,12 +512,21 @@ fn run(cmd: &str) {
             }
         }
         "netstat" => return start(netstat(), After::Prompt),
+        "push" if !net => say!("push: no network"),
+        "push" => {
+            let t = rest.trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = t.len().min(buf.len());
+            buf[..n].copy_from_slice(&t[..n]);
+            return start(push(buf, n), After::Prompt);
+        }
         "spin" => {
             say!("spin: starting a helper that never returns from its handler");
             return start(spin(), After::Prompt);
         }
         "echo" => say!("{}", rest),
         "time" => return start(time(), After::Prompt),
+        "mem" => return start(mem(), After::Prompt),
         "crash" if rest.trim().is_empty() => {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);

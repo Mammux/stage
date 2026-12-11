@@ -573,7 +573,7 @@ pub fn envelope(hart: &Hart, msg: Message, reply: Option<ActorId>) -> Envelope {
 fn wake(hart: &Hart, a: &Actor, id: ActorId) {
     fence(SeqCst);
     if a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok() {
-        sched::enqueue(hart, id, sched::Place::Next);
+        sched::enqueue(hart, id, sched::Place::Next, a.domain.as_ref().and_then(|d| d.home()));
     }
 }
 

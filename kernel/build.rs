@@ -22,9 +22,11 @@ fn main() {
     println!("cargo:rerun-if-changed=linker.ld");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "net", "tcpip", "echod", "httpd"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
+    println!("cargo:rerun-if-changed={}", dir.join("../sockring/src").display());
+    println!("cargo:rerun-if-changed={}", dir.join("../www").display());
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -57,6 +59,19 @@ fn main() {
     // the cargo runner pass it to QEMU.
     let mut files: Vec<(&str, Vec<u8>)> = DISK_PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
     files.push(("readme", README.to_vec()));
+    // The web server's files (direction 9b), as `www/<name>`.
+    let mut www: Vec<(String, Vec<u8>)> = fs::read_dir(dir.join("../www"))
+        .map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| (format!("www/{}", e.file_name().to_string_lossy()), fs::read(e.path()).unwrap())).collect())
+        .unwrap_or_default();
+    // Web server step 6: a 1 MiB file to serve by reference, made here so
+    // the repository need not hold it (xtask's raw-large test builds the
+    // same bytes to check against).
+    www.push(("www/large.txt".into(), large_file()));
+    www.sort();
+    for (name, _) in &www {
+        assert!(name.len() <= 16, "{name}: disk file names have at most 16 bytes");
+    }
+    files.extend(www.iter().map(|(n, b)| (n.as_str(), b.clone())));
     let disk = dir.join("../target/disk.img");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
     let mut img = archive(&files, 512);
@@ -64,9 +79,9 @@ fn main() {
     fs::write(disk, img).unwrap();
 }
 
-const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod"];
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-httpd"];
 /// Programs packed into the initial archive.
-const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod"];
+const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "httpd"];
 /// Programs on the disk image.
 const DISK_PROGRAMS: &[&str] = &["hello"];
 const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";
@@ -127,4 +142,9 @@ fn flatten(elf: &[u8]) -> Vec<u8> {
     }
     assert_eq!(&img[..8], b"STAGEIMG", "user image does not start with its header");
     img
+}
+
+/// `www/large.txt`: 16,384 lines of 64 bytes, each its line number.
+fn large_file() -> Vec<u8> {
+    (0..16384).flat_map(|k| format!("{k:063}\n").into_bytes()).collect()
 }

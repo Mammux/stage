@@ -12,3 +12,4 @@ bench = false
 
 [dependencies]
 rt = { package = "stage-rt", path = "../rt" }
+sockring = { package = "stage-sockring", path = "../../sockring" }

@@ -464,7 +464,8 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
         }
     }
     let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1;
-    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices])).unwrap();
+    let harts = crate::sched::harts().len() as u64;
+    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices, harts])).unwrap();
 }
 
 /// Milestone 8: monitor, intention and serializer proxies from `rt::proxy`

@@ -8,12 +8,19 @@
 //!   event trace on, types the input (default `run hello`), dumps the trace
 //!   and writes `target/trace.dot` and `target/trace-chain.dot` (Graphviz)
 //!   and `target/trace.json` (Perfetto), and prints the causal chain that ends at the last reply.
+//! * `load [--conns N] [--requests M] [--size B] [--http PATH] ...` drives a
+//!   running guest's network services with many connections at once (`load.rs`).
+//! * `run --raw` puts the network card on a Unix socket instead of slirp,
+//!   and `rawload [--conns N] [--requests M] ...` speaks Ethernet frames to
+//!   it (`raw.rs`).
 
 use std::env;
 use std::path::PathBuf;
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod load;
+mod raw;
 mod trace;
 
 const TARGET: &str = "riscv64gc-unknown-none-elf";
@@ -23,16 +30,18 @@ struct Opts {
     release: bool,
     args: String,
     input: Option<String>,
+    raw: bool,
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {
-    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None };
+    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--smp" => o.smp = it.next().and_then(|s| s.parse().ok()).expect("--smp N"),
             "--release" => o.release = true,
             "--args" => o.args = it.next().expect("--args \"...\""),
             "--input" => o.input = Some(it.next().expect("--input \"...\"")),
+            "--raw" => o.raw = true,
             other => {
                 eprintln!("unknown option {other}");
                 exit(2)
@@ -65,14 +74,36 @@ fn net_port() -> u16 {
     env::var("STAGE_NET_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(5555)
 }
 
-/// A port no one on the host is listening on, for a test run.
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(5555)
+/// Host port forwarded to the web server (guest TCP port 80): the one
+/// after the echo service's.
+fn http_port(port: u16) -> u16 {
+    port + 1
 }
 
-fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
+/// The Unix socket of the network card in raw-frame mode:
+/// `STAGE_RAW_SOCKET`, or `target/net.sock`.
+fn raw_socket() -> PathBuf {
+    env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
+}
+
+/// A port no one on the host is listening on, with the one after it free
+/// too (for the web server), for a test run.
+fn free_port() -> u16 {
+    for _ in 0..20 {
+        let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
+        if p < u16::MAX && std::net::TcpListener::bind(("127.0.0.1", p + 1)).is_ok() {
+            return p;
+        }
+    }
+    5555
+}
+
+/// QEMU for `kernel`. The network card is on slirp with ports forwarded
+/// from `port`, or with `raw`, on that Unix socket (QEMU listens; frames
+/// go with a 4-byte length in front).
+fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
-    c.args(["-machine", "virt", "-m", "128M", "-nographic", "-bios", "default"])
+    c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
         .arg(kernel)
@@ -83,10 +114,17 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
         .args(["-device", "virtio-blk-device,drive=hd0"])
         // A virtio-net card on QEMU's user network (guest 10.0.2.15,
         // gateway 10.0.2.2), with host port `port` forwarded to the
-        // guest's echo service on TCP and UDP port 7.
+        // guest's echo service on TCP and UDP port 7, and the next one to
+        // the web server on TCP port 80.
         .args(["-netdev"])
-        .arg(format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7"))
+        .arg(match raw {
+            Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80", http_port(port)),
+        })
         .args(["-device", "virtio-net-device,netdev=net0"]);
+    if let Some(p) = raw {
+        let _ = std::fs::remove_file(p);
+    }
     // STAGE_PCAP=file records the card's traffic for Wireshark or tcpdump.
     if let Ok(pcap) = env::var("STAGE_PCAP") {
         c.arg("-object").arg(format!("filter-dump,id=dump0,netdev=net0,file={pcap}"));
@@ -96,6 +134,11 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16) -> Command {
     }
     c
 }
+
+/// Talks to the guest over the network, given the forwarded host port
+/// and a way to type into the guest's console; returns lines for the
+/// output.
+type Talk = fn(u16, &mut dyn FnMut(&[u8])) -> String;
 
 struct Test {
     args: &'static str,
@@ -108,8 +151,10 @@ struct Test {
     /// Output that means the kernel is ready for `input`.
     ready: &'static str,
     /// Before typing `input`, type the first string, wait for the second
-    /// in the output, then talk to the guest's echo service over TCP and UDP.
-    net: Option<(&'static str, &'static str)>,
+    /// in the output, then talk to the guest over the network with the
+    /// function (given the forwarded host port), adding what it returns to
+    /// the output.
+    net: Option<(&'static str, &'static str, Talk)>,
     /// A further check of the output.
     check: Option<fn(&str) -> Result<String, String>>,
 }
@@ -166,12 +211,206 @@ fn check_supervise(out: &str) -> Result<String, String> {
     let fs = at("crash fs: the supervisor restarted fs (restart 1)", ran)?;
     let listed = at("file(s)\r\n", fs)?;
     let ran = at("exited with code 0", listed)?;
-    at("names: 2 registered", ran)?;
+    // blk and fs, then the web workers when the network is up (one per hart).
+    at(" registered: blk fs", ran)?;
     Ok("supervise: after `crash blk` and after `crash fs` the supervisor restarted the service, and ls and run hello worked".into())
 }
 
 fn check_shell(out: &str) -> Result<String, String> {
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
+}
+
+fn exit_input() -> Vec<u8> {
+    // `netstat` again after the load, to see every connection gone.
+    b"netstat\rexit\r".to_vec()
+}
+
+/// 1,000 connections open at once, each echoing 10 exchanges of 64 bytes;
+/// then 8 connections echoing 4 KiB exchanges, more than the window, to
+/// keep the bulk path honest. Afterwards the shell's `netstat` must show
+/// every connection gone and every send chunk back.
+fn load_echo(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut out = String::from("\n");
+    out.push_str(&load::run(&load::Spec::echo(port, 1000, 10, 64)).lines());
+    out.push_str(&load::run(&load::Spec::echo(port, 8, 20, 4096)).lines());
+    // Let the last FINs be acknowledged before the shell asks.
+    std::thread::sleep(Duration::from_secs(2));
+    out
+}
+
+/// The web server (direction 9b, step 3): 2,000 connections open at
+/// once, each with 20 keep-alive requests for the index page, every body
+/// checked; then 8 connections fetching a 20 KB file (more than one
+/// connection may have unacknowledged), and `/stats`.
+fn load_http(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let port = http_port(port);
+    let www = root().join("www");
+    let index = std::fs::read(www.join("index.html")).expect("www/index.html");
+    let big = std::fs::read(www.join("big.txt")).expect("www/big.txt");
+    let mut out = String::from("\n");
+    out.push_str(&load::run(&load::Spec::http(port, 2000, 20, "/", index)).lines());
+    out.push_str(&load::run(&load::Spec::http(port, 8, 5, "/big.txt", big)).lines());
+    match load::get(port, "/stats") {
+        Ok(s) => s.lines().skip_while(|l| !l.is_empty()).skip(1).for_each(|l| out.push_str(&format!("host: stats: {l}\n"))),
+        Err(e) => out.push_str(&format!("host: /stats failed: {e}\n")),
+    }
+    // The server closed `/stats` first: let its 2 s TIME-WAIT pass.
+    std::thread::sleep(Duration::from_secs(3));
+    out
+}
+
+/// The Unix socket of a raw-frame test run.
+fn raw_test_socket(port: u16) -> PathBuf {
+    root().join(format!("target/net-{port}.sock"))
+}
+
+/// Requests a second through raw frames at `-smp 1`, kept for the
+/// `-smp 4` run to compare with.
+static RAW_RATE: std::sync::Mutex<Option<f64>> = std::sync::Mutex::new(None);
+
+/// The web server through raw frames: 2,000 connections at once, 20
+/// requests each. The second run (`-smp 4`) reports its speed-up over the
+/// first (`-smp 1`).
+fn load_raw(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let index = std::fs::read(root().join("www/index.html")).expect("www/index.html");
+    let r = raw::run(&raw::Spec::http(raw_test_socket(port), 2000, 20, "/", Some(index)), &mut || {});
+    let mut out = format!("\n{}", r.lines());
+    let rate = r.exchanges as f64 / r.elapsed.as_secs_f64().max(1e-6);
+    let mut first = RAW_RATE.lock().unwrap();
+    match *first {
+        Some(one) => out.push_str(&format!("host: raw scaling {:.2}x over the first run ({:.0}/s, now {:.0}/s)\n", rate / one, one, rate)),
+        None => *first = Some(rate),
+    }
+    out
+}
+
+/// `www/large.txt` as kernel/build.rs makes it: 16,384 lines of 64 bytes.
+fn large_file() -> Vec<u8> {
+    (0..16384).flat_map(|k| format!("{k:063}\n").into_bytes()).collect()
+}
+
+/// Zero-copy files (design step 6): 500 raw-frame connections each fetch
+/// the 1 MiB `large.txt`, every byte checked. Then 100 more while the
+/// stack drops every 200th data segment it sends, so that retransmissions
+/// read the file cache again.
+fn load_large(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let sock = raw_test_socket(port);
+    let mut out = String::from("\n");
+    for (conns, first, loss) in [(500, 0, false), (100, 500, true)] {
+        if loss {
+            type_in(b"netloss 200\r");
+            std::thread::sleep(Duration::from_millis(500));
+            out.push_str("host: now with every 200th segment lost\n");
+        }
+        let mut spec = raw::Spec::http(sock.clone(), conns, 1, "/large.txt", Some(large_file()));
+        spec.first = first;
+        spec.stall = Duration::from_secs(30);
+        spec.deadline = Duration::from_secs(300);
+        let t = std::time::Instant::now();
+        let r = raw::run(&spec, &mut || {});
+        // The run's own clock starts after the barrier, which a
+        // one-request run never passes; time the whole run instead (it
+        // ends with 0.5 s of waiting for the guest to fall quiet).
+        let secs = t.elapsed().as_secs_f64() - 0.5;
+        out.push_str(&r.lines());
+        out.push_str(&format!("host: large file: {} MiB in {:.1} s, {:.0} MiB/s\n", r.answered, secs, r.answered as f64 / secs.max(1e-3)));
+    }
+    type_in(b"netloss 0\r");
+    out
+}
+
+/// Every large body went by reference: 600 writes by reference of 1 MiB,
+/// only headers copied from transmit chunks, and some retransmissions.
+fn check_large(out: &str) -> Result<String, String> {
+    check_mem(out)?;
+    let line = out.lines().rev().find(|l| l.contains("write(s) by file-cache reference")).ok_or("no netstat line about references")?;
+    let nums: Vec<u64> = line.split(|c: char| !c.is_ascii_digit()).filter_map(|w| w.parse().ok()).collect();
+    let [writes, bytes, copied] = nums[..] else { return Err(format!("cannot read {line:?}")) };
+    if writes < 600 || bytes < 600 * (1 << 20) || copied > 600 * 1024 {
+        return Err(format!("expected 600 writes by reference of 1 MiB and only headers copied: {line:?}"));
+    }
+    let resent = out
+        .lines()
+        .rev()
+        .find_map(|l| l.split(" retransmission(s)").next().filter(|_| l.contains(" retransmission(s)"))?.rsplit(' ').next()?.parse::<u64>().ok())
+        .unwrap_or(0);
+    if resent == 0 {
+        return Err("no retransmissions, so none read the file cache".into());
+    }
+    Ok(format!("large: {writes} write(s) by reference, {bytes} bytes; {copied} bytes copied from transmit chunks; {resent} retransmission(s)"))
+}
+
+/// Idle connections (design step 4): 10,000 subscribe to `/events`
+/// through raw frames and stay open for 60 s; then the shell's `push`
+/// sends one event, which must reach every one of them.
+fn load_events(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let spec = raw::Spec::events(raw_test_socket(port), 10_000, Duration::from_secs(60), "hello-from-stage");
+    let r = raw::run(&spec, &mut || type_in(b"push hello-from-stage\r"));
+    format!("\n{}", r.lines())
+}
+
+/// Faults under load (design step 5), through raw frames. Phase 1: the
+/// shell crashes web server worker 0 half way through a load; only its
+/// shard's connections may fail, and only by a reset. Phase 2: the
+/// restarted worker serves new connections. Phase 3: the shell crashes
+/// the network card's driver half way through a load; no connection
+/// fails, as TCP sends again what the old driver lost.
+fn load_crash(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    let index = std::fs::read(root().join("www/index.html")).expect("www/index.html");
+    let sock = raw_test_socket(port);
+    let mut out = String::from("\nhost: phase 1, crash web during the load\n");
+    let mut spec = raw::Spec::http(sock.clone(), 2000, 20, "/", Some(index.clone()));
+    spec.trigger_after = Some(10_000);
+    out.push_str(&raw::run(&spec, &mut || type_in(b"crash web\r")).lines());
+    std::thread::sleep(Duration::from_secs(2));
+    out.push_str("host: phase 2, new connections after the restart\n");
+    let mut spec = raw::Spec::http(sock.clone(), 500, 5, "/", Some(index.clone()));
+    spec.first = 2000;
+    out.push_str(&raw::run(&spec, &mut || {}).lines());
+    out.push_str("host: phase 3, crash net during the load\n");
+    let mut spec = raw::Spec::http(sock, 2000, 20, "/", Some(index));
+    spec.first = 2500;
+    spec.trigger_after = Some(10_000);
+    out.push_str(&raw::run(&spec, &mut || type_in(b"crash net\r")).lines());
+    out
+}
+
+/// Phase 1 of `load_crash` lost connections only by resets, and phase 3
+/// lost none.
+fn check_crash(out: &str) -> Result<String, String> {
+    let p1 = out.split("host: phase 1").nth(1).and_then(|s| s.split("host: phase 2").next()).ok_or("no phase 1")?;
+    let p3 = out.split("host: phase 3").nth(1).ok_or("no phase 3")?;
+    for l in p1.lines().filter(|l| l.contains("failed:")) {
+        if !l.contains("reset by the guest") {
+            return Err(format!("phase 1: {l}"));
+        }
+    }
+    if let Some(l) = p3.lines().find(|l| l.contains("host: load") && l.contains("failed:")) {
+        return Err(format!("phase 3: {l}"));
+    }
+    if !out.contains("the supervisor restarted web") || !out.contains("the supervisor restarted net") {
+        return Err("a crash was not answered by a restart".into());
+    }
+    Ok("phase 1 lost connections only by resets, phase 3 none".into())
+}
+
+fn http_input() -> Vec<u8> {
+    b"netstat\rmem\rexit\r".to_vec()
+}
+
+/// The kernel heap (outside the envelope pools, which keep nodes for
+/// reuse) is back where it was before the load.
+fn check_mem(out: &str) -> Result<String, String> {
+    let heaps: Vec<&str> = out.lines().filter_map(|l| l.split("mem: kernel heap ").nth(1)).filter_map(|r| r.split(' ').next()).collect();
+    match (heaps.first(), heaps.last()) {
+        // A request in flight (the shell's own `mem`) may differ by a few
+        // hundred bytes; a leak of anything per connection would be far
+        // more.
+        (Some(a), Some(b)) if heaps.len() >= 2 && b.parse::<i64>().unwrap_or(i64::MAX) <= a.parse::<i64>().unwrap_or(0) + 1024 => {
+            Ok(format!("mem: kernel heap outside envelope pools {a} bytes before the load, {b} after"))
+        }
+        _ => Err(format!("kernel heap before and after the load: {:?}", heaps)),
+    }
 }
 
 fn net_input() -> Vec<u8> {
@@ -209,7 +448,61 @@ const TESTS: &[Test] = &[
         expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed",
         ready: "stage> ",
         check: None,
-        net: Some(("netloss 10\r", "netloss: dropping")),
+        net: Some(("netloss 10\r", "netloss: dropping", net_check)),
+    },
+    Test {
+        args: "demo=net load=echo",
+        secs: 240,
+        input: exit_input,
+        expect: "host: load 1000 connection(s): 1000 answered, 1000 completed, peak 1000 open at once|host: load 8 connection(s): 8 answered, 8 completed|netstat: 0 open, at most 1000 at once|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: None,
+        net: Some(("netstat\r", "netstat:", load_echo)),
+    },
+    Test {
+        args: "demo=net load=http",
+        secs: 300,
+        input: http_input,
+        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|host: load 8 connection(s): 8 answered, 8 completed|host: stats: requests: |netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_http)),
+    },
+    Test {
+        args: "demo=net load=raw",
+        secs: 300,
+        input: http_input,
+        expect: "host: load 2000 connection(s): 2000 answered, 2000 completed, peak 2000 open at once|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_raw)),
+    },
+    Test {
+        args: "demo=net load=raw-crash",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 500 connection(s): 500 answered, 500 completed|host: load 2000 connection(s): 2000 answered, 2000 completed|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_crash),
+        net: Some(("mem\r", "mem:", load_crash)),
+    },
+    Test {
+        args: "demo=net load=raw-large",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 500 connection(s): 500 answered, 500 completed|host: load 100 connection(s): 100 answered, 100 completed|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_large),
+        net: Some(("mem\r", "mem:", load_large)),
+    },
+    Test {
+        args: "demo=net load=raw-events",
+        secs: 600,
+        input: http_input,
+        expect: "host: load 10000 connection(s): 10000 answered, 10000 completed, peak 10000 open at once|host: events: 10000 subscribed, held 60 s, the push reached 10000|push: sent to 10000 subscriber(s)|netstat: 0 open|0 receive chunk(s) in use|0 send chunk(s) in use",
+        ready: "stage> ",
+        check: Some(check_mem),
+        net: Some(("mem\r", "mem:", load_events)),
     },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
@@ -217,18 +510,25 @@ const TESTS: &[Test] = &[
 fn main() {
     let mut argv = env::args().skip(1);
     let cmd = argv.next().unwrap_or_else(|| "help".into());
+    load::raise_fd_limit();
     match cmd.as_str() {
+        "load" => exit(load::main(argv)),
+        "rawload" => exit(raw::main(argv)),
         "run" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            println!("network: host port {} reaches the echo service (TCP and UDP port 7)", net_port());
-            let st = qemu(&k, o.smp, &o.args, net_port()).status().expect("run qemu");
+            let raw = o.raw.then(raw_socket);
+            match &raw {
+                Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
+                None => println!("network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server", net_port(), http_port(net_port())),
+            }
+            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref()).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
             let o = parse(argv);
             let k = build_kernel(o.release);
-            let mut q = qemu(&k, o.smp, &o.args, net_port());
+            let mut q = qemu(&k, o.smp, &o.args, net_port(), None);
             q.args(["-s", "-S"]).stdin(Stdio::null());
             let mut child = q.spawn().expect("run qemu");
             let gdb = ["riscv64-unknown-elf-gdb", "gdb-multiarch"]
@@ -256,8 +556,17 @@ fn main() {
                     let boot = format!("{args} slice=100");
                     let t0 = Instant::now();
                     let port = free_port();
-                    let net = t.net.map(|(pre, marker)| (port, pre, marker));
-                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    let net = t.net.map(|(pre, marker, f)| (port, pre, marker, f));
+                    // A test whose arguments say `load=raw` gets the card on
+                    // a socket of its own (named after the port).
+                    let raw = args.contains("load=raw").then(|| raw_test_socket(port));
+                    let (ok, out) = run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref()), Duration::from_secs(t.secs), &(t.input)(), t.ready, net);
+                    if let Some(p) = raw {
+                        // That QEMU is gone: a later test may get the same
+                        // port, and must not reuse its connection.
+                        raw::forget(&p);
+                        let _ = std::fs::remove_file(p);
+                    }
                     let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
@@ -287,7 +596,7 @@ fn main() {
             let k = build_kernel(o.release);
             let input = o.input.unwrap_or_else(|| "run hello".into());
             let typed = format!("{}\rtrace dump\rexit\r", input.replace('\n', "\r").trim_end_matches('\r'));
-            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port()), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
+            let (_, out) = run_with_timeout(qemu(&k, o.smp, "demo=shell trace=on", free_port(), None), Duration::from_secs(60), typed.as_bytes(), "stage> ", None);
             let t = trace::parse(&out, &root());
             if t.events.is_empty() {
                 println!("{out}\nno trace in the output");
@@ -305,7 +614,7 @@ fn main() {
             println!("wrote target/trace.dot (everything), target/trace-chain.dot (just the chain; dot -Tsvg ... > chain.svg) and target/trace.json (ui.perfetto.dev)");
         }
         _ => {
-            eprintln!("usage: cargo xtask run|test|gdb|trace [--smp N] [--release] [--args \"demo=...\"]");
+            eprintln!("usage: cargo xtask run|test|gdb|trace|load [--smp N] [--release] [--args \"demo=...\"]");
             exit(2);
         }
     }
@@ -314,7 +623,7 @@ fn main() {
 /// Talk to the guest's echo service through the forwarded port: a line
 /// over TCP (then close and wait for the guest to close too) and a
 /// datagram over UDP. Returns what to add to the output.
-fn net_check(port: u16) -> String {
+fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     const BULK: usize = 64 * 1024;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream, UdpSocket};
@@ -376,7 +685,7 @@ fn net_check(port: u16) -> String {
 /// Run QEMU, typing `input` into the console once the kernel has printed
 /// `ready` (the UART drops anything typed before its driver is up, as real
 /// hardware does). Returns (exited successfully, combined output).
-fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str)>) -> (bool, String) {
+fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: Option<(u16, &'static str, &'static str, Talk)>) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
 
@@ -412,14 +721,17 @@ fn run_with_timeout(mut cmd: Command, limit: Duration, input: &[u8], ready: &str
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            if let Some((port, pre, marker)) = net {
+            if let Some((port, pre, marker, talk)) = net {
                 let _ = stdin.write_all(pre.as_bytes());
                 let _ = stdin.flush();
                 let start = Instant::now();
                 while !String::from_utf8_lossy(&out.lock().unwrap()).contains(marker) && start.elapsed() < Duration::from_secs(30) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                let report = net_check(port);
+                let report = talk(port, &mut |b: &[u8]| {
+                    let _ = stdin.write_all(b);
+                    let _ = stdin.flush();
+                });
                 out.lock().unwrap().extend_from_slice(report.as_bytes());
             }
             let _ = stdin.write_all(&input);
