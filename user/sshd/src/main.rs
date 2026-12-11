@@ -8,13 +8,22 @@
 //!   connection it asks root to load this program again under its own
 //!   domain as the connection actor (root gives that domain bigger stacks
 //!   and a longer slice for the key exchange), puts a caretaker in front
-//!   of the key keeper and the entropy actor for it, and monitors it. At
-//!   most `MAX_CONNS` connections at once; more are closed at accept.
-//! - **The connection actor** (`#conn`, see `conn.rs`): SSH's transport
-//!   over the connection, routed to it so the server never sees its bytes.
+//!   of the key keeper, the entropy actor and the file system for it, and
+//!   monitors it. At most `MAX_CONNS` connections at once; more are closed
+//!   at accept, and one that has not logged in after `LOGIN_GRACE_S` is
+//!   ended.
+//! - **The connection actor** (`#conn`, see `conn.rs`): SSH's transport,
+//!   public-key login and the session channel over the connection, routed
+//!   to it so the server never sees its bytes. After login
+//!   (`#logged_in(profile)`) the server revokes its entropy and file
+//!   system caretakers; the key keeper's stays for rekeying. When the
+//!   client asks for a shell (`#shell`), the server has root load one
+//!   under its domain, wires it with the profile's capabilities, each
+//!   behind a caretaker, and with the connection actor as its terminal.
 //!
-//! Teardown, whatever ended the connection (the actor's `#ended`, or its
-//! `#down`): revoke its caretakers, kill its domain, close the connection.
+//! Teardown, whatever ended the connection (the actor's `#ended`, or a
+//! `#down` from either actor): revoke every caretaker of the connection,
+//! kill both domains, close the connection.
 #![no_std]
 #![no_main]
 
@@ -33,20 +42,60 @@ const PORT: u64 = 22;
 const MAX_CONNS: usize = 8;
 const LISTEN_CREDIT: u64 = 32;
 
+/// Seconds from accept to login, at most.
+const LOGIN_GRACE_S: u32 = 30;
+
 /// What a connection actor gets through caretakers: its name for each,
 /// and the server's source capability (with GRANT).
-const CONN_CAPS: [(u64, u64); 2] = [(tag!("keys"), tag!("keys")), (tag!("entropy"), tag!("entropy"))];
-const CARES: usize = CONN_CAPS.len();
+const CONN_CAPS: [(u64, u64); 3] = [(tag!("keys"), tag!("keys")), (tag!("entropy"), tag!("entropy")), (tag!("fs"), tag!("fs"))];
+/// Revoked at login: the entropy actor and the file system.
+const AT_LOGIN: [usize; 2] = [1, 2];
+
+/// The profiles (SSH design, "What a session shell can reach"): the
+/// shell's name for each capability and the server's source of it.
+const ADMIN: [(u64, u64); 15] = [
+    (tag!("timer"), tag!("timer")),
+    (tag!("spawn"), tag!("spawn")),
+    (tag!("memory"), tag!("memory")),
+    (tag!("fs"), tag!("fs")),
+    (tag!("root"), tag!("admin")),
+    (tag!("names"), tag!("names")),
+    (tag!("tracer"), tag!("tracer")),
+    (tag!("net"), tag!("net")),
+    (tag!("net1"), tag!("net1")),
+    (tag!("net2"), tag!("net2")),
+    (tag!("net3"), tag!("net3")),
+    (tag!("web"), tag!("web")),
+    (tag!("web1"), tag!("web1")),
+    (tag!("web2"), tag!("web2")),
+    (tag!("web3"), tag!("web3")),
+];
+const USER: [(u64, u64); 6] = [
+    (tag!("timer"), tag!("timer")),
+    (tag!("spawn"), tag!("spawn")),
+    (tag!("memory"), tag!("memory")),
+    (tag!("fs"), tag!("fs")),
+    (tag!("root"), tag!("user")),
+    (tag!("net"), tag!("stats")),
+];
+pub const PROFILE_ADMIN: u64 = 1;
+pub const PROFILE_USER: u64 = 2;
+
+const CARES: usize = CONN_CAPS.len() + ADMIN.len();
 
 /// The badge of a connection actor's capability that the stack's routed
 /// events come through (0: from its server).
 pub const ROUTE: u64 = 1 << 63 | 3;
+/// Badges of the shell's capabilities to the connection actor: its
+/// terminal, and its report (`#done` when it exits).
+pub const TTY: u64 = 1 << 63 | 1;
+pub const BYE: u64 = 1 << 63 | 2;
 /// Badge of a connection actor's capability to its server: `SESS | i`.
 const SESS: u64 = 1 << 63 | 1 << 40;
 
-static mut NAMES: Names<14> = Names::new();
+static mut NAMES: Names<32> = Names::new();
 
-fn names() -> &'static mut Names<14> {
+fn names() -> &'static mut Names<32> {
     unsafe { &mut *core::ptr::addr_of_mut!(NAMES) }
 }
 
@@ -93,8 +142,19 @@ struct Session {
     conn: CapSlot,
     cdom: CapSlot,
     cact: CapSlot,
+    sdom: CapSlot,
+    shell: CapSlot,
     cares: [Option<Revocable>; CARES],
     down_c: u64,
+    down_s: u64,
+    /// 0 until login, then `PROFILE_ADMIN` or `PROFILE_USER`.
+    profile: u64,
+    /// The client asked for a shell.
+    shell_asked: bool,
+    /// Seconds since accept, until login.
+    age: u32,
+    /// Order of acceptance (the stack reuses connection numbers).
+    seq: u64,
     /// What the listener got before the connection was routed: the
     /// client sends its version line at once.
     early: [u8; 1024],
@@ -103,18 +163,38 @@ struct Session {
 }
 
 const NO_SESSION: Session =
-    Session { st: St::Free, conn_no: 0, conn_badge: 0, conn: NO_CAP, cdom: NO_CAP, cact: NO_CAP, cares: [None; CARES], down_c: 0, early: [0; 1024], early_len: 0, closed_early: false };
+    Session {
+    st: St::Free,
+    conn_no: 0,
+    conn_badge: 0,
+    conn: NO_CAP,
+    cdom: NO_CAP,
+    cact: NO_CAP,
+    sdom: NO_CAP,
+    shell: NO_CAP,
+    cares: [None; CARES],
+    down_c: 0,
+    down_s: 0,
+    profile: 0,
+    shell_asked: false,
+    age: 0,
+    seq: 0,
+    early: [0; 1024],
+    early_len: 0,
+    closed_early: false,
+};
 
 struct Server {
-    exec: Executor<8, 192>,
+    exec: Executor<8, 512>,
     timebase: u64,
     devices: u64,
     owed: u64,
     served: u64,
+    accepted: u64,
     sessions: [Session; MAX_CONNS],
 }
 
-static mut S: Server = Server { exec: Executor::new(), timebase: 0, devices: 0, owed: 0, served: 0, sessions: [NO_SESSION; MAX_CONNS] };
+static mut S: Server = Server { exec: Executor::new(), timebase: 0, devices: 0, owed: 0, served: 0, accepted: 0, sessions: [NO_SESSION; MAX_CONNS] };
 static mut CARE: [[MaybeUninit<Caretaker>; CARES]; MAX_CONNS] = [const { [const { MaybeUninit::uninit() }; CARES] }; MAX_CONNS];
 rt::caretaker_entry!(care_main);
 
@@ -134,7 +214,24 @@ fn server(d: &'static Delivery) {
     if d.kind == kind::REPLY && d.tag == tag!("down") {
         if let Some(i) = (0..MAX_CONNS).find(|&i| sess(i).st == St::Live && sess(i).down_c == d.badge) {
             end(i, "its connection actor went down");
+        } else if let Some(i) = (0..MAX_CONNS).find(|&i| sess(i).st == St::Live && sess(i).down_s != 0 && sess(i).down_s == d.badge) {
+            end(i, "its shell went down");
         }
+        return;
+    }
+    if d.kind == kind::REPLY && d.tag == tag!("tick") {
+        // Once a second: end connections that have not logged in in time.
+        for i in 0..MAX_CONNS {
+            let x = sess(i);
+            if (x.st == St::Starting || x.st == St::Live) && x.profile == 0 {
+                x.age += 1;
+                if x.age >= LOGIN_GRACE_S && x.st == St::Live {
+                    println!("sshd: connection {} did not log in within {} s", x.conn_no, LOGIN_GRACE_S);
+                    end(i, "no login in time");
+                }
+            }
+        }
+        tick();
         return;
     }
     match d.tag {
@@ -146,6 +243,7 @@ fn server(d: &'static Delivery) {
             if s.exec.spawn(listen(k)).is_err() {
                 println!("sshd: no room to start");
             }
+            tick();
         }
         t if t == tag!("conn") && d.badge == 0 && unsafe { ROLE } == Role::Unset => {
             unsafe { ROLE = Role::Conn };
@@ -179,11 +277,52 @@ fn server(d: &'static Delivery) {
         t if t == tag!("ended") && d.badge & !0xff == SESS => {
             let i = (d.badge & 0xff) as usize;
             if i < MAX_CONNS && sess(i).st == St::Live {
-                end(i, "the connection ended");
+                end(i, if d.data[0] == 1 { "the shell exited" } else { "the connection ended" });
+            }
+        }
+        t if t == tag!("logged_in") && d.badge & !0xff == SESS => {
+            let i = (d.badge & 0xff) as usize;
+            let p = d.data[0];
+            if i < MAX_CONNS && sess(i).st == St::Live && sess(i).profile == 0 && (p == PROFILE_ADMIN || p == PROFILE_USER) {
+                sess(i).profile = p;
+                if s.exec.spawn(logged_in(i)).is_err() {
+                    end(i, "no room after login");
+                }
+            }
+        }
+        t if t == tag!("shell") && d.badge & !0xff == SESS => {
+            let i = (d.badge & 0xff) as usize;
+            if i < MAX_CONNS && sess(i).st == St::Live && sess(i).profile != 0 && !sess(i).shell_asked {
+                sess(i).shell_asked = true;
+                if s.exec.spawn(open_shell(i)).is_err() {
+                    end(i, "no room to start a shell");
+                }
+            }
+        }
+        t if t == tag!("kill_conn") && d.badge == 0 => {
+            // From root (`crash ssh`): kill the actor domain of the oldest
+            // logged-in connection, as a fault in it would.
+            let Ok(k) = rt::keep(d.reply) else { return };
+            let oldest = (0..MAX_CONNS).filter(|&i| sess(i).st == St::Live && sess(i).profile != 0 && sess(i).cdom != NO_CAP).min_by_key(|&i| sess(i).seq);
+            match oldest {
+                Some(i) => {
+                    if s.exec.spawn(kill_conn(i, k)).is_err() {
+                        let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"busy");
+                    }
+                }
+                None => {
+                    let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"no SSH connection");
+                }
             }
         }
         _ => {}
     }
+}
+
+/// One `#tick` from the timer in a second.
+fn tick() {
+    let t = srv().timebase;
+    let _ = rt::send(cap(tag!("timer")), REPLY_NEW, &Message::with(tag!("after"), [t, tag!("tick"), 0, 0]));
 }
 
 fn listener_message() {
@@ -212,7 +351,8 @@ fn accept(d: &Delivery) {
     let Ok(c) = rt::keep(d.caps[0]) else { return };
     let free = (0..MAX_CONNS).find(|&i| sess(i).st == St::Free);
     let started = free.is_some_and(|i| {
-        *sess(i) = Session { st: St::Starting, conn_no: d.data[0], conn_badge: d.data[3], conn: c, ..NO_SESSION };
+        srv().accepted += 1;
+        *sess(i) = Session { st: St::Starting, conn_no: d.data[0], conn_badge: d.data[3], conn: c, seq: srv().accepted, ..NO_SESSION };
         srv().exec.spawn(setup(i)).is_ok()
     });
     if !started {
@@ -252,10 +392,7 @@ async fn wire_up(i: usize) -> Result<(), Error> {
     sess(i).cdom = cdom;
     sess(i).cact = cact;
     for (k, &(_, source)) in CONN_CAPS.iter().enumerate() {
-        let target = rt::mint(cap(source), 0, rights::SEND)?;
-        let state = unsafe { (*core::ptr::addr_of_mut!(CARE))[i][k].as_mut_ptr() };
-        let r = rt::caretaker::caretaker(cap(tag!("spawn")), cap(tag!("domain")), care_main as *const () as u64, state, target).await?;
-        sess(i).cares[k] = Some(r);
+        care(i, k, source).await?;
     }
     let x = sess(i);
     named(cact, [(tag!("conn"), x.conn), (tag!("server"), rt::mint(cap(tag!("self")), SESS | i as u64, rights::SEND)?)])?;
@@ -273,6 +410,110 @@ async fn wire_up(i: usize) -> Result<(), Error> {
     srv().served += 1;
     println!("sshd: connection {} started ({} so far)", x.conn_no, srv().served);
     Ok(())
+}
+
+/// A caretaker in slot `k` of connection `i` in front of our `source`
+/// (none if we have no such capability).
+async fn care(i: usize, k: usize, source: u64) -> Result<(), Error> {
+    let src = cap(source);
+    if src == NO_CAP {
+        return Ok(());
+    }
+    let target = rt::mint(src, 0, rights::SEND)?;
+    let state = unsafe { (*core::ptr::addr_of_mut!(CARE))[i][k].as_mut_ptr() };
+    let r = rt::caretaker::caretaker(cap(tag!("spawn")), cap(tag!("domain")), care_main as *const () as u64, state, target).await?;
+    sess(i).cares[k] = Some(r);
+    Ok(())
+}
+
+async fn revoke(r: Revocable) -> bool {
+    let ok = match ask(r.revoke, &Message::new(tag!("revoke"))) {
+        Ok(a) => a.await.tag == tag!("ok"),
+        Err(_) => false,
+    };
+    let _ = rt::drop_cap(r.revoke);
+    ok
+}
+
+/// After login the connection actor needs neither entropy nor files.
+async fn logged_in(i: usize) {
+    let p = sess(i).profile;
+    println!("sshd: connection {} logged in with the {} profile", sess(i).conn_no, if p == PROFILE_ADMIN { "admin" } else { "user" });
+    for k in AT_LOGIN {
+        if let Some(r) = sess(i).cares[k].take() {
+            revoke(r).await;
+        }
+    }
+}
+
+/// The client asked for a shell: load one under our domain and wire it
+/// with the profile's capabilities and the connection actor as its
+/// terminal.
+async fn open_shell(i: usize) {
+    if let Err(e) = shell_up(i).await {
+        println!("sshd: connection {}: no shell: {:?}", sess(i).conn_no, e);
+        end(i, "the shell could not start");
+    }
+}
+
+async fn shell_up(i: usize) -> Result<(), Error> {
+    let (sdom, shell) = load("shell").await?;
+    let x = sess(i);
+    x.sdom = sdom;
+    x.shell = shell;
+    let profile: &[(u64, u64)] = if x.profile == PROFILE_ADMIN { &ADMIN } else { &USER };
+    let base = CONN_CAPS.len();
+    for (k, &(_, source)) in profile.iter().enumerate() {
+        care(i, base + k, source).await?;
+    }
+    let x = sess(i);
+    let cact = x.cact;
+    rt::send(shell, NO_CAP, &Message::with(tag!("start"), [srv().timebase]))?;
+    // Capabilities with GRANT are copied when sent: drop ours afterwards.
+    let tty = rt::mint(cact, TTY, rights::SEND | rights::GRANT)?;
+    let own = rt::mint(sdom, 0, rights::SPAWN | rights::GRANT)?;
+    let wired = (|| {
+        named(shell, [(tag!("console"), rt::mint(cact, TTY, rights::SEND)?), (tag!("tty"), tty)])?;
+        named(shell, [(tag!("report"), rt::mint(cact, BYE, rights::SEND)?), (tag!("domain"), own)])?;
+        for (k, &(name, _)) in profile.iter().enumerate() {
+            if let Some(r) = x.cares[base + k] {
+                named(shell, [(name, r.forward), (0, NO_CAP)])?;
+            }
+        }
+        named(cact, [(tag!("shell"), rt::mint(shell, 0, rights::SEND)?), (0, NO_CAP)])?;
+        rt::send(cact, NO_CAP, &Message::new(tag!("shell")))
+    })();
+    let _ = rt::drop_cap(tty);
+    let _ = rt::drop_cap(own);
+    wired?;
+    let mut m = Message::new(tag!("monitor"));
+    m.caps[0] = shell;
+    x.down_s = rt::send(cap(tag!("spawn")), REPLY_NEW, &m)?;
+    let devices = srv().devices;
+    rt::send(shell, NO_CAP, &Message::with(tag!("ready"), [devices & 1, devices >> 1 & 1]))?;
+    let n = x.cares.iter().filter(|c| c.is_some()).count();
+    println!("sshd: connection {}: shell started ({} caretaker(s) in use)", x.conn_no, n);
+    Ok(())
+}
+
+/// `crash ssh`: kill connection `i`'s actor domain; its `#down` then
+/// ends the connection like any fault.
+async fn kill_conn(i: usize, k: CapSlot) {
+    let x = sess(i);
+    let no = x.conn_no;
+    let mut m = Message::new(tag!("kill"));
+    m.caps[0] = x.cdom;
+    let ok = match ask(cap(tag!("spawn")), &m) {
+        Ok(a) => a.await.tag == tag!("ok"),
+        Err(_) => false,
+    };
+    if ok {
+        println!("sshd: connection {}'s actor domain killed on request", no);
+        let _ = rt::send(k, NO_CAP, &Message::with(tag!("killed"), [no]));
+    } else {
+        let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"the kill failed");
+    }
+    let _ = rt::drop_cap(k);
 }
 
 /// Route connection `i` to its actor, then hand the actor what the
@@ -308,29 +549,28 @@ fn end(i: usize, why: &'static str) {
     }
     x.st = St::Ending;
     x.down_c = 0;
+    x.down_s = 0;
     if srv().exec.spawn(teardown(i, why)).is_err() {
         println!("sshd: no room to tear connection {} down", i);
     }
 }
 
 async fn teardown(i: usize, why: &'static str) {
-    let x = sess(i);
     let mut revoked = 0;
     for k in 0..CARES {
-        if let Some(r) = x.cares[k].take() {
-            if let Ok(a) = ask(r.revoke, &Message::new(tag!("revoke"))) {
-                if a.await.tag == tag!("ok") {
-                    revoked += 1;
-                }
+        if let Some(r) = sess(i).cares[k].take() {
+            if revoke(r).await {
+                revoked += 1;
             }
-            let _ = rt::drop_cap(r.revoke);
         }
     }
-    let x = sess(i);
     let mut killed = 0;
-    if x.cdom != NO_CAP {
+    for dom in [sess(i).sdom, sess(i).cdom] {
+        if dom == NO_CAP {
+            continue;
+        }
         let mut m = Message::new(tag!("kill"));
-        m.caps[0] = x.cdom;
+        m.caps[0] = dom;
         if let Ok(a) = ask(cap(tag!("spawn")), &m) {
             if a.await.tag == tag!("ok") {
                 killed += 1;
@@ -341,7 +581,7 @@ async fn teardown(i: usize, why: &'static str) {
     if x.conn != NO_CAP {
         let _ = rt::send(x.conn, NO_CAP, &Message::new(tag!("close")));
     }
-    for c in [x.conn, x.cdom, x.cact] {
+    for c in [x.conn, x.cdom, x.cact, x.sdom, x.shell] {
         if c != NO_CAP {
             let _ = rt::drop_cap(c);
         }

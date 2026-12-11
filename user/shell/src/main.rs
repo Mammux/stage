@@ -28,7 +28,8 @@
 //! `crash fs` ask the root actor, which supervises the block driver and
 //! the file system (direction 11), to make that service fault; it answers
 //! once it has restarted it, and the next `ls` or `run` works without a
-//! reboot. `names` lists what the name server has registered. `ping`, `netstat` and `netloss` ask
+//! reboot. `crash ssh` has the SSH server kill its oldest logged-in
+//! connection's actor domain. `names` lists what the name server has registered. `ping`, `netstat` and `netloss` ask
 //! the TCP/IP stack. `ls` asks the file system actor through a caretaker
 //! (direction 10, revocation); `revoke` asks the root actor to revoke that
 //! capability, after which `ls` fails with `Dead`. `run` asks the root
@@ -265,6 +266,7 @@ async fn crash_service(name: [u8; 128], len: usize) {
     match d.tag {
         t if t == tag!("restarted") => say!("crash {}: the supervisor restarted {} (restart {})", service, service, d.data[0]),
         t if t == tag!("failed") => say!("crash {}: {}", service, core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        t if t == tag!("killed") => say!("crash {}: connection {}'s actor domain killed", service, d.data[0]),
         _ => say!("crash {}: no answer", service),
     }
 }
@@ -524,7 +526,7 @@ fn run(cmd: &str) {
         return prompt();
     }
     match word {
-        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
+        "help" => say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit"),
         "ls" | "run" | "revoke" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),

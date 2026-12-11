@@ -95,6 +95,10 @@ impl<'a> R<'a> {
         let n = self.u32()? as usize;
         self.take(n)
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.p >= self.b.len()
+    }
 }
 
 /// Whether the comma-separated `list` names `name`.
@@ -105,4 +109,32 @@ pub fn has(list: &[u8], name: &[u8]) -> bool {
 /// The first name of the client's `list` that is also in ours.
 pub fn first_common<'a>(client: &'a [u8], ours: &[&[u8]]) -> Option<&'a [u8]> {
     client.split(|&b| b == b',').find(|n| ours.contains(n))
+}
+
+/// Standard base64 (RFC 4648) into `out`; the length, or None if `s` is
+/// not base64 or does not fit.
+pub fn base64(s: &[u8], out: &mut [u8]) -> Option<usize> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let s = match s.iter().position(|&c| c == b'=') {
+        Some(p) => &s[..p],
+        None => s,
+    };
+    let (mut acc, mut bits, mut n) = (0u32, 0, 0);
+    for &c in s {
+        acc = acc << 6 | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            *out.get_mut(n)? = (acc >> bits) as u8;
+            n += 1;
+        }
+    }
+    Some(n)
 }

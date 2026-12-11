@@ -557,22 +557,61 @@ async fn start_server(i: usize) -> Result<Child, Error> {
 async fn start_sshd() -> Result<Child, Error> {
     let (dom, t) = load_program("sshd").await?;
     let up = async {
+        let g = rights::SEND | rights::GRANT;
+        let fs = if b().disk { rt::mint(sup().actor(FS), CLIENT | 13, g)? } else { NO_CAP };
+        let net = b().net;
+        let mint_if = |slot: CapSlot, badge: u64| if net && slot != NO_CAP { rt::mint(slot, badge, g) } else { Ok(NO_CAP) };
+        let sh = b().net_shards;
+        let w = b().web;
+        let names = match b().names {
+            Some(n) => rt::mint(n.lookup, 0, g)?,
+            None => NO_CAP,
+        };
+        // Capabilities with GRANT are copied when sent: ours are dropped
+        // after the grants. The connection actor's (keys, entropy, fs for
+        // authorized_keys), then the profiles' sources (SSH design, step 7).
         let copied = [
             only(dom, rights::SPAWN | rights::GRANT),
-            only(t, rights::SEND | rights::GRANT),
-            only(SPAWN, rights::SEND | rights::GRANT),
-            rt::mint(b().sshkeys, CLIENT | 17, rights::SEND | rights::GRANT)?,
-            rt::mint(b().entropy, CLIENT | 16, rights::SEND | rights::GRANT)?,
+            only(t, g),
+            only(SPAWN, g),
+            rt::mint(b().sshkeys, CLIENT | 17, g)?,
+            rt::mint(b().entropy, CLIENT | 16, g)?,
+            only(TIMER, g),
+            only(MEMORY, g),
+            fs,
+            rt::mint(SELF, ROOT_USER, g)?,
+            rt::mint(SELF, ROOT_ADMIN, g)?,
+            mint_if(b().net_stack, CLIENT | STATS_BADGE | 18)?,
+            mint_if(b().net_stack, CLIENT | 18)?,
+            names,
+            only(TRACER, g),
+            mint_if(sh[1], CLIENT | 18)?,
+            mint_if(sh[2], CLIENT | 18)?,
+            mint_if(sh[3], CLIENT | 18)?,
+            mint_if(w[0], CLIENT | 18)?,
+            mint_if(w[1], CLIENT | 18)?,
+            mint_if(w[2], CLIENT | 18)?,
+            mint_if(w[3], CLIENT | 18)?,
         ];
-        let [own, me, spawn, keys, entropy] = copied;
+        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3] = copied;
         let granted = (|| {
             named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
             named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
             named(t, [(tag!("spawn"), spawn), (tag!("keys"), keys)])?;
-            named(t, [(tag!("entropy"), entropy), (0, NO_CAP)])
+            named(t, [(tag!("entropy"), entropy), (tag!("timer"), timer)])?;
+            named(t, [(tag!("memory"), memory), (tag!("fs"), fs)])?;
+            named(t, [(tag!("user"), user), (tag!("admin"), admin)])?;
+            named(t, [(tag!("stats"), stats), (tag!("net"), full)])?;
+            named(t, [(tag!("names"), names), (tag!("tracer"), tracer)])?;
+            named(t, [(tag!("net1"), n1), (tag!("net2"), n2)])?;
+            named(t, [(tag!("net3"), n3), (tag!("web"), w0)])?;
+            named(t, [(tag!("web1"), w1), (tag!("web2"), w2)])?;
+            named(t, [(tag!("web3"), w3), (0, NO_CAP)])
         })();
         for c in copied {
-            let _ = rt::drop_cap(c);
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
         }
         granted.map_err(|_| Error::BadCap)?;
         let devices = b().disk as u64 | (b().net as u64) << 1;
@@ -980,12 +1019,22 @@ fn crash(d: &Delivery) {
     }
     // SAFETY: the payload belongs to this delivery.
     let label = core::str::from_utf8(unsafe { d.payload() }).unwrap_or("");
+    if label == "ssh" {
+        // SSH design, step 7: kill the domain of the oldest SSH
+        // connection's actor (a parser fault, as far as sshd can tell).
+        // sshd answers the asker: `#killed(connection)` or `#failed`.
+        let actor = srvsup().actor(SSHD);
+        if actor == NO_CAP || rt::send(actor, d.reply, &Message::new(tag!("kill_conn"))).is_err() {
+            refuse(b"sshd is not running");
+        }
+        return;
+    }
     let found = match sup().index(label).filter(|_| b().disk) {
         Some(i) => Some((0, i)),
         None => netsup().index(label).filter(|_| b().net).map(|i| (1, i)),
     };
     let Some((which, i)) = found else {
-        return refuse(b"no such service (try blk, fs, net, web, web1..web3)");
+        return refuse(b"no such service (try blk, fs, net, web, web1..web3, ssh)");
     };
     if b().crash.is_some() {
         return refuse(b"busy");

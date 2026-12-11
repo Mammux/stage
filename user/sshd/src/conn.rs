@@ -16,10 +16,23 @@
 //! - Randomness: one 32-byte seed from the entropy actor, then a ChaCha20
 //!   generator of its own.
 //!
-//! After the transport, step 6 answers `ssh-userauth` and refuses every
-//! authentication request (step 7 adds public-key login and channels).
+//! - Login (RFC 4252, step 7): `publickey` with `ssh-ed25519` only,
+//!   against `authorized_keys`, read once through a file system caretaker
+//!   before the key exchange. A query without a signature gets PK_OK if
+//!   the key is listed; a signed request is checked over the session
+//!   identifier. The line's `stage-profile=admin|user` (default user)
+//!   fixes the profile, which the server is told (`#logged_in`). Six
+//!   failures end the connection.
+//! - The connection protocol (RFC 4254): one `session` channel, with
+//!   `pty-req`, `shell` and `window-change`; everything else is refused.
+//!   `shell` makes the server start the session shell, whose terminal we
+//!   are: channel data goes to it as `#bytes` (CR LF, CR NUL and bare LF
+//!   become CR), its `#write` comes back as channel data within the
+//!   client's window. We give the client a 64 KiB window and top it up
+//!   as the shell takes the bytes. When the shell exits we send
+//!   `exit-status`, EOF and CLOSE.
 
-use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
+use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::println;
 use sshcrypto::cipher::{ChachaPoly, TAG_LEN};
@@ -27,8 +40,8 @@ use sshcrypto::kex;
 use sshcrypto::rng::Rng;
 use sshcrypto::sha2::{Digest, Sha256};
 
-use crate::wire::{first_common, has, R, W};
-use crate::{cap, ROUTE};
+use crate::wire::{base64, first_common, has, R, W};
+use crate::{cap, BYE, PROFILE_ADMIN, PROFILE_USER, ROUTE, TTY};
 
 const VERSION: &[u8] = b"SSH-2.0-Stage_0.1";
 const KEX_ALGS: [&[u8]; 3] = [b"mlkem768x25519-sha256", b"curve25519-sha256", b"curve25519-sha256@libssh.org"];
@@ -46,6 +59,15 @@ const INITIAL_CREDIT: usize = 4096;
 /// Rekey after this many bytes in either direction.
 const REKEY_BYTES: u64 = 1 << 30;
 const ROUTE_BATCH: u64 = 8;
+/// The channel window we give the client, and the largest data packet.
+const WINDOW: u32 = 64 * 1024;
+const CHAN_MAX_PACKET: u32 = 32 * 1024;
+/// Shell output waiting for the client's window.
+const CHOUT_MAX: usize = 32 * 1024;
+/// `authorized_keys`: at most this long and this many keys.
+const AUTH_MAX: usize = 8192;
+const MAX_KEYS: usize = 32;
+const MAX_ATTEMPTS: u32 = 6;
 
 // Message numbers.
 const DISCONNECT: u8 = 1;
@@ -61,14 +83,28 @@ const KEX_ECDH_INIT: u8 = 30;
 const KEX_ECDH_REPLY: u8 = 31;
 const USERAUTH_REQUEST: u8 = 50;
 const USERAUTH_FAILURE: u8 = 51;
+const USERAUTH_SUCCESS: u8 = 52;
+const USERAUTH_PK_OK: u8 = 60;
 const GLOBAL_REQUEST: u8 = 80;
 const REQUEST_FAILURE: u8 = 82;
+const CHANNEL_OPEN: u8 = 90;
+const CHANNEL_OPEN_CONFIRMATION: u8 = 91;
+const CHANNEL_OPEN_FAILURE: u8 = 92;
+const CHANNEL_WINDOW_ADJUST: u8 = 93;
+const CHANNEL_DATA: u8 = 94;
+const CHANNEL_EXTENDED_DATA: u8 = 95;
+const CHANNEL_EOF: u8 = 96;
+const CHANNEL_CLOSE: u8 = 97;
+const CHANNEL_REQUEST: u8 = 98;
+const CHANNEL_SUCCESS: u8 = 99;
+const CHANNEL_FAILURE: u8 = 100;
 
 // Disconnect reasons.
 const PROTOCOL_ERROR: u32 = 2;
 const KEY_EXCHANGE_FAILED: u32 = 3;
 const MAC_ERROR: u32 = 5;
 const SERVICE_NOT_AVAILABLE: u32 = 7;
+const NO_MORE_AUTH_METHODS: u32 = 14;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -88,7 +124,9 @@ pub struct Conn {
     server: CapSlot,
     keys: CapSlot,
     entropy: CapSlot,
-    exec: Executor<2, 256>,
+    fs: CapSlot,
+    shell: CapSlot,
+    exec: Executor<2, 512>,
     rng: Option<Rng>,
     host_pub: [u8; 32],
     phase: Phase,
@@ -135,7 +173,42 @@ pub struct Conn {
     routed: bool,
     held_len: usize,
     held_closed: bool,
+    // Login.
+    keys_pub: [[u8; 32]; MAX_KEYS],
+    keys_admin: [bool; MAX_KEYS],
+    nkeys: usize,
+    attempts: u32,
+    /// 0 until login, then the profile.
+    profile: u64,
+    // The session channel.
+    chan: bool,
+    peer_chan: u32,
+    peer_window: u64,
+    peer_max: u32,
+    /// Window we still give the client, and what the shell has taken
+    /// since we last topped it up.
+    our_window: u32,
+    taken: u32,
+    shell_asked: bool,
+    cr: bool,
+    cols: u32,
+    rows: u32,
+    pend_len: usize,
+    chout_len: usize,
+    dropped: u64,
+    /// A shell's `#flush`, answered once its output is on its way.
+    flush_waiter: CapSlot,
+    /// The shell exited: close the channel once its output is out.
+    exit_pending: bool,
+    sent_close: bool,
 }
+
+/// Channel data for the shell, not yet taken (fits the whole window).
+static mut PEND: [u8; WINDOW as usize] = [0; WINDOW as usize];
+/// The shell's output, not yet in channel data.
+static mut CHOUT: [u8; CHOUT_MAX] = [0; CHOUT_MAX];
+/// `authorized_keys` as read.
+static mut AUTH: [u8; AUTH_MAX] = [0; AUTH_MAX];
 
 static mut HELD: [u8; 8192] = [0; 8192];
 
@@ -144,6 +217,8 @@ pub static mut C: Conn = Conn {
     server: NO_CAP,
     keys: NO_CAP,
     entropy: NO_CAP,
+    fs: NO_CAP,
+    shell: NO_CAP,
     exec: Executor::new(),
     rng: None,
     host_pub: [0; 32],
@@ -180,6 +255,27 @@ pub static mut C: Conn = Conn {
     routed: false,
     held_len: 0,
     held_closed: false,
+    keys_pub: [[0; 32]; MAX_KEYS],
+    keys_admin: [false; MAX_KEYS],
+    nkeys: 0,
+    attempts: 0,
+    profile: 0,
+    chan: false,
+    peer_chan: 0,
+    peer_window: 0,
+    peer_max: 0,
+    our_window: 0,
+    taken: 0,
+    shell_asked: false,
+    cr: false,
+    cols: 0,
+    rows: 0,
+    pend_len: 0,
+    chout_len: 0,
+    dropped: 0,
+    flush_waiter: NO_CAP,
+    exit_pending: false,
+    sent_close: false,
 };
 
 fn me() -> &'static mut Conn {
@@ -195,8 +291,42 @@ pub fn handle(d: &'static Delivery) {
     if c.exec.deliver(d) {
         return;
     }
+    if d.kind == kind::REPLY && d.tag == tag!("writable") {
+        // The shell's mailbox has room again.
+        return to_shell();
+    }
     match (d.badge, d.tag) {
         (0, t) if t == tag!("conn") => start(),
+        (0, t) if t == tag!("shell") => {
+            // The server started the shell: we are its terminal.
+            c.shell = cap(tag!("shell"));
+            to_shell();
+        }
+        (TTY, t) if t == tag!("write") => {
+            // SAFETY: the payload belongs to this delivery.
+            let p = unsafe { d.payload() };
+            let chout = unsafe { &mut *core::ptr::addr_of_mut!(CHOUT) };
+            let n = p.len().min(CHOUT_MAX - c.chout_len);
+            chout[c.chout_len..c.chout_len + n].copy_from_slice(&p[..n]);
+            c.chout_len += n;
+            c.dropped += (p.len() - n) as u64;
+            pump();
+        }
+        (TTY, t) if t == tag!("flush") => {
+            if c.chout_len == 0 {
+                let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
+            } else {
+                if c.flush_waiter != NO_CAP {
+                    let _ = rt::send(c.flush_waiter, NO_CAP, &Message::new(tag!("ok")));
+                    let _ = rt::drop_cap(c.flush_waiter);
+                }
+                c.flush_waiter = rt::keep(d.reply).unwrap_or(NO_CAP);
+            }
+        }
+        (BYE, t) if t == tag!("done") => {
+            c.exit_pending = true;
+            pump();
+        }
         // What the listener got first, from the server.
         (0, t) if t == tag!("data") => received(unsafe { d.payload() }),
         (0, t) if t == tag!("closed") => finish("the peer closed"),
@@ -229,6 +359,7 @@ pub fn handle(d: &'static Delivery) {
             c.unacked = c.unacked.saturating_sub(d.data[1] as usize);
             routed_message();
             flush();
+            pump();
         }
         (ROUTE, t) if t == tag!("closed") => {
             routed_message();
@@ -248,6 +379,7 @@ fn start() {
     c.server = cap(tag!("server"));
     c.keys = cap(tag!("keys"));
     c.entropy = cap(tag!("entropy"));
+    c.fs = cap(tag!("fs"));
     // Our version first; the client sends its own without waiting.
     out(VERSION);
     out(b"\r\n");
@@ -272,11 +404,101 @@ async fn seed() {
     let (Some(s), Some(p)) = (seed, public) else {
         return finish("no entropy or host key");
     };
+    // Input waits until the generator is there, so read the keys first.
+    let n = read_authorized().await;
+    parse_authorized(n);
     let c = me();
     c.rng = Some(Rng::new(s));
     c.host_pub = p;
     send_kexinit();
     process();
+}
+
+/// Read `authorized_keys` into `AUTH`; its length (0 if none).
+async fn read_authorized() -> usize {
+    let fs = me().fs;
+    if fs == NO_CAP {
+        return 0;
+    }
+    let (index, len) = match ask_buf(fs, &Message::new(tag!("open")), b"authorized_keys") {
+        Ok(a) => {
+            let d = a.await;
+            if d.tag != tag!("file") {
+                return 0;
+            }
+            (d.data[0], (d.data[1] as usize).min(AUTH_MAX))
+        }
+        Err(_) => return 0,
+    };
+    let mut off = 0;
+    while off < len {
+        let Ok(a) = ask(fs, &Message::with(tag!("read"), [index, off as u64])) else { return 0 };
+        let d = a.await;
+        let p = d.payload();
+        if d.tag != tag!("done") || d.data[0] != 0 || p.is_empty() {
+            return 0;
+        }
+        let n = p.len().min(len - off);
+        let auth = unsafe { &mut *core::ptr::addr_of_mut!(AUTH) };
+        auth[off..off + n].copy_from_slice(&p[..n]);
+        off += n;
+    }
+    len
+}
+
+/// `[stage-profile=admin|user] ssh-ed25519 <base64> [comment]` lines.
+fn parse_authorized(n: usize) {
+    let c = me();
+    let auth = unsafe { &*core::ptr::addr_of!(AUTH) };
+    for line in auth[..n].split(|&b| b == b'\n') {
+        let mut words = line.split(|&b| b == b' ' || b == b'\t').filter(|w| !w.is_empty());
+        let Some(mut w) = words.next() else { continue };
+        if w.starts_with(b"#") {
+            continue;
+        }
+        let mut admin = false;
+        if let Some(p) = w.strip_prefix(b"stage-profile=") {
+            admin = p == b"admin";
+            let Some(next) = words.next() else { continue };
+            w = next;
+        }
+        let (true, Some(b64)) = (w == HOSTKEY, words.next()) else { continue };
+        let mut blob = [0u8; 64];
+        if let (Some(51), Some(k)) = (base64(b64, &mut blob), key_of(&blob[..51])) {
+            if c.nkeys < MAX_KEYS {
+                c.keys_pub[c.nkeys] = k;
+                c.keys_admin[c.nkeys] = admin;
+                c.nkeys += 1;
+            }
+        }
+    }
+    println!("sshd: {} key(s) allowed to log in", c.nkeys);
+}
+
+/// The Ed25519 key in an `ssh-ed25519` public key blob.
+fn key_of(blob: &[u8]) -> Option<[u8; 32]> {
+    let mut r = R::new(blob);
+    if r.string()? != HOSTKEY {
+        return None;
+    }
+    let k = r.string()?;
+    if !r.is_empty() {
+        return None;
+    }
+    k.try_into().ok()
+}
+
+/// Is `key` listed, and as admin? Every entry is compared, in constant
+/// time.
+fn listed(key: &[u8; 32]) -> Option<bool> {
+    let c = me();
+    let mut found = None;
+    for i in 0..c.nkeys {
+        if sshcrypto::ct_eq(&c.keys_pub[i], key) {
+            found = Some(c.keys_admin[i]);
+        }
+    }
+    found
 }
 
 /// One message from the stack dealt with: its credit back in batches.
@@ -489,14 +711,16 @@ fn disconnect(reason: u32, why: &str) {
     finish(why);
 }
 
-/// Tell the server the connection is over (once).
+/// Tell the server the connection is over (once): `#ended(1)` if the
+/// shell exited, `#ended(0)` otherwise.
 fn finish(why: &str) {
     let c = me();
     if !c.ended {
         c.ended = true;
         println!("sshd: connection over: {}", why);
         c.phase = Phase::Closed;
-        let _ = rt::send_buf(c.server, NO_CAP, &Message::new(tag!("ended")), why.as_bytes());
+        let code = c.exit_pending as u64;
+        let _ = rt::send_buf(c.server, NO_CAP, &Message::with(tag!("ended"), [code]), why.as_bytes());
     }
 }
 
@@ -509,6 +733,9 @@ fn message(p: &[u8], seq: u32) {
     // but the exchange's own messages until the first one ends.
     if c.strict && c.kexes == 0 && !kex_msg {
         return disconnect(PROTOCOL_ERROR, "unexpected message during strict key exchange");
+    }
+    if p[0] >= CHANNEL_OPEN && c.profile == 0 {
+        return disconnect(PROTOCOL_ERROR, "channel message before login");
     }
     match p[0] {
         DISCONNECT => {
@@ -533,14 +760,41 @@ fn message(p: &[u8], seq: u32) {
                 _ => disconnect(SERVICE_NOT_AVAILABLE, "no such service"),
             }
         }
-        USERAUTH_REQUEST => {
-            // Step 6 stops here: no method succeeds yet.
-            let mut b = [0u8; 32];
-            let mut w = W::new(&mut b);
-            w.u8(USERAUTH_FAILURE).string(b"publickey").bool(false);
-            let n = w.n;
-            send(&b[..n]);
+        USERAUTH_REQUEST => userauth(p),
+        CHANNEL_OPEN => channel_open(p),
+        CHANNEL_WINDOW_ADJUST => {
+            let mut r = R::new(&p[1..]);
+            if let (Some(0), Some(n), true) = (r.u32(), r.u32(), c.chan) {
+                c.peer_window = (c.peer_window + n as u64).min(u32::MAX as u64);
+                pump();
+            }
         }
+        CHANNEL_DATA | CHANNEL_EXTENDED_DATA => {
+            let mut r = R::new(&p[1..]);
+            let _ = r.u32();
+            if p[0] == CHANNEL_EXTENDED_DATA {
+                let _ = r.u32();
+            }
+            let Some(data) = r.string() else { return disconnect(PROTOCOL_ERROR, "bad channel data") };
+            if !c.chan || data.len() > c.our_window as usize {
+                return disconnect(PROTOCOL_ERROR, "channel data beyond the window");
+            }
+            c.our_window -= data.len() as u32;
+            if p[0] == CHANNEL_DATA {
+                input(data);
+            } else {
+                c.taken += data.len() as u32;
+            }
+            to_shell();
+        }
+        CHANNEL_EOF | CHANNEL_SUCCESS | CHANNEL_FAILURE => {}
+        CHANNEL_CLOSE => {
+            if c.chan && !c.sent_close {
+                close_channel();
+            }
+            finish("the client closed the channel");
+        }
+        CHANNEL_REQUEST => channel_request(p),
         GLOBAL_REQUEST => {
             let mut r = R::new(&p[1..]);
             let _ = r.string();
@@ -758,4 +1012,239 @@ fn newkeys() {
     } else {
         println!("sshd: keys exchanged again (exchange {})", c.kexes);
     }
+    pump();
+}
+
+// ---- Login ----------------------------------------------------------------
+
+fn userauth(p: &[u8]) {
+    let c = me();
+    if c.profile != 0 {
+        // Requests after success are ignored (RFC 4252, section 5.1).
+        return;
+    }
+    let mut r = R::new(&p[1..]);
+    let (Some(user), Some(service), Some(method)) = (r.string(), r.string(), r.string()) else {
+        return disconnect(PROTOCOL_ERROR, "bad USERAUTH_REQUEST");
+    };
+    if method == b"none" {
+        return auth_failure(false);
+    }
+    if service != b"ssh-connection" || method != b"publickey" {
+        return auth_failure(true);
+    }
+    let (Some(signed), Some(alg), Some(blob)) = (r.bool(), r.string(), r.string()) else {
+        return disconnect(PROTOCOL_ERROR, "bad publickey request");
+    };
+    let key = if alg == HOSTKEY { key_of(blob) } else { None };
+    let found = key.as_ref().and_then(listed);
+    if !signed {
+        // A query: is this key worth signing with?
+        if found.is_none() {
+            println!("sshd: refused a public key that is not in authorized_keys");
+            return auth_failure(true);
+        }
+        let mut b = [0u8; 128];
+        let mut w = W::new(&mut b);
+        w.u8(USERAUTH_PK_OK).string(alg).string(blob);
+        let n = w.n;
+        return send(&b[..n]);
+    }
+    let (Some(key), Some(admin), Some(sig_blob)) = (key, found, r.string()) else {
+        println!("sshd: refused a public key that is not in authorized_keys");
+        return auth_failure(true);
+    };
+    let mut sr = R::new(sig_blob);
+    let (Some(HOSTKEY), Some(sig)) = (sr.string(), sr.string()) else {
+        return auth_failure(true);
+    };
+    // What the client signed (RFC 4252, section 7).
+    let Some(sid) = c.session_id else { return auth_failure(true) };
+    let mut data = [0u8; 1024];
+    let mut w = W::new(&mut data);
+    w.string(&sid).u8(USERAUTH_REQUEST).string(user).string(service).string(b"publickey").bool(true).string(alg).string(blob);
+    let n = w.n;
+    if n >= data.len() || !sshcrypto::ed25519::verify(&key, &data[..n], sig) {
+        println!("sshd: a login signature did not check");
+        return auth_failure(true);
+    }
+    send(&[USERAUTH_SUCCESS]);
+    c.profile = if admin { PROFILE_ADMIN } else { PROFILE_USER };
+    let _ = rt::send(c.server, NO_CAP, &Message::with(tag!("logged_in"), [c.profile]));
+}
+
+/// USERAUTH_FAILURE, or the end after too many.
+fn auth_failure(counts: bool) {
+    let c = me();
+    if counts {
+        c.attempts += 1;
+        if c.attempts >= MAX_ATTEMPTS {
+            return disconnect(NO_MORE_AUTH_METHODS, "too many authentication failures");
+        }
+    }
+    let mut b = [0u8; 32];
+    let mut w = W::new(&mut b);
+    w.u8(USERAUTH_FAILURE).string(b"publickey").bool(false);
+    let n = w.n;
+    send(&b[..n]);
+}
+
+// ---- The session channel ------------------------------------------------
+
+fn channel_open(p: &[u8]) {
+    let c = me();
+    let mut r = R::new(&p[1..]);
+    let (Some(kind), Some(sender), Some(window), Some(max)) = (r.string(), r.u32(), r.u32(), r.u32()) else {
+        return disconnect(PROTOCOL_ERROR, "bad CHANNEL_OPEN");
+    };
+    let mut b = [0u8; 96];
+    let mut w = W::new(&mut b);
+    if kind == b"session" && !c.chan {
+        c.chan = true;
+        c.peer_chan = sender;
+        c.peer_window = window as u64;
+        c.peer_max = max;
+        c.our_window = WINDOW;
+        w.u8(CHANNEL_OPEN_CONFIRMATION).u32(sender).u32(0).u32(WINDOW).u32(CHAN_MAX_PACKET);
+    } else {
+        // SSH_OPEN_ADMINISTRATIVELY_PROHIBITED.
+        w.u8(CHANNEL_OPEN_FAILURE).u32(sender).u32(1).string(b"one session channel only").string(b"");
+    }
+    let n = w.n;
+    send(&b[..n]);
+}
+
+fn channel_request(p: &[u8]) {
+    let c = me();
+    let mut r = R::new(&p[1..]);
+    let (Some(0), Some(kind), Some(want_reply), true) = (r.u32(), r.string(), r.bool(), c.chan) else {
+        return disconnect(PROTOCOL_ERROR, "bad CHANNEL_REQUEST");
+    };
+    let ok = match kind {
+        b"pty-req" => {
+            let (_term, cols, rows) = (r.string(), r.u32(), r.u32());
+            c.cols = cols.unwrap_or(0);
+            c.rows = rows.unwrap_or(0);
+            true
+        }
+        b"window-change" => {
+            // Recorded; the shell has no use for it yet.
+            c.cols = r.u32().unwrap_or(c.cols);
+            c.rows = r.u32().unwrap_or(c.rows);
+            true
+        }
+        b"shell" if !c.shell_asked => {
+            c.shell_asked = true;
+            let _ = rt::send(c.server, NO_CAP, &Message::new(tag!("shell")));
+            true
+        }
+        _ => false,
+    };
+    if want_reply {
+        let mut b = [0u8; 8];
+        let mut w = W::new(&mut b);
+        w.u8(if ok { CHANNEL_SUCCESS } else { CHANNEL_FAILURE }).u32(c.peer_chan);
+        let n = w.n;
+        send(&b[..n]);
+    }
+}
+
+/// Channel data for the shell: CR LF, CR NUL and a bare LF become CR.
+fn input(data: &[u8]) {
+    let c = me();
+    let pend = unsafe { &mut *core::ptr::addr_of_mut!(PEND) };
+    for &b in data {
+        let was_cr = core::mem::replace(&mut c.cr, b == b'\r');
+        let b = match b {
+            0 | b'\n' if was_cr => {
+                c.taken += 1;
+                continue;
+            }
+            b'\n' => b'\r',
+            b => b,
+        };
+        // Fits: what waits here is within the window we gave.
+        if c.pend_len < pend.len() {
+            pend[c.pend_len] = b;
+            c.pend_len += 1;
+        }
+    }
+}
+
+/// Hand the shell what waits for it, as far as its mailbox has room, and
+/// top up the client's window.
+fn to_shell() {
+    let c = me();
+    let pend = unsafe { &mut *core::ptr::addr_of_mut!(PEND) };
+    let mut off = 0;
+    while c.shell != NO_CAP && off < c.pend_len {
+        let n = (c.pend_len - off).min(PAYLOAD_MAX);
+        if rt::send_buf_or_wait(c.shell, NO_CAP, &Message::new(tag!("bytes")), &pend[off..off + n]).is_err() {
+            break;
+        }
+        off += n;
+    }
+    if off > 0 {
+        pend.copy_within(off..c.pend_len, 0);
+        c.pend_len -= off;
+        c.taken += off as u32;
+    }
+    if c.taken >= WINDOW / 4 && c.phase == Phase::Packets && !c.in_kex && !c.sent_close {
+        let mut b = [0u8; 16];
+        let mut w = W::new(&mut b);
+        w.u8(CHANNEL_WINDOW_ADJUST).u32(c.peer_chan).u32(c.taken);
+        let n = w.n;
+        send(&b[..n]);
+        c.our_window += c.taken;
+        c.taken = 0;
+    }
+}
+
+/// Shell output into channel data, as far as the client's window and our
+/// output buffer allow; then a waiting `#flush`, and the end of the
+/// channel once the shell has exited.
+fn pump() {
+    let c = me();
+    if c.phase != Phase::Packets || c.in_kex || !c.chan || c.sent_close {
+        return;
+    }
+    let chout = unsafe { &mut *core::ptr::addr_of_mut!(CHOUT) };
+    let mut b = [0u8; 16 * 1024 + 16];
+    while c.chout_len > 0 && c.peer_window > 0 && c.olen < OUT_MAX / 2 {
+        let n = c.chout_len.min(c.peer_window as usize).min(c.peer_max as usize).min(16 * 1024);
+        let mut w = W::new(&mut b);
+        w.u8(CHANNEL_DATA).u32(c.peer_chan).string(&chout[..n]);
+        let m = w.n;
+        send(&b[..m]);
+        chout.copy_within(n..c.chout_len, 0);
+        c.chout_len -= n;
+        c.peer_window -= n as u64;
+    }
+    if c.chout_len == 0 && c.flush_waiter != NO_CAP {
+        let _ = rt::send(c.flush_waiter, NO_CAP, &Message::new(tag!("ok")));
+        let _ = rt::drop_cap(c.flush_waiter);
+        c.flush_waiter = NO_CAP;
+    }
+    if c.exit_pending && c.chout_len == 0 {
+        let mut b = [0u8; 48];
+        let mut w = W::new(&mut b);
+        w.u8(CHANNEL_REQUEST).u32(c.peer_chan).string(b"exit-status").bool(false).u32(0);
+        let n = w.n;
+        send(&b[..n]);
+        let mut w = W::new(&mut b);
+        w.u8(CHANNEL_EOF).u32(c.peer_chan);
+        let n = w.n;
+        send(&b[..n]);
+        close_channel();
+    }
+}
+
+fn close_channel() {
+    let c = me();
+    let mut b = [0u8; 8];
+    let mut w = W::new(&mut b);
+    w.u8(CHANNEL_CLOSE).u32(c.peer_chan);
+    let n = w.n;
+    send(&b[..n]);
+    c.sent_close = true;
 }

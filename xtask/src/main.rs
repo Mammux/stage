@@ -245,22 +245,31 @@ fn ssh_client() -> String {
 /// each key exchange, without any key to log in with, so each run ends at
 /// user authentication. `ssh -v` tells how far it got.
 fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
     let port = ssh_port(port);
     let ssh = ssh_client();
-    let known = root().join("target/ssh/known_hosts");
-    let mut out = String::from("\n");
-    for kex in ["mlkem768x25519-sha256", "curve25519-sha256"] {
-        let run = Command::new(&ssh)
-            .args(["-v", "-F", "/dev/null", "-p", &port.to_string()])
+    let dir = root().join("target/ssh");
+    let known = dir.join("known_hosts");
+    let base = |extra: &[&str]| {
+        let mut c = Command::new(&ssh);
+        c.args(["-F", "/dev/null", "-p", &port.to_string()])
             .args(["-o", &format!("UserKnownHostsFile={}", known.display()), "-o", "GlobalKnownHostsFile=/dev/null"])
-            .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "PubkeyAuthentication=no"])
-            .args(["-o", "ConnectTimeout=20", "-o", &format!("KexAlgorithms={kex}")])
-            .args(["stage@127.0.0.1", "true"])
-            .stdin(Stdio::null())
-            .output();
+            .args(["-o", "StrictHostKeyChecking=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20"])
+            .args(extra);
+        c
+    };
+    let key = |name: &str| dir.join(format!("id_test_{name}")).display().to_string();
+    let mut out = String::from("\n");
+    // A connection that never logs in: the server ends it after 30 s.
+    let idle = std::net::TcpStream::connect(("127.0.0.1", port));
+    let idle_t0 = Instant::now();
+    // The transport with both key exchanges, up to user authentication.
+    for kex in ["mlkem768x25519-sha256", "curve25519-sha256"] {
+        let run = base(&["-v", "-o", "PubkeyAuthentication=no", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1", "true"]).stdin(Stdio::null()).output();
         let Ok(o) = run else {
             out.push_str(&format!("host: ssh: cannot run {ssh}\n"));
-            continue;
+            return out;
         };
         let log = String::from_utf8_lossy(&o.stderr);
         let step = |what: &str, ok: bool| format!("host: ssh {kex}: {what}{}\n", if ok { "" } else { " FAILED" });
@@ -274,7 +283,121 @@ fn talk_ssh(port: u16, type_in: &mut dyn FnMut(&[u8])) -> String {
             }
         }
     }
-    std::thread::sleep(Duration::from_secs(2));
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: ssh {name}{}\n", if ok { "" } else { " FAILED" }));
+    // A key that is not in authorized_keys.
+    let stranger = key("stranger");
+    let o = base(&["-i", &stranger, "-o", "IdentitiesOnly=yes", "stage@127.0.0.1", "true"]).stdin(Stdio::null()).output();
+    let refused = o.as_ref().is_ok_and(|o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Permission denied (publickey)"));
+    step("stranger: key refused", refused, &mut out);
+    // Two sessions at once: a (user key, hybrid exchange) and b (admin
+    // key, curve25519).
+    struct Sess {
+        child: std::process::Child,
+        input: std::process::ChildStdin,
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Sess {
+        fn until(&self, want: &str, secs: u64) -> bool {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                if self.seen.lock().unwrap().windows(want.len()).any(|w| w == want.as_bytes()) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            false
+        }
+        fn say(&mut self, text: &str) {
+            let _ = self.input.write_all(text.as_bytes());
+            let _ = self.input.flush();
+        }
+        /// Did the client end by itself within `secs`, and how?
+        fn ended(&mut self, secs: u64) -> Option<std::process::ExitStatus> {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                if let Ok(Some(st)) = self.child.try_wait() {
+                    return Some(st);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            None
+        }
+    }
+    let open = |who: &str, kex: &str| -> Option<Sess> {
+        let mut child = base(&["-tt", "-i", &key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let mut stdout = child.stdout.take()?;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                s2.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Some(Sess { child, input, seen })
+    };
+    let Some(mut a) = open("user", "mlkem768x25519-sha256") else {
+        out.push_str("host: ssh: cannot start a session\n");
+        return out;
+    };
+    step("a (user): logged in, prompt", a.until("Type help.", 20) && a.until("stage> ", 10), &mut out);
+    let Some(mut b) = open("admin", "curve25519-sha256") else {
+        out.push_str("host: ssh: cannot start a second session\n");
+        return out;
+    };
+    step("b (admin): logged in, prompt", b.until("Type help.", 20) && b.until("stage> ", 10), &mut out);
+    a.say("ls\n");
+    step("a (user): ls listed the disk", a.until("file(s)", 10), &mut out);
+    a.say("run hello\n");
+    step("a (user): run hello ran", a.until("exited with code 0", 15), &mut out);
+    a.say("revoke\n");
+    step("a (user): revoke not permitted", a.until("revoke: not permitted", 10), &mut out);
+    a.say("names\n");
+    step("a (user): names not permitted", a.until("names: not permitted", 10), &mut out);
+    b.say("names\n");
+    step("b (admin): names answered", b.until("names:", 10) && !b.until("names: not permitted", 1), &mut out);
+    b.say("revoke\n");
+    step("b (admin): revoke permitted", b.until("revoke: the root actor revoked", 10), &mut out);
+    // Kill a's connection actor's domain mid-session: a ends, b goes on.
+    type_in(b"crash ssh\r");
+    let a_end = a.ended(15);
+    step("a (user): ended when its connection actor was killed", a_end.is_some(), &mut out);
+    b.say("run hello\n");
+    step("b (admin): still works after a was killed", b.until("exited with code 0", 15), &mut out);
+    b.say("exit\n");
+    let b_end = b.ended(15);
+    step("b (admin): exit ended the session with status 0", b_end.is_some_and(|s| s.success()), &mut out);
+    // By now the idle connection is over its grace time.
+    let idle_closed = idle.is_ok_and(|mut s| {
+        let _ = s.set_read_timeout(Some(Duration::from_secs(40).saturating_sub(idle_t0.elapsed()).max(Duration::from_secs(1))));
+        let mut buf = [0u8; 4096];
+        loop {
+            match s.read(&mut buf) {
+                Ok(0) => break idle_t0.elapsed() >= Duration::from_secs(29),
+                Ok(_) => continue,
+                Err(e) => break e.kind() == std::io::ErrorKind::ConnectionReset && idle_t0.elapsed() >= Duration::from_secs(29),
+            }
+        }
+    });
+    step("idle: closed after the 30 s login grace time", idle_closed, &mut out);
+    let shown = |s: &Sess| String::from_utf8_lossy(&s.seen.lock().unwrap()).replace('\r', "").lines().map(|l| format!("host: ssh |{l}\n")).collect::<String>();
+    if out.contains("FAILED") {
+        out.push_str(&shown(&a));
+        out.push_str(&shown(&b));
+    }
+    // Let teardown finish, then measure again.
+    std::thread::sleep(Duration::from_secs(3));
     type_in(b"mem\r");
     std::thread::sleep(Duration::from_secs(1));
     out
@@ -726,9 +849,9 @@ const TESTS: &[Test] = &[
     },
     Test {
         args: "demo=ssh",
-        secs: 120,
+        secs: 240,
         input: exit_input,
-        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|sshd: keys exchanged (strict kex)|caretaker(s) revoked, 1 domain(s) killed",
+        expect: "host: ssh mlkem768x25519-sha256: key exchange|host: ssh mlkem768x25519-sha256: host key known|host: ssh mlkem768x25519-sha256: server-sig-algs|host: ssh mlkem768x25519-sha256: user authentication reached|host: ssh curve25519-sha256: key exchange|host: ssh curve25519-sha256: user authentication reached|host: ssh stranger: key refused|host: ssh a (user): logged in, prompt|host: ssh b (admin): logged in, prompt|host: ssh a (user): ls listed the disk|host: ssh a (user): run hello ran|host: ssh a (user): revoke not permitted|host: ssh a (user): names not permitted|host: ssh b (admin): names answered|host: ssh b (admin): revoke permitted|host: ssh a (user): ended when its connection actor was killed|host: ssh b (admin): still works after a was killed|host: ssh b (admin): exit ended the session with status 0|host: ssh idle: closed after the 30 s login grace time|did not log in within 30 s|sshd: keys exchanged (strict kex)|sshd: refused a public key that is not in authorized_keys|with the user profile|with the admin profile|actor domain killed on request|(its connection actor went down)|(the shell exited)",
         ready: "stage> ",
         check: Some(check_telnet),
         net: Some(("mem\r", "mem: kernel heap", talk_ssh)),
@@ -804,7 +927,7 @@ fn main() {
                         raw::forget(&p);
                         let _ = std::fs::remove_file(p);
                     }
-                    let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e));
+                    let mut pass = ok && out.contains("PASS") && t.expect.split('|').all(|e| out.contains(e)) && !out.lines().any(|l| l.starts_with("host:") && l.ends_with(" FAILED"));
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());

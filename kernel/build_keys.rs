@@ -136,11 +136,21 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
         fs::write(dir.join(format!("id_{name}.pub")), line.clone() + "\n").unwrap();
         auth.push_str(&format!("stage-profile={profile} {line}\n"));
     }
+    // A key that is not allowed in, for the refusal test.
+    let s = seed(&dir, "test_stranger");
+    let file = dir.join("id_test_stranger");
+    if !file.exists() {
+        write_private(&file, openssh_private(&s, "stage-test_stranger").as_bytes());
+    }
     let own = std::env::var("STAGE_SSH_KEYS").ok().map(Into::into).or_else(|| std::env::var("HOME").ok().map(|h| Path::new(&h).join(".ssh/id_ed25519.pub")));
     if let Some(path) = own {
         println!("cargo:rerun-if-changed={}", path.display());
         if let Ok(text) = fs::read_to_string(&path) {
             for l in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                // Your own keys log in as admin unless they say otherwise.
+                if !l.starts_with("stage-profile=") {
+                    auth.push_str("stage-profile=admin ");
+                }
                 auth.push_str(l);
                 auth.push('\n');
             }
