@@ -31,7 +31,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 10 | Revocation through caretakers in `rt`, see [Revocation](#revocation-through-caretakers-direction-10) | done |
 | 11 | Supervision and a name server in `rt`, see [Supervision](#supervision-and-the-name-server-direction-11) | done |
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
-| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1, 4 and 5 of 8 (session shells, entropy, crypto and keys) |
+| SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | steps 1, 2, 4 and 5 of 8 (session shells, stack routes, entropy, crypto and keys) |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -51,7 +51,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
-| net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends | same |
+| net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends; echod routed the connection to a capability of its own (`#route`) and the route was released; a STATS capability is refused `#lossy` and answers `#stats` | same |
 | sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 16 of 16 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
 | entropy, the entropy actor on a virtio-rng device: 1 MiB in 2 KiB answers | 6 of 6 checks: out-of-range requests refused, chi-square of the byte frequencies ~230 for 255 degrees of freedom, no answer repeats another's start, reseeded from the device after 1 MiB; two boots begin with different bytes | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
@@ -1179,6 +1179,26 @@ Step 1, session shells:
 Lesson: a capability with GRANT is copied when sent, so the sender still
 holds one. Root drops its copies of a session's domain and terminal after
 wiring the shell, or the session's domain is never freed.
+
+Step 2, stack routes and statistics-only clients (on main after PR 17):
+
+* **`#route`.** Through a connection capability, with caps [holder]: shard
+  0 sends that connection's `#data`, `#sent` and `#closed` to the holder
+  instead of the listener, with 32 messages of credit of its own that the
+  holder gives back with `#credit(0, n)` through the connection
+  capability. A session's bytes then go straight to its connection actor,
+  and one session cannot use up the listener's credit. Up to 255 routes
+  at once; the holder is dropped when the connection is freed. The record
+  stays 136 bytes (the route index uses padding). `#routestats` and the
+  shell's `netstat` count them.
+* **`STATS_BADGE`.** A client capability with badge bit 61 may only
+  `#ping` and ask for statistics; anything else answers `BadCap`. Remote
+  sessions will get the stack this way. UDP listeners go from 4 to 8.
+* **The check.** `echod` routes each new connection to a capability of
+  itself badged with the connection's number (at most four at once, which
+  keeps the stack's mailbox bounded under load), and `demo=net` checks the
+  echo still works that way and the route is released. Root checks at boot
+  that a STATS capability is refused `#lossy` and answers `#stats`.
 
 Step 4, entropy:
 

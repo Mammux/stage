@@ -285,6 +285,15 @@ pub fn admin(badge: u64) -> bool {
     badge == ROOT_CONSOLE || badge == ROOT_ADMIN
 }
 
+/// The stack's badge bit for a statistics-only client (`tcpip`'s
+/// `STATS_BADGE`): `#ping` and `#stats`, `#tcpstats` and the like only.
+pub const STATS_BADGE: u64 = 1 << 61;
+
+/// A statistics-only client capability to a stack shard.
+pub fn stats_client(stack: CapSlot, n: u64) -> CapSlot {
+    client(stack, STATS_BADGE | n)
+}
+
 /// A badged, SEND-only copy of `slot` for a client: it can neither pass
 /// the capability on, re-badge it, nor kill the actor behind it.
 pub fn client(slot: CapSlot, n: u64) -> CapSlot {
@@ -621,6 +630,13 @@ async fn start_net() -> Result<(), Error> {
     m.caps = [client(stack[0], 9), only(echod, rights::SEND | rights::GRANT)];
     call(echod, &m).await?;
     b().net_stack = stack[0];
+    // A statistics-only capability (SSH design, step 2), as remote
+    // sessions will get: it may ask, not change.
+    let stats = stats_client(stack[0], 14);
+    let refused = matches!(call(stats, &Message::with(tag!("lossy"), [0])).await, Err(Error::BadCap));
+    let answers = call(stats, &Message::new(tag!("stats"))).await.is_ok_and(|d| d.tag == tag!("netstats"));
+    let _ = rt::drop_cap(stats);
+    println!("root: a STATS capability to the stack is refused #lossy: {}, answers #stats: {}", refused, answers);
     for k in 0..shards as usize {
         rt::supervisor::start(netsup, WEB + k, start_net_child).await?;
     }

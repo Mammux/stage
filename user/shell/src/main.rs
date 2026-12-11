@@ -397,6 +397,11 @@ async fn netstat() {
         x[3] & 0xffff_ffff,
         x[4]
     );
+    if let Some((x, _)) = shard_sum(tag!("routestats")).await {
+        if x[0] > 0 {
+            say!("netstat: {} connection(s) routed to a holder of their own, {} route(s) in use", x[0], x[1]);
+        }
+    }
     let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };
     if x[0] > 0 {
         say!("netstat: {} socket ring(s): {} submission(s), {} completion(s), {} wake-up(s) sent; {} receive chunk(s) in use", x[0], x[1], x[2], x[3], x[4]);
