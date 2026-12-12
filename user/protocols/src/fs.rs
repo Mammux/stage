@@ -8,7 +8,7 @@ use abi::{BrokenReason, Delivery, Error};
 
 pub use crate::{Code, DecodeError, Outbound};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "rt")]
 pub use crate::fs_client::{File, Fs, Listing, Writer};
 
 crate::messages! {

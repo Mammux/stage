@@ -259,8 +259,7 @@ impl Blk {
 }
 
 fn respond(reply: CapSlot, r: Response) {
-    let wire = r.encode();
-    let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
+    let _ = protocols::respond(reply, r);
 }
 
 fn reply_error(reply: CapSlot, e: Error) {

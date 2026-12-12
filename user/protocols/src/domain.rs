@@ -10,7 +10,7 @@
 
 pub use crate::{Code, DecodeError, Outbound};
 
-#[cfg(feature = "client")]
+#[cfg(feature = "rt")]
 pub use crate::domain_client::{DomainOpts, Memory, Spawn, Stats};
 
 crate::messages! {

@@ -133,6 +133,12 @@ macro_rules! __messages_impl {
             $( [$($vmeta)*] $var { $( $fk $f ),* } )*
         }
 
+        impl $($gen)* From<$name $($gen)*> for $crate::Outbound<$lt> {
+            fn from(m: $name $($gen)*) -> Self {
+                m.encode()
+            }
+        }
+
         impl $($gen)* $name $($gen)* {
             /// The message and payload that carry `self`.
             #[allow(unused_mut, unused_assignments)]

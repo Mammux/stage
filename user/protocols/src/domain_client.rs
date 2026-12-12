@@ -1,4 +1,4 @@
-//! Typed clients for the spawn and memory actors (feature `client`).
+//! Typed clients for the spawn and memory actors (feature `rt`).
 //! Capabilities that arrive with an answer are kept before the method
 //! returns; errors are kernel errors, `Dead` when the request broke.
 

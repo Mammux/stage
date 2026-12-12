@@ -1,4 +1,4 @@
-//! The typed file-system client (feature `client`): async methods on a
+//! The typed file-system client (feature `rt`): async methods on a
 //! capability, returning owned results. Bytes are copied out of the
 //! receive page before a method returns, so nothing borrowed from it
 //! survives an `.await`.

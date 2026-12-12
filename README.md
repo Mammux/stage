@@ -33,6 +33,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
 | 13 | Writable storage: a copy-on-write file system on the virtio disk, write rights as a capability, see [Writable storage](#writable-storage-direction-13) | done |
 | SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | all 8 steps (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, login and channels, hardening and numbers); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
+| Typed | Typed protocols (design doc "Typed protocols"): `messages!` tables for the file system, block driver and domain services, async clients, `rt::exec::call` and a reply payload that cannot outlive its delivery, see [Typed user-space protocols](#typed-user-space-protocols) | fs, blk, spawn and memory done; name server, supervisor and caretakers keep their `rt` codecs |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -333,19 +334,55 @@ that it is ready, and every run fails if the trap handler ever allocated.
 
 ## Typed user-space protocols
 
-`user/protocols` contains shared no_std protocol definitions and codecs.
-The file-system protocol defines typed `Request`, `WriterRequest`, and
-`Response` variants; user code uses `rt::send_buf` and `rt::exec::ask_buf`
-to transport their encoded messages. Decoders take the header and its payload
-separately. For an executor reply, pass `reply.payload()`: its header is a
-copy, not the receive page. Payloads and receive-window capabilities are valid
-only for the current delivery; keep a writer handle before awaiting again.
-The v1 codec deliberately preserves the existing tags, data-word positions,
-and payload format, so typed and raw clients can interoperate. The `#files`
-response also exposes its existing free-byte count as a typed field. The
-file-system service, shell file commands, and root program loader use the typed codec;
-unrelated services and the file-system-to-block-driver protocol remain on the
-raw ABI. Host tests cover the codec independently of the RISC-V syscall runtime.
+`user/protocols` (`stage-protocols`) holds the message protocols between
+user actors as typed tables, following the design doc's "Typed protocols"
+section. Each table row is a message: its tag and where each field travels
+(a data word, an `#error` code, a capability, or the payload). The
+`messages!` macro (`macro_rules!`, no proc-macro) turns a table into an
+enum with `encode`, `decode` and `is_tag`:
+
+```rust
+messages! {
+    pub reply enum Response<'a> {
+        File("file") { word index @ 0, word size @ 1 },
+        Done("done") { word status @ 0, word sector @ 1, payload data },
+        Writer("writer") { word room @ 0, cap handle @ 0 },
+        Error("error") { code code @ 0 },
+    }
+}
+```
+
+A `request enum` decodes foreign tags to `Ok(None)` and refuses a known tag
+that is not a request; a `reply enum` refuses anything but a reply
+(`#broken` included). The wire format is version 1, the layouts the
+services already used, so typed and raw clients interoperate.
+
+| Module | Messages | Client (feature `rt`) |
+|---|---|---|
+| `fs` | file system: `open`, `read`, `list`, `create`, `remove`; writer `write`, `commit`, `abort` | `Fs`, `Writer` (aborts on drop), `FsError` |
+| `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
+| `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
+
+Clients are `async` methods on a capability that return owned results,
+for example `Fs(cap).open(b"hello").await -> Result<File, FsError>`.
+`FsError` is in the file system's terms (`NotFound`, `NotPermitted`,
+`NoSpace`, `Changed`, ...), mapped from the v1 kernel codes by the request
+that produced them; v1 cannot tell a missing file from a missing write
+right on `#remove` (`NotFoundOrNotPermitted`). Services decode into an
+`Incoming` (request, continuation, badge) and answer with
+`protocols::respond(reply, response)`.
+
+`rt::exec` underneath: `call`/`call_buf` ask and turn `#broken` and
+`#error(code)` into a `CallError` (convertible to a kernel `Error` with
+`?`). A `Reply` gives its payload only inside `with_payload(|bytes| ..)`,
+whose closure cannot `.await`, or copies it (`copy_payload`,
+`payload_array`, `payload_str`), so no slice of the receive page outlives
+its delivery. The fs, shell, root (program loader, driver start-up,
+sessions, key checks), sshd and httpd use the typed clients; root's `run`
+loader is one async task. The name server, supervisor and caretakers live
+in `rt`, which `stage-protocols` depends on, so they keep their own
+codecs. The codec tests run on the host:
+`cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple`.
 
 ## Interposition and tracing (milestone 8)
 

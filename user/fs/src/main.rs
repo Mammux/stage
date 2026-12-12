@@ -342,8 +342,7 @@ fn error(reply: CapSlot, e: Error) {
 }
 
 fn respond(reply: CapSlot, response: Response<'_>) {
-    let wire = response.encode();
-    let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
+    let _ = protocols::respond(reply, response);
 }
 
 fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {

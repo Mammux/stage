@@ -9,6 +9,6 @@ abi = { package = "stage-abi", path = "../../abi" }
 rt = { package = "stage-rt", path = "../rt", optional = true }
 
 [features]
-# Typed clients built on rt::exec (RISC-V only; the codecs alone build
-# and test on the host).
-client = ["dep:rt"]
+# Typed clients and the respond() helper, built on rt (RISC-V only; the
+# codecs alone build and test on the host).
+rt = ["dep:rt"]
