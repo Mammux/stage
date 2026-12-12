@@ -209,6 +209,9 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
             _ => return fail(r, "unexpected file system response"),
         }
     }
+    if d.tag == tag!("error") {
+        return fail(r, "a service returned #error");
+    }
     match (r.phase, d.tag) {
         (Phase::Domain, t) if t == tag!("domain") => {
             let Ok(dom) = rt::keep(d.caps[0]) else {
