@@ -1,0 +1,68 @@
+# Milestones and pull requests
+
+Stage was built in the order of the design document's milestones, then
+the directions from its "Beyond milestone 8" section. Each row is one
+step of that history, newest last. Dates are merge dates. Milestones 1 to
+3 went straight onto `main`, before the repository used pull requests.
+
+This file is append-only: when a piece of work lands, add a row (and a
+build log next to this file if the work had steps worth recording).
+
+## The eight milestones
+
+| # | Milestone | PR | Merged |
+|---|-----------|----|--------|
+| 1 | Hello, hart: boot under OpenSBI, device tree summary, clean exit | on main | 2026-12-09 |
+| 2 | Kernel actors on one hart: mailbox, envelope pools, run queue, ping-pong of 1,000,000 messages | on main | 2026-12-09 |
+| 3 | All harts: HSM start, steal-half work stealing, IPI wakeups, remote free lists | on main | 2026-12-09 |
+| - | Design review 1 adopted for milestones 2 and 3: FIFO ring with steal-half, envelope pools, notification bits | #1 | 2026-12-09 |
+| 4 | Traps, timer and notifications: trap vector, PLIC, `#alarm` and `#after`, console actor | #2 | 2026-12-09 |
+| 5a | Sv39 paging, high-half kernel, per-domain tables and ASIDs | #3 | 2026-12-09 |
+| 5b | User mode, domains, the seven system calls, reply capabilities and `#broken` | #4 | 2026-12-09 |
+| 5c | Spawn and memory actors, ELF loader, user-mode console and shell | #5 | 2026-12-10 |
+| 5d | Round-trip benchmark; `send_done` stays send-then-done (no handoff path) | #6 | 2026-12-10 |
+| 6 | Banker, overrun and `#writable` | #7 | 2026-12-10 |
+| 7 | virtio-blk driver and a read-only file system | #8 | 2026-12-10 |
+| 8 | Event trace, `cargo xtask trace` and the `rt` proxies | #9 | 2026-12-10 |
+
+## After milestone 8
+
+| Work | What | PR | Merged |
+|------|------|----|--------|
+| Direction 9 | Rudimentary TCP/IP: virtio-net driver, stack actor, echo service | #10 | 2026-12-10 |
+| Review 2, step 1 | Change I: kernel-marked replies, rights on every capability kind, attenuated boot capabilities | #11 | 2026-12-10 |
+| Review 2, steps 2-6 | Changes H, G, J, K: holder death, kernel-memory quota, `rt` executor, reclamation, buffer capabilities | #12 | 2026-12-10 |
+| Direction 10 | Revocation through caretakers | #13 | 2026-12-10 |
+| Direction 11 | Supervision and a name server | #14 | 2026-12-10 |
+| Direction 12 | Reclaiming unreferenced actors (reference counts and `#unreferenced`) | #15 | 2026-12-10 |
+| Slices | Configurable handler slice: per domain, boot default, deadline timer | #16 | 2026-12-10 |
+| Direction 9b | A web server for thousands of connections, six steps ([build log](web-server-steps.md)) | #17 | 2026-12-11 |
+| SSH | Remote shells over telnet and SSH, eight steps ([build log](ssh-steps.md)) | #19 | 2026-12-11 |
+| Windows | Build keys without `/dev/urandom`; build xtask and the kernel on Windows | #20, #21, #22 | 2026-12-11 |
+| Direction 13 | Writable storage: copy-on-write file system, write rights as a capability | #23 | 2026-12-11 |
+| Typed | Typed file-system protocol codecs (by Copilot) | #18, #24 | 2026-12-12 |
+| Typed | Typed protocols: `messages!`, async clients, `rt::exec::call` (seven steps) | #25 | 2026-12-12 |
+| Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
+| Docs | Documentation split into guide, reference, subsystems, contributing and history | this PR | |
+
+## Decisions worth remembering
+
+* **No direct handoff (5d).** Design review 1 asked for direct handoff on
+  `send_done` only if a benchmark justified it. A handoff variant was
+  within the noise of the normal path at `-smp 1` and `-smp 4`, because
+  the LIFO slot already runs the woken actor next on the same hart, so
+  there is no separate handoff path.
+* **Copy-on-write instead of a log (13).** The design document proposed a
+  log-structured file system; the copy-on-write layout has the same
+  never-overwrite property and needs no cleaner, at the price of
+  fragmentation.
+* **2.5x at `-smp 4` not shown (9b).** On a 4-core host, raw-frame load
+  gives 1.9 to 2.4 times the requests of one hart. Magnus chose on
+  2026-12-11 to move on and check 2.5x later on a host with 8 or more
+  cores.
+* **The SSH key keeper's caretaker is kept (SSH).** A deviation from the
+  SSH design: the connection actor keeps its caretaker to the key keeper
+  until the session ends, because rekeying needs a new signature.
+* **Typed protocols keep wire format v1.** Typed and raw clients
+  interoperate; the name server, supervisor and caretakers keep their own
+  codecs in `rt`, because `stage-protocols` depends on `rt`.
