@@ -30,6 +30,8 @@
 #![no_std]
 #![no_main]
 
+use protocols::blk::{self, Done, Request, Response};
+use protocols::Code;
 use rt::abi::{prot, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 
 // virtio-mmio registers.
@@ -250,14 +252,19 @@ impl Blk {
             };
             let status = unsafe { self.mem::<u8>(STATUSES + s).read_volatile() } as u64;
             let data = unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::data_off(s)), req.count as usize * SECTOR) };
-            let m = Message::with(tag!("done"), [status, req.sector]);
-            let _ = rt::send_buf(req.reply, NO_CAP, &m, if status == 0 && req.kind == BLK_T_IN { data } else { &[] });
+            let data = if status == 0 && req.kind == BLK_T_IN { data } else { &[] };
+            respond(req.reply, Response::Done(Done { status, sector: req.sector, data }));
         }
     }
 }
 
+fn respond(reply: CapSlot, r: Response) {
+    let wire = r.encode();
+    let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
+}
+
 fn reply_error(reply: CapSlot, e: Error) {
-    let _ = rt::send(reply, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+    respond(reply, Response::Error(Code::from_error(e)));
 }
 
 fn blk(_state: usize, d: &Delivery) {
@@ -314,29 +321,28 @@ fn blk(_state: usize, d: &Delivery) {
             rt::println!("blk: #phys failed");
             let _ = rt::send(b.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }
-        t if t == tag!("read") || t == tag!("write") || t == tag!("flush") => {
-            let (kind, sector, count) = match t {
-                t if t == tag!("read") => (BLK_T_IN, d.data[0], d.data[1]),
-                t if t == tag!("write") => {
-                    let p = unsafe { d.payload() };
-                    (BLK_T_OUT, d.data[0], if p.len() % SECTOR == 0 { (p.len() / SECTOR) as u64 } else { 0 })
+        _ if blk::is_request_tag(d.tag) => {
+            let Ok(Some(incoming)) = Request::decode(d, unsafe { d.payload() }) else {
+                if d.is_request() {
+                    reply_error(d.reply, Error::BadAddr);
                 }
-                _ if !b.flush => {
-                    let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("done"), [0, 0]));
-                    return;
-                }
-                _ => (BLK_T_FLUSH, 0, 1),
+                return;
+            };
+            let (kind, sector, count, data) = match incoming.request {
+                Request::Read { sector, count } => (BLK_T_IN, sector, count, &[][..]),
+                Request::Write { sector, data } => (BLK_T_OUT, sector, if data.len() % SECTOR == 0 { (data.len() / SECTOR) as u64 } else { 0 }, data),
+                Request::Flush if !b.flush => return respond(incoming.reply, Response::Done(Done { status: 0, sector: 0, data: &[] })),
+                Request::Flush => (BLK_T_FLUSH, 0, 1, &[][..]),
             };
             if !(1..=MAX_SECTORS).contains(&count) {
-                return reply_error(d.reply, Error::BadAddr);
+                return reply_error(incoming.reply, Error::BadAddr);
             }
             let Some(s) = b.slots.iter().position(|x| x.is_none()) else {
-                return reply_error(d.reply, Error::Full);
+                return reply_error(incoming.reply, Error::Full);
             };
-            let Ok(reply) = rt::keep(d.reply) else { return };
+            let Ok(reply) = rt::keep(incoming.reply) else { return };
             if kind == BLK_T_OUT {
-                let p = unsafe { d.payload() };
-                unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), b.mem::<u8>(Blk::data_off(s)), p.len()) };
+                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), b.mem::<u8>(Blk::data_off(s)), data.len()) };
             }
             b.slots[s] = Some(Slot { reply, kind, sector, count });
             b.submit(s, kind, sector, count);

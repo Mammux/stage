@@ -500,6 +500,7 @@ version = "0.1.0"
 name = "stage-blk"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -569,6 +570,7 @@ name = "stage-protocols"
 version = "0.1.0"
 dependencies = [
  "stage-abi",
+ "stage-rt",
 ]
 
 [[package]]

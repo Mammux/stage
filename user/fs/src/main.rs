@@ -57,11 +57,13 @@
 #![no_std]
 #![no_main]
 
+use protocols::blk;
 use protocols::fs as fs_protocol;
-use protocols::fs::{FsError, Incoming, Request, Response, WriterRequest};
+use protocols::fs::{Incoming, Request, Response, WriterRequest};
+use protocols::Code;
 use rt::abi::disk::{self, DIR_BYTES, DIR_SLOT, MAX_FILES};
 use rt::abi::{fs as badge, rights, tag, ArchiveEntry, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
-use rt::exec::{ask, ask_buf, Executor, Reply};
+use rt::exec::{ask_buf, Executor};
 
 const SECTOR: u64 = 512;
 /// Bytes per block-driver request.
@@ -192,17 +194,29 @@ async fn find_blk() -> bool {
 }
 
 /// One request to the block driver. If the driver has gone (or refused),
-/// look it up again and retry, a few times. `None` if it never answered.
-async fn blk(m: Message, data: Option<&'static [u8]>) -> Option<Reply> {
+/// look it up again and retry, a few times. `None` if it never answered
+/// with `#done`; otherwise its status.
+async fn blk(r: blk::Request<'static>, mut out: Option<&mut [u8]>) -> Option<u64> {
+    let wire = r.encode();
     for _ in 0..4 {
-        let sent = match data {
-            Some(b) => ask_buf(me().blk, &m, b),
-            None => ask(me().blk, &m),
-        };
-        if let Ok(a) = sent {
+        if let Ok(a) = ask_buf(me().blk, &wire.message, wire.payload) {
             let d = a.await;
-            if d.tag == tag!("done") {
-                return Some(d);
+            let done = d.with_payload(|p| match blk::Response::decode(&d, p) {
+                Ok(blk::Response::Done(x)) => {
+                    let mut status = x.status;
+                    if let Some(out) = out.as_deref_mut() {
+                        if x.data.len() < out.len() {
+                            status = status.max(1);
+                        } else {
+                            out.copy_from_slice(&x.data[..out.len()]);
+                        }
+                    }
+                    Some(status)
+                }
+                _ => None,
+            });
+            if done.is_some() {
+                return done;
             }
         }
         if !find_blk().await {
@@ -217,9 +231,8 @@ async fn read_into(sector: u64, out: &'static mut [u8]) -> bool {
     let mut done = 0;
     while done < out.len() {
         let n = (out.len() - done).min(CHUNK);
-        let m = Message::with(tag!("read"), [sector + done as u64 / SECTOR, n as u64 / SECTOR]);
-        let Some(d) = blk(m, None).await else { return false };
-        if d.data[0] != 0 || d.copy_payload(&mut out[done..done + n]) < n {
+        let r = blk::Request::Read { sector: sector + done as u64 / SECTOR, count: n as u64 / SECTOR };
+        if blk(r, Some(&mut out[done..done + n])).await != Some(0) {
             return false;
         }
         done += n;
@@ -232,17 +245,17 @@ async fn write_from(sector: u64, data: &'static [u8]) -> bool {
     let mut done = 0;
     while done < data.len() {
         let n = (data.len() - done).min(CHUNK);
-        let m = Message::with(tag!("write"), [sector + done as u64 / SECTOR]);
-        match blk(m, Some(&data[done..done + n])).await {
-            Some(d) if d.data[0] == 0 => done += n,
-            _ => return false,
+        let r = blk::Request::Write { sector: sector + done as u64 / SECTOR, data: &data[done..done + n] };
+        if blk(r, None).await != Some(0) {
+            return false;
         }
+        done += n;
     }
     true
 }
 
 async fn flush() -> bool {
-    matches!(blk(Message::new(tag!("flush")), None).await, Some(d) if d.data[0] == 0)
+    blk(blk::Request::Flush, None).await == Some(0)
 }
 
 fn fail_start(k: CapSlot, why: &str, e: Error) {
@@ -303,7 +316,7 @@ async fn reconnect() {
         }
         let fs = me();
         for p in fs.pending.iter_mut().filter(|p| p.0 != NO_CAP) {
-            match rt::send(fs.blk, p.0, &Message::with(tag!("read"), [p.1, p.2])) {
+            match rt::send(fs.blk, p.0, &blk::Request::Read { sector: p.1, count: p.2 }.encode().message) {
                 Err(Error::Dead) => {}
                 _ => p.0 = NO_CAP,
             }
@@ -326,7 +339,7 @@ fn name(e: &ArchiveEntry) -> &[u8] {
 }
 
 fn error(reply: CapSlot, e: Error) {
-    respond(reply, Response::Error(FsError::from_code(e.code())));
+    respond(reply, Response::Error(Code::from_error(e)));
 }
 
 fn respond(reply: CapSlot, response: Response<'_>) {
@@ -334,7 +347,8 @@ fn respond(reply: CapSlot, response: Response<'_>) {
     let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
 }
 
-fn handle_request(fs: &mut Fs, incoming: Incoming<'_>, badge_value: u64) {
+fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
+    let may_write = incoming.badge == 0 || incoming.badge & badge::WRITE != 0;
     match incoming.request {
         Request::Open { name: want } => match find(fs, want) {
             Some(i) => respond(incoming.reply, Response::File { index: index(fs, i), size: fs.files[i].e.len }),
@@ -349,7 +363,7 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>, badge_value: u64) {
             }
             let sectors = (e.len - offset).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
             let sector = (e.offset + offset) / SECTOR;
-            let m = Message::with(tag!("read"), [sector, sectors]);
+            let m = blk::Request::Read { sector, count: sectors }.encode().message;
             // The caller's continuation goes along: the driver answers it
             // directly. While we find a restarted driver, reads wait.
             let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, incoming.reply, &m) };
@@ -378,8 +392,8 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>, badge_value: u64) {
             let count = fs.files.iter().filter(|f| f.live).count() as u64;
             respond(incoming.reply, Response::Files { count, free_bytes: free_bytes(fs), listing: &out[..n] });
         }
-        Request::Create { name } if badge_value == 0 || badge_value & badge::WRITE != 0 => create(fs, incoming.reply, name),
-        Request::Remove { name } if badge_value == 0 || badge_value & badge::WRITE != 0 => {
+        Request::Create { name } if may_write => create(fs, incoming.reply, name),
+        Request::Remove { name } if may_write => {
             if !disk::valid_name(name) {
                 return error(incoming.reply, Error::BadAddr);
             }
@@ -713,7 +727,7 @@ fn fs(_state: usize, d: &'static Delivery) {
     if fs_protocol::is_request_tag(d.tag) {
         match fs_protocol::decode_request(d, unsafe { d.payload() }) {
             Ok(Some(incoming)) => {
-                handle_request(fs, incoming, d.badge);
+                handle_request(fs, incoming);
                 return;
             }
             Ok(None) => {}

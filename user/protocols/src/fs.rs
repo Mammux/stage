@@ -3,9 +3,13 @@
 //! The codecs intentionally retain the original wire tags and layouts so
 //! typed and low-level clients can interoperate.
 
-use abi::{kind, tag, CapSlot, Delivery, Error, Message};
+use abi::{kind, tag, BrokenReason, CapSlot, Delivery, Error, Message};
 
-use crate::Outbound;
+use crate::checked_payload;
+pub use crate::{Code, DecodeError, Outbound};
+
+#[cfg(feature = "client")]
+pub use crate::fs_client::{File, Fs, Listing, Writer};
 
 /// Requests understood by the file-system service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +74,8 @@ impl<'a> WriterRequest<'a> {
 pub struct Incoming<'a> {
     pub request: Request<'a>,
     pub reply: CapSlot,
+    /// The badge of the capability the request came through.
+    pub badge: u64,
 }
 
 /// Decode a file-system request using the payload from the same delivery.
@@ -88,7 +94,7 @@ pub fn decode_request<'a>(d: &Delivery, payload: &'a [u8]) -> Result<Option<Inco
         t if t == tag!("create") => Request::Create { name: checked_payload(d, payload)? },
         _ => Request::Remove { name: checked_payload(d, payload)? },
     };
-    Ok(Some(Incoming { request, reply: d.reply }))
+    Ok(Some(Incoming { request, reply: d.reply, badge: d.badge }))
 }
 
 /// A response from the file-system service.
@@ -100,7 +106,7 @@ pub enum Response<'a> {
     /// `handle` is a receive-window capability; keep it before the handler ends.
     Writer { room: u64, handle: CapSlot },
     Ok { value: u64 },
-    Error(FsError),
+    Error(Code),
 }
 
 impl<'a> Response<'a> {
@@ -135,60 +141,106 @@ impl<'a> Response<'a> {
             t if t == tag!("files") => Ok(Self::Files { count: d.data[0], free_bytes: d.data[1], listing: checked_payload(d, payload)? }),
             t if t == tag!("writer") => Ok(Self::Writer { room: d.data[0], handle: d.caps[0] }),
             t if t == tag!("ok") => Ok(Self::Ok { value: d.data[0] }),
-            t if t == tag!("error") => Ok(Self::Error(FsError::from_code(d.data[0] as i64))),
+            t if t == tag!("error") => Ok(Self::Error(Code::from_code(d.data[0] as i64))),
             _ => Err(DecodeError::UnknownTag(d.tag)),
         }
     }
 }
 
-/// Error codes used by the existing `#error(code)` response.
+/// What went wrong with a file-system request, in the file system's own
+/// terms. Version 1 of the wire carries kernel error codes, so a client
+/// maps them by the request that produced them ([`FsError::from_code`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsError {
-    BadCap,
-    Dead,
-    Full,
-    BadAddr,
-    Unknown(i64),
+    /// `#open`: no file of that name.
+    NotFound,
+    /// `#create` through a capability without `abi::fs::WRITE`.
+    NotPermitted,
+    /// `#remove`: v1 answers both a missing file and a missing write right
+    /// with the same code.
+    NotFoundOrNotPermitted,
+    /// The new version does not fit, or the directory is full.
+    NoSpace,
+    /// Too many files are being written, or too many reads wait for a
+    /// restarting block driver.
+    Busy,
+    /// `#read`: the file was replaced or removed since it was opened.
+    Changed,
+    /// A writer handle that expired (idle for 30 s, or already finished).
+    Expired,
+    /// Not a valid file name (checked before sending).
+    BadName,
+    /// `#read`: the offset is not a multiple of 512 or is past the end.
+    BadOffset,
+    /// The disk failed.
+    Io,
+    /// The request could not be sent: the capability is dead (revoked,
+    /// or the service is gone) or the mailbox is full.
+    Unavailable(Error),
+    /// The service dropped the request or died with it.
+    Broken(BrokenReason),
+    /// An answer that is not part of the protocol.
+    Unexpected(u64),
+}
+
+/// The request an `#error(code)` answered, which decides what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Open,
+    Read,
+    List,
+    Create,
+    Remove,
+    Write,
+    Commit,
 }
 
 impl FsError {
-    pub const fn from_code(code: i64) -> Self {
-        match Error::from_code(code) {
-            Some(Error::BadCap) => Self::BadCap,
-            Some(Error::Dead) => Self::Dead,
-            Some(Error::Full) => Self::Full,
-            Some(Error::BadAddr) => Self::BadAddr,
-            None => Self::Unknown(code),
+    /// The meaning of `#error(code)` in answer to `op`.
+    pub const fn from_code(op: Op, code: Code) -> Self {
+        match (op, code) {
+            (Op::Open, Code::BadCap) => Self::NotFound,
+            (Op::Read, Code::Dead) => Self::Changed,
+            (Op::Read, Code::BadAddr) => Self::BadOffset,
+            (Op::Create, Code::BadCap) => Self::NotPermitted,
+            (Op::Remove, Code::BadCap) => Self::NotFoundOrNotPermitted,
+            (Op::Write | Op::Commit, Code::Dead) => Self::Expired,
+            (Op::Write | Op::Commit, Code::Full) => Self::NoSpace,
+            (_, Code::Full) => Self::Busy,
+            // Names are checked before sending, so a v1 BadAddr from
+            // #create, #remove, #write or #commit is a disk failure.
+            (_, Code::BadAddr) => Self::Io,
+            (_, c) => Self::Unexpected(c.code()),
         }
     }
 
-    pub const fn code(self) -> u64 {
-        let code = match self {
-            Self::BadCap => Error::BadCap.code(),
-            Self::Dead => Error::Dead.code(),
-            Self::Full => Error::Full.code(),
-            Self::BadAddr => Error::BadAddr.code(),
-            Self::Unknown(code) => code,
-        };
-        code as u64
+    /// A short description, for messages to people.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotFound => "no such file",
+            Self::NotPermitted => "not permitted",
+            Self::NotFoundOrNotPermitted => "not permitted, or no such file",
+            Self::NoSpace => "the disk is full",
+            Self::Busy => "the file system is busy",
+            Self::Changed => "the file changed meanwhile",
+            Self::Expired => "the writer expired",
+            Self::BadName => "bad name",
+            Self::BadOffset => "bad offset",
+            Self::Io => "a disk error",
+            Self::Unavailable(Error::Dead) => "Dead",
+            Self::Unavailable(Error::Full) => "Full",
+            Self::Unavailable(Error::BadCap) => "BadCap",
+            Self::Unavailable(Error::BadAddr) => "BadAddr",
+            Self::Broken(_) => "no answer (#broken)",
+            Self::Unexpected(_) => "unexpected answer",
+        }
     }
 }
 
-/// Why an incoming message could not be decoded as a protocol response.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeError {
-    WrongKind { expected: u32, actual: u32 },
-    UnknownTag(u64),
-    Broken(u64),
-    PayloadLength { expected: usize, actual: usize },
-}
-
-fn checked_payload<'a>(d: &Delivery, payload: &'a [u8]) -> Result<&'a [u8], DecodeError> {
-    let expected = d.buf_len as usize;
-    if payload.len() != expected {
-        return Err(DecodeError::PayloadLength { expected, actual: payload.len() });
+impl core::fmt::Display for FsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        f.write_str(self.as_str())
     }
-    Ok(payload)
 }
 
 /// Whether a tag belongs to this protocol, including before decoding kind.
@@ -199,21 +251,7 @@ pub const fn is_request_tag(tag_value: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use abi::{NO_CAP, PAYLOAD_MAX, PAYLOAD_OFFSET};
-
-    #[repr(C, align(4096))]
-    struct ReceivePage([u8; 4096]);
-
-    fn delivery(tag: u64, kind: u32, data: [u64; 5], payload: &[u8]) -> ReceivePage {
-        assert!(payload.len() <= PAYLOAD_MAX);
-        let mut page = ReceivePage([0; 4096]);
-        let record = Delivery { tag, data, badge: 0, caps: [NO_CAP; 2], reply: CapSlot(3), buf_len: payload.len() as u32, kind, cap_addr: [0; 2], cap_pages: [0; 2] };
-        unsafe {
-            (page.0.as_mut_ptr() as *mut Delivery).write(record);
-            core::ptr::copy_nonoverlapping(payload.as_ptr(), page.0.as_mut_ptr().add(PAYLOAD_OFFSET), payload.len());
-        }
-        page
-    }
+    use crate::test_util::delivery;
 
     #[test]
     fn request_codecs_keep_v1_tags_and_layout() {
@@ -236,11 +274,11 @@ mod tests {
     fn decodes_requests_with_borrowed_name_and_reply_slot() {
         let page = delivery(tag!("open"), kind::REQUEST, [0; 5], b"hello");
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(decode_request(d, b"hello"), Ok(Some(Incoming { request: Request::Open { name: b"hello" }, reply: CapSlot(3) })));
+        assert_eq!(decode_request(d, b"hello"), Ok(Some(Incoming { request: Request::Open { name: b"hello" }, reply: CapSlot(3), badge: 0 })));
 
         let page = delivery(tag!("read"), kind::REQUEST, [7, 1024, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(decode_request(d, &[]), Ok(Some(Incoming { request: Request::Read { file: 7, offset: 1024 }, reply: CapSlot(3) })));
+        assert_eq!(decode_request(d, &[]), Ok(Some(Incoming { request: Request::Read { file: 7, offset: 1024 }, reply: CapSlot(3), badge: 0 })));
     }
 
     #[test]
@@ -261,11 +299,11 @@ mod tests {
         assert_eq!(&done.message.data[..2], &[0, 12]);
         assert_eq!(done.payload, b"chunk");
 
-        let error = Response::Error(FsError::Unknown(-99)).encode();
+        let error = Response::Error(Code::Unknown(-99)).encode();
         assert_eq!(error.message.tag, tag!("error"));
         assert_eq!(error.message.data[0] as i64, -99);
-        assert_eq!(FsError::from_code(-3), FsError::Full);
-        assert_eq!(FsError::from_code(-99), FsError::Unknown(-99));
+        assert_eq!(Code::from_code(-3), Code::Full);
+        assert_eq!(Code::from_code(-99), Code::Unknown(-99));
     }
 
     #[test]
@@ -276,7 +314,7 @@ mod tests {
 
         let page = delivery(tag!("error"), kind::REPLY, [Error::Full.code() as u64, 0, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d, &[]), Ok(Response::Error(FsError::Full)));
+        assert_eq!(Response::decode(d, &[]), Ok(Response::Error(Code::Full)));
     }
 
     #[test]
@@ -343,5 +381,19 @@ mod tests {
         let bytes = b"other listing!";
         assert_eq!(Response::decode(&header, bytes), Ok(Response::Files { count: 1, free_bytes: 123, listing: bytes }));
         assert_eq!(Response::decode(&header, &[]), Err(DecodeError::PayloadLength { expected: 14, actual: 0 }));
+    }
+
+    #[test]
+    fn v1_error_codes_mean_what_the_request_makes_them_mean() {
+        assert_eq!(FsError::from_code(Op::Open, Code::BadCap), FsError::NotFound);
+        assert_eq!(FsError::from_code(Op::Create, Code::BadCap), FsError::NotPermitted);
+        assert_eq!(FsError::from_code(Op::Remove, Code::BadCap), FsError::NotFoundOrNotPermitted);
+        assert_eq!(FsError::from_code(Op::Read, Code::Dead), FsError::Changed);
+        assert_eq!(FsError::from_code(Op::Read, Code::BadAddr), FsError::BadOffset);
+        assert_eq!(FsError::from_code(Op::Read, Code::Full), FsError::Busy);
+        assert_eq!(FsError::from_code(Op::Write, Code::Full), FsError::NoSpace);
+        assert_eq!(FsError::from_code(Op::Commit, Code::Dead), FsError::Expired);
+        assert_eq!(FsError::from_code(Op::Commit, Code::BadAddr), FsError::Io);
+        assert_eq!(FsError::from_code(Op::List, Code::Unknown(-9)), FsError::Unexpected(-9i64 as u64));
     }
 }

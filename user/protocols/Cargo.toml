@@ -6,3 +6,9 @@ license.workspace = true
 
 [dependencies]
 abi = { package = "stage-abi", path = "../../abi" }
+rt = { package = "stage-rt", path = "../rt", optional = true }
+
+[features]
+# Typed clients built on rt::exec (RISC-V only; the codecs alone build
+# and test on the host).
+client = ["dep:rt"]
