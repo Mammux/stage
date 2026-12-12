@@ -11,13 +11,19 @@
 mod macros;
 
 pub mod blk;
+pub mod console;
 pub mod domain;
 pub mod fs;
+pub mod program;
 
+#[cfg(feature = "rt")]
+mod console_client;
 #[cfg(feature = "rt")]
 mod domain_client;
 #[cfg(feature = "rt")]
 mod fs_client;
+#[cfg(feature = "rt")]
+mod program_client;
 
 use abi::{CapSlot, Delivery, Error, Message};
 

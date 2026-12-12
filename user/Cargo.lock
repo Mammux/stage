@@ -546,6 +546,7 @@ dependencies = [
 name = "stage-hello"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -616,6 +617,7 @@ dependencies = [
 name = "stage-spew"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 

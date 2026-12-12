@@ -33,7 +33,7 @@ Beyond the milestones, from the design document's "Beyond milestone 8":
 | 12 | Reclamation through kernel reference counts and `#unreferenced`, see [Reclamation](#reclaiming-unreferenced-actors-direction-12) | done |
 | 13 | Writable storage: a copy-on-write file system on the virtio disk, write rights as a capability, see [Writable storage](#writable-storage-direction-13) | done |
 | SSH | Remote shells over telnet and SSH (design: "Stage SSH server design"), see [Remote shells](#remote-shells-ssh-design) | all 8 steps (session shells, stack routes, telnet, entropy, crypto and keys, SSH transport, login and channels, hardening and numbers); SSH on host port echo + 2 (5557), telnet on echo + 3 (5558) |
-| Typed | Typed protocols (design doc "Typed protocols"): `messages!` tables for the file system, block driver and domain services, async clients, `rt::exec::call` and a reply payload that cannot outlive its delivery, see [Typed user-space protocols](#typed-user-space-protocols) | fs, blk, spawn and memory done; name server, supervisor and caretakers keep their `rt` codecs |
+| Typed | Typed protocols (design doc "Typed protocols"): `messages!` tables for the file system, block driver and domain services, async clients, `rt::exec::call` and a reply payload that cannot outlive its delivery, see [Typed user-space protocols](#typed-user-space-protocols) | fs, blk, spawn, memory, console and program done; name server, supervisor and caretakers keep their `rt` codecs |
 
 Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2, TCG):
 
@@ -362,6 +362,8 @@ services already used, so typed and raw clients interoperate.
 | `fs` | file system: `open`, `read`, `list`, `create`, `remove`; writer `write`, `commit`, `abort` | `Fs`, `Writer` (aborts on drop), `FsError` |
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
 | `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
+| `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
+| `program` | disk programs: `start` (console in caps[0]), `exited(code)` | `Started` |
 
 Clients are `async` methods on a capability that return owned results,
 for example `Fs(cap).open(b"hello").await -> Result<File, FsError>`.
@@ -371,6 +373,17 @@ that produced them; v1 cannot tell a missing file from a missing write
 right on `#remove` (`NotFoundOrNotPermitted`). Services decode into an
 `Incoming` (request, continuation, badge) and answer with
 `protocols::respond(reply, response)`.
+
+A disk program needs only the last two, as in `user/hello`:
+
+```rust
+fn hello(_state: usize, d: &Delivery) {
+    let Some(start) = Started::from(d) else { return };
+    let mut console = start.console;
+    let _ = write!(console, "hello from the disk image\r\n");
+    let _ = start.exit(0);
+}
+```
 
 `rt::exec` underneath: `call`/`call_buf` ask and turn `#broken` and
 `#error(code)` into a `CallError` (convertible to a kernel `Error` with

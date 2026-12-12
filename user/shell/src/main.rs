@@ -434,8 +434,10 @@ async fn run_program(name: [u8; 128], len: usize) {
     m.caps = [cap(tag!("tty")), cap(tag!("domain"))];
     let Ok(a) = ask_buf(cap(tag!("root")), &m, &name[..len]) else { return };
     let d = a.await;
+    if let Ok(protocols::program::Response::Exited { code }) = protocols::program::Response::decode(&d, &[]) {
+        return say!("run: the program exited with code {}", code);
+    }
     match d.tag {
-        t if t == tag!("exited") => say!("run: the program exited with code {}", d.data[0]),
         t if t == tag!("failed") => say!("run: {}", d.payload_str(&mut [0; 128], "failed")),
         t => say!("run: no answer (#{})", if t == tag!("error") { "error" } else { "broken" }),
     }
