@@ -30,7 +30,7 @@
 #![no_std]
 #![no_main]
 
-use protocols::blk::{self, Done, Request, Response};
+use protocols::blk::{self, Request, Response};
 use protocols::Code;
 use rt::abi::{prot, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 
@@ -253,7 +253,7 @@ impl Blk {
             let status = unsafe { self.mem::<u8>(STATUSES + s).read_volatile() } as u64;
             let data = unsafe { core::slice::from_raw_parts(self.mem::<u8>(Self::data_off(s)), req.count as usize * SECTOR) };
             let data = if status == 0 && req.kind == BLK_T_IN { data } else { &[] };
-            respond(req.reply, Response::Done(Done { status, sector: req.sector, data }));
+            respond(req.reply, Response::Done { status, sector: req.sector, data });
         }
     }
 }
@@ -264,7 +264,7 @@ fn respond(reply: CapSlot, r: Response) {
 }
 
 fn reply_error(reply: CapSlot, e: Error) {
-    respond(reply, Response::Error(Code::from_error(e)));
+    respond(reply, Response::Error { code: Code::from_error(e) });
 }
 
 fn blk(_state: usize, d: &Delivery) {
@@ -322,7 +322,7 @@ fn blk(_state: usize, d: &Delivery) {
             let _ = rt::send(b.init, NO_CAP, &Message::with(tag!("error"), d.data));
         }
         _ if blk::is_request_tag(d.tag) => {
-            let Ok(Some(incoming)) = Request::decode(d, unsafe { d.payload() }) else {
+            let Ok(Some(incoming)) = blk::decode_request(d, unsafe { d.payload() }) else {
                 if d.is_request() {
                     reply_error(d.reply, Error::BadAddr);
                 }
@@ -331,7 +331,7 @@ fn blk(_state: usize, d: &Delivery) {
             let (kind, sector, count, data) = match incoming.request {
                 Request::Read { sector, count } => (BLK_T_IN, sector, count, &[][..]),
                 Request::Write { sector, data } => (BLK_T_OUT, sector, if data.len() % SECTOR == 0 { (data.len() / SECTOR) as u64 } else { 0 }, data),
-                Request::Flush if !b.flush => return respond(incoming.reply, Response::Done(Done { status: 0, sector: 0, data: &[] })),
+                Request::Flush if !b.flush => return respond(incoming.reply, Response::Done { status: 0, sector: 0, data: &[] }),
                 Request::Flush => (BLK_T_FLUSH, 0, 1, &[][..]),
             };
             if !(1..=MAX_SECTORS).contains(&count) {

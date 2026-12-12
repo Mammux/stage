@@ -202,13 +202,12 @@ async fn blk(r: blk::Request<'static>, mut out: Option<&mut [u8]>) -> Option<u64
         if let Ok(a) = ask_buf(me().blk, &wire.message, wire.payload) {
             let d = a.await;
             let done = d.with_payload(|p| match blk::Response::decode(&d, p) {
-                Ok(blk::Response::Done(x)) => {
-                    let mut status = x.status;
+                Ok(blk::Response::Done { mut status, data, .. }) => {
                     if let Some(out) = out.as_deref_mut() {
-                        if x.data.len() < out.len() {
+                        if data.len() < out.len() {
                             status = status.max(1);
                         } else {
-                            out.copy_from_slice(&x.data[..out.len()]);
+                            out.copy_from_slice(&data[..out.len()]);
                         }
                     }
                     Some(status)
@@ -339,7 +338,7 @@ fn name(e: &ArchiveEntry) -> &[u8] {
 }
 
 fn error(reply: CapSlot, e: Error) {
-    respond(reply, Response::Error(Code::from_error(e)));
+    respond(reply, Response::Error { code: Code::from_error(e) });
 }
 
 fn respond(reply: CapSlot, response: Response<'_>) {

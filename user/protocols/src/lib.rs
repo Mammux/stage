@@ -7,13 +7,34 @@
 //! crate depends only on `abi`, so its codecs are tested on the host.
 #![no_std]
 
+#[macro_use]
+mod macros;
+
 pub mod blk;
 pub mod fs;
 
 #[cfg(feature = "client")]
 mod fs_client;
 
-use abi::{Delivery, Error, Message};
+use abi::{CapSlot, Delivery, Error, Message};
+
+#[doc(hidden)]
+pub use abi as __abi;
+
+/// A decoded request, with the caller's continuation and the badge of the
+/// capability it came through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Incoming<R> {
+    pub request: R,
+    pub reply: CapSlot,
+    pub badge: u64,
+}
+
+impl<R> Incoming<R> {
+    pub fn new(d: &Delivery, request: R) -> Self {
+        Incoming { request, reply: d.reply, badge: d.badge }
+    }
+}
 
 /// A message and its borrowed bulk payload, ready for `rt::send_buf`.
 #[derive(Clone, Copy, Debug)]
@@ -77,7 +98,8 @@ pub enum DecodeError {
 }
 
 /// The payload of `d`, checked against the length the kernel recorded.
-pub(crate) fn checked_payload<'a>(d: &Delivery, payload: &'a [u8]) -> Result<&'a [u8], DecodeError> {
+#[doc(hidden)]
+pub fn checked_payload<'a>(d: &Delivery, payload: &'a [u8]) -> Result<&'a [u8], DecodeError> {
     let expected = d.buf_len as usize;
     if payload.len() != expected {
         return Err(DecodeError::PayloadLength { expected, actual: payload.len() });

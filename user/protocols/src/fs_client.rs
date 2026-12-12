@@ -42,7 +42,7 @@ async fn ask(target: CapSlot, wire: Outbound<'_>) -> Result<Reply, FsError> {
 /// payload is still in the receive page.
 fn answer<R>(op: Op, d: &Reply, f: impl FnOnce(Response<'_>) -> Option<R>) -> Result<R, FsError> {
     d.with_payload(|p| match Response::decode(d, p) {
-        Ok(Response::Error(code)) => Err(FsError::from_code(op, code)),
+        Ok(Response::Error { code }) => Err(FsError::from_code(op, code)),
         Ok(r) => f(r).ok_or(FsError::Unexpected(d.tag)),
         Err(DecodeError::Broken(why)) => Err(FsError::Broken(abi::BrokenReason::from_u64(why).unwrap_or(abi::BrokenReason::Dropped))),
         Err(_) => Err(FsError::Unexpected(d.tag)),
