@@ -1,0 +1,88 @@
+# Repository layout
+
+Two Cargo workspaces: the top level (host crates and the kernel) and
+`user/` (user programs, built for `riscv64imac` by `kernel/build.rs`).
+Update this page when you add, remove or rename a crate or a kernel
+source file. Most files start with a `//!` comment that says what they
+are; `cargo doc` renders them.
+
+## Top-level workspace
+
+```
+abi/          no_std types shared with user space: Message, CapSlot, syscall numbers
+              and register map, rights, Delivery and kinds, errors, user address
+              layout, image and archive headers, the disk format (disk.rs), tag!()
+lockfree/     no_std lock-free Mailbox (Vyukov MPSC, bounded), per-hart node Pool
+              with remote free lists, FIFO run queue with steal-half (runq.rs),
+              and a loom model of the actor status protocol (protocol_model.rs)
+sockring/     shared-memory socket and frame rings between the network stack,
+              the driver and httpd; host and loom tests
+sshcrypto/    no_std wrappers over pinned RustCrypto and dalek crates: X25519,
+              ML-KEM hybrid, Ed25519, chacha20-poly1305@openssh.com, ChaCha20 RNG
+kernel/       the S-mode kernel binary
+  build.rs        builds ../user: the root actor as a flat image, the other
+                  programs as ELF files in the initial archive, target/disk.img
+  build_keys.rs   SSH keys made once in target/ssh/
+  linker.ld       kernel link script
+  src/boot.S      _start, BSS clear, boot page table, per-hart stacks, secondary entry
+  src/main.rs     kmain, secondary_main, device probing, panic handler
+  src/arch.rs     CSR helpers
+  src/sbi.rs      the SBI calls the kernel uses
+  src/console.rs  kernel log (kprintln), one line at a time per hart
+  src/dtb.rs      device tree -> BootInfo, boot arguments
+  src/mem/        heap, bitmap frame allocator (frame.rs), Sv39 tables and ASIDs (paging.rs)
+  src/actor.rs    Actor, actor table, send, kill and drain, reference counts, Ctx
+  src/cap.rs      capabilities, reply capabilities with reserved nodes, cap tables
+  src/domain.rs   domains: address space, cap table, receive pages, handler stacks, budgets
+  src/user.rs     user actors, U-mode entry, the seven system calls
+  src/user.S      enter_user and the U-mode trap path
+  src/services.rs the spawn and memory actors
+  src/buf.rs      buffer capabilities
+  src/sched.rs    per-hart run queues, pinned queues, stealing, idle and wake
+  src/reclaim.rs  deferred freeing of dead actors and address spaces
+  src/trap.S      S-mode trap vector
+  src/trap.rs     trap dispatch: IPI, timer, external interrupt
+  src/timer.rs    per-hart timer queues, kernel tick, slices, timer actor
+  src/irq.rs      PLIC, IRQ line actors
+  src/trace.rs    per-hart event rings, the trace service
+  src/uart.rs     the kernel console actor for the NS16550A
+  src/demos.rs    the kernel side of every demo= and the RESULT lines tests check
+xtask/        host helper: build, run QEMU, tests, GDB, trace graphs (trace.rs),
+              load generators (load.rs, raw.rs)
+www/          files the web server serves (copied onto the disk)
+```
+
+## User workspace (`user/`)
+
+```
+rt/           the runtime: system calls, entry!, println!, exec.rs (executor, ask,
+              call, Reply), names.rs, caretaker.rs, supervisor.rs, nameserver.rs,
+              proxy.rs
+protocols/    stage-protocols: messages! (macros.rs) and the fs, blk, domain,
+              console and program tables, with their clients (*_client.rs)
+root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
+              load), keys.rs, and the user-mode demos (main.rs = demo=user,
+              proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs)
+console/      user-mode NS16550A console driver
+shell/        the shell (also the session shell)
+blk/          virtio-blk driver
+fs/           the copy-on-write file system
+net/          virtio-net driver and flow steering
+tcpip/        the TCP/IP stack shard: tcp.rs, tcp/rings.rs (socket rings), fring.rs
+echod/        echo service on TCP and UDP port 7
+httpd/        the web server on port 80
+rng/          virtio-rng driver
+entropy/      the entropy actor (ChaCha20, fast key erasure)
+sshkeys/      the SSH host key keeper
+telnetd/      the telnet server and connection actor
+sshd/         the SSH server and connection actor
+cryptobench/  checks and times sshcrypto in the guest (demo=keys)
+hello/        disk program: a greeting
+primes/       disk program: the first N primes
+spew/         disk program: 1 MiB of output
+prog.ld       link script for programs the loader starts
+```
+
+Programs in `PROGRAMS` in `kernel/build.rs` go into the initial archive
+(started by root at boot); those in `DISK_PROGRAMS` go onto the disk
+(started with `run`).
