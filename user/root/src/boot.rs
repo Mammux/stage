@@ -364,12 +364,18 @@ async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>
 /// kernel-memory quota, a slice and a home hart.
 async fn load_full(name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     println!("root: loading {}", name);
+    let elf = find(name).ok_or(Error::BadCap)?;
+    load_elf(elf, name, parent, kmem, slice_ms, home).await
+}
+
+/// Load `elf` (called `name` in messages) into a new domain as
+/// [`load_full`] does: its domain and first actor.
+pub async fn load_elf(elf: &[u8], name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     let mut m = Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)]);
     m.caps[1] = parent;
     let d = call(SPAWN, &m).await?;
     let dom = rt::keep(d.caps[0])?;
     let started = async {
-        let elf = find(name).ok_or(Error::BadCap)?;
         let entry = load(elf, dom).map_err(|e| {
             println!("root: {}: {}", name, e);
             Error::BadAddr
@@ -1143,5 +1149,5 @@ pub fn handle(d: &'static Delivery) {
         return load_for(d);
     }
     let fs = if b.disk { sup().actor(FS) } else { NO_CAP };
-    crate::run::handle(d, MEMORY, SPAWN, b.console, fs)
+    crate::run::handle(d, b.console, fs)
 }

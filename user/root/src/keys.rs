@@ -10,6 +10,7 @@
 //! `cargo xtask test` can check the signature on the host against the key
 //! it made at build time.
 
+use protocols::fs::Fs;
 use rt::abi::{rights, tag, Error, Message, NO_CAP};
 use rt::println;
 
@@ -73,12 +74,7 @@ pub async fn test() {
     let page = unsafe { core::slice::from_raw_parts(rt::abi::layout::SECRETS_BASE as *const u8, 4096) };
     check(page.iter().all(|&x| x == 0), "the secrets page is wiped");
     let fs = sup().actor(crate::boot::FS_CHILD);
-    let open = |name: &'static [u8]| async move {
-        match rt::exec::ask_buf(fs, &Message::new(tag!("open")), name) {
-            Ok(a) => a.await.tag == tag!("file"),
-            Err(_) => false,
-        }
-    };
+    let open = |name: &'static [u8]| async move { Fs(fs).open(name).await.is_ok() };
     let files = Some(open(b"authorized_keys").await && !open(b"host_ed25519.seed").await && !open(b"ssh_host_ed25519_key").await);
     check(files == Some(true), "the disk has authorized_keys and no host key");
     if let (Some(p), Ok(s)) = (public, sig) {

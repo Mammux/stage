@@ -32,6 +32,7 @@
 //!   as the shell takes the bytes. When the shell exits we send
 //!   `exit-status`, EOF and CLOSE.
 
+use protocols::fs::Fs;
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::println;
@@ -420,28 +421,15 @@ async fn read_authorized() -> usize {
     if fs == NO_CAP {
         return 0;
     }
-    let (index, len) = match ask_buf(fs, &Message::new(tag!("open")), b"authorized_keys") {
-        Ok(a) => {
-            let d = a.await;
-            if d.tag != tag!("file") {
-                return 0;
-            }
-            (d.data[0], (d.data[1] as usize).min(AUTH_MAX))
-        }
-        Err(_) => return 0,
-    };
+    let Ok(file) = Fs(fs).open(b"authorized_keys").await else { return 0 };
+    let len = (file.size as usize).min(AUTH_MAX);
+    let auth = unsafe { &mut *core::ptr::addr_of_mut!(AUTH) };
     let mut off = 0;
     while off < len {
-        let Ok(a) = ask(fs, &Message::with(tag!("read"), [index, off as u64])) else { return 0 };
-        let d = a.await;
-        let p = unsafe { d.payload() }; // fs: typed client in step 4
-        if d.tag != tag!("done") || d.data[0] != 0 || p.is_empty() {
-            return 0;
+        match Fs(fs).read(file, off as u64, &mut auth[off..len]).await {
+            Ok(n) if n > 0 => off += n,
+            _ => return 0,
         }
-        let n = p.len().min(len - off);
-        let auth = unsafe { &mut *core::ptr::addr_of_mut!(AUTH) };
-        auth[off..off + n].copy_from_slice(&p[..n]);
-        off += n;
     }
     len
 }

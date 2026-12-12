@@ -553,6 +553,7 @@ dependencies = [
 name = "stage-httpd"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
  "stage-sockring",
 ]
@@ -636,6 +637,7 @@ dependencies = [
 name = "stage-sshd"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
  "stage-sshcrypto",
 ]
