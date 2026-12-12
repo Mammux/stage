@@ -500,6 +500,7 @@ version = "0.1.0"
 name = "stage-blk"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -552,6 +553,7 @@ dependencies = [
 name = "stage-httpd"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
  "stage-sockring",
 ]
@@ -569,6 +571,7 @@ name = "stage-protocols"
 version = "0.1.0"
 dependencies = [
  "stage-abi",
+ "stage-rt",
 ]
 
 [[package]]
@@ -634,6 +637,7 @@ dependencies = [
 name = "stage-sshd"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
  "stage-sshcrypto",
 ]

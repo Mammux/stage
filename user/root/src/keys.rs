@@ -10,6 +10,8 @@
 //! `cargo xtask test` can check the signature on the host against the key
 //! it made at build time.
 
+use protocols::domain::{Memory, Spawn};
+use protocols::fs::Fs;
 use rt::abi::{rights, tag, Error, Message, NO_CAP};
 use rt::println;
 
@@ -40,7 +42,7 @@ async fn sign(k: rt::abi::CapSlot, m: &[u8]) -> Result<[u8; 64], Error> {
     if d.tag != tag!("signature") {
         return Err(if d.tag == tag!("error") { Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap) } else { Error::Dead });
     }
-    d.payload().try_into().map_err(|_| Error::BadAddr)
+    d.payload_array().ok_or(Error::BadAddr)
 }
 
 pub async fn test() {
@@ -56,11 +58,7 @@ pub async fn test() {
         println!("keys: {} {}", if good { "ok  " } else { "FAIL" }, what);
     };
     let public = match call(k, &Message::new(tag!("public"))).await {
-        Ok(d) if d.payload().len() == 32 => {
-            let mut p = [0u8; 32];
-            p.copy_from_slice(d.payload());
-            Some(p)
-        }
+        Ok(d) => d.payload_array::<32>(),
         _ => None,
     };
     check(public.is_some(), "the keeper gives its 32-byte public key");
@@ -77,12 +75,7 @@ pub async fn test() {
     let page = unsafe { core::slice::from_raw_parts(rt::abi::layout::SECRETS_BASE as *const u8, 4096) };
     check(page.iter().all(|&x| x == 0), "the secrets page is wiped");
     let fs = sup().actor(crate::boot::FS_CHILD);
-    let open = |name: &'static [u8]| async move {
-        match rt::exec::ask_buf(fs, &Message::new(tag!("open")), name) {
-            Ok(a) => a.await.tag == tag!("file"),
-            Err(_) => false,
-        }
-    };
+    let open = |name: &'static [u8]| async move { Fs(fs).open(name).await.is_ok() };
     let files = Some(open(b"authorized_keys").await && !open(b"host_ed25519.seed").await && !open(b"ssh_host_ed25519_key").await);
     check(files == Some(true), "the disk has authorized_keys and no host key");
     if let (Some(p), Ok(s)) = (public, sig) {
@@ -96,9 +89,7 @@ pub async fn test() {
         Ok((dom, bench)) => {
             // ML-KEM needs more than the default 16 KiB of stack, and a
             // whole hybrid exchange more than the default 20 ms slice.
-            let mut m = Message::with(tag!("stack"), [48]);
-            m.caps[0] = dom;
-            check(call(MEMORY, &m).await.is_ok(), "the bench domain's stacks grow to 48 KiB");
+            check(Memory(MEMORY).stack(dom, 48).await.is_ok(), "the bench domain's stacks grow to 48 KiB");
             let _ = rt::send(bench, NO_CAP, &Message::with(tag!("start"), [b().timebase]));
             let names = ["hybrid key exchange, both sides", "curve25519 exchange, server side", "Ed25519 signature", "Ed25519 check", "32 KiB sealed and opened"];
             for (i, name) in names.iter().enumerate() {
@@ -110,9 +101,7 @@ pub async fn test() {
                     Err(_) => check(false, name),
                 }
             }
-            let mut m = Message::new(tag!("kill"));
-            m.caps[0] = dom;
-            let _ = call(SPAWN, &m).await;
+            let _ = Spawn(SPAWN).kill(dom).await;
             let _ = rt::drop_cap(dom);
             let _ = rt::drop_cap(bench);
         }

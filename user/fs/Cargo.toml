@@ -12,4 +12,4 @@ bench = false
 
 [dependencies]
 rt = { package = "stage-rt", path = "../rt" }
-protocols = { package = "stage-protocols", path = "../protocols" }
+protocols = { package = "stage-protocols", path = "../protocols", features = ["rt"] }

@@ -48,16 +48,21 @@ pub async fn test() {
             short = true;
             break;
         };
-        let bytes = d.payload();
-        if bytes.len() != PAYLOAD_MAX {
+        let full = d.with_payload(|bytes| {
+            if bytes.len() != PAYLOAD_MAX {
+                return false;
+            }
+            zero |= bytes.iter().all(|&x| x == 0);
+            for &x in bytes {
+                counts[x as usize] += 1;
+            }
+            p.copy_from_slice(&bytes[..PREFIX]);
+            true
+        });
+        if !full {
             short = true;
             break;
         }
-        zero |= bytes.iter().all(|&x| x == 0);
-        for &x in bytes {
-            counts[x as usize] += 1;
-        }
-        p.copy_from_slice(&bytes[..PREFIX]);
     }
     check(!short, "1 MiB drawn in 512 answers of 2 KiB");
     let expected = (DRAWS * PAYLOAD_MAX / 256) as u64;

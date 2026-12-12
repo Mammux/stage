@@ -32,8 +32,10 @@
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering::Relaxed;
 
-use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::exec::{ask, ask_buf, Executor, Reply};
+use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use protocols::domain::Memory;
+use protocols::fs::{Fs, FsError};
+use rt::exec::{Executor, Reply};
 use rt::println;
 use sockring::{cq, sq, Armed, Consumer, Entry, Producer, Ring, CHUNK, RX_CHUNKS, SQ_LEN, TX_CHUNKS};
 
@@ -224,7 +226,7 @@ static mut H: Httpd = Httpd {
 };
 static mut CONN: [Conn; CONNS] = [NO_CONN; CONNS];
 static mut SCRATCH_BUF: [[u8; SCRATCH_SIZE]; SCRATCH] = [[0; SCRATCH_SIZE]; SCRATCH];
-static mut EXEC: Executor<2, 64> = Executor::new();
+static mut EXEC: Executor<2, 192> = Executor::new();
 
 fn h() -> &'static mut Httpd {
     unsafe { &mut *core::ptr::addr_of_mut!(H) }
@@ -235,7 +237,7 @@ fn conn(i: usize) -> &'static mut Conn {
 fn scratch(s: u16) -> &'static mut [u8; SCRATCH_SIZE] {
     unsafe { &mut (*core::ptr::addr_of_mut!(SCRATCH_BUF))[s as usize - 1] }
 }
-fn exec() -> &'static mut Executor<2, 64> {
+fn exec() -> &'static mut Executor<2, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 fn ring() -> Ring {
@@ -248,23 +250,24 @@ fn ends() -> (Producer, Consumer) {
 
 // ---- Setup ----------------------------------------------------------------
 
+/// [`rt::exec::call`] with the error as a kernel [`Error`].
 async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
-    let d = ask(target, m)?.await;
-    if d.kind == kind::BROKEN {
-        return Err(Error::Dead);
+    Ok(rt::exec::call(target, m).await?)
+}
+
+/// A file-system error as the kernel error this file reports.
+fn fs_error(e: FsError) -> Error {
+    match e {
+        FsError::Unavailable(e) => e,
+        FsError::NotFound | FsError::NotPermitted => Error::BadCap,
+        _ => Error::BadAddr,
     }
-    if d.tag == tag!("error") {
-        return Err(Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap));
-    }
-    Ok(d)
 }
 
 /// A new buffer of `pages` pages: (capability, address).
 async fn alloc_buf(pages: usize) -> Result<(CapSlot, usize), Error> {
-    let mut m = Message::with(tag!("alloc_buf"), [pages as u64]);
-    m.caps[0] = h().domain;
-    let d = call(h().memory, &m).await?;
-    Ok((rt::keep(d.caps[0])?, d.data[0] as usize))
+    let (buf, va) = Memory(h().memory).alloc_buf(h().domain, pages as u64).await?;
+    Ok((buf, va as usize))
 }
 
 async fn init(k: CapSlot) {
@@ -297,24 +300,20 @@ async fn setup() -> Result<usize, Error> {
         s.scratch_free[i] = (SCRATCH - i) as u16;
     }
     s.nscratch = SCRATCH;
-    let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
-    m.caps[0] = buf;
-    let d = call(h().memory, &m).await?;
-    h().ring_buf = rt::keep(d.caps[0])?;
+    let (buf, copy) = Memory(h().memory).share(buf, rights::WRITE).await?;
+    h().ring_buf = buf;
     let mut m = Message::with(tag!("attach_ring"), [PORT]);
-    m.caps = [d.caps[1], h().me];
+    m.caps = [copy, h().me];
     let d = call(h().stack, &m).await?;
     h().wake = rt::keep(d.caps[0])?;
     let n = load_files().await.unwrap_or(0);
     if n > 0 {
         // Step 6: the stack gets the file cache read-only, so large
         // bodies go by reference instead of through the transmit arena.
-        let mut m = Message::with(tag!("share"), [0]);
-        m.caps[0] = h().cache_buf;
-        let d = call(h().memory, &m).await?;
-        h().cache_buf = rt::keep(d.caps[0])?;
+        let (buf, copy) = Memory(h().memory).share(h().cache_buf, 0).await?;
+        h().cache_buf = buf;
         let mut m = Message::new(tag!("cache"));
-        m.caps[0] = d.caps[1];
+        m.caps[0] = copy;
         h().cache_shared = call(h().wake, &m).await.is_ok();
     }
     println!("httpd: serving {} file(s) on port {} through a socket ring", n, PORT);
@@ -324,8 +323,9 @@ async fn setup() -> Result<usize, Error> {
 /// Read every `www/` file into the file cache.
 async fn load_files() -> Result<usize, Error> {
     let fs = rt::nameserver::lookup(h().names, tag!("fs"), false).await?;
-    let d = call(fs, &Message::new(tag!("list"))).await?;
-    let list = d.payload();
+    let mut list = [0u8; rt::abi::PAYLOAD_MAX];
+    let listing = Fs(fs).list(&mut list).await.map_err(fs_error)?;
+    let list = &list[..listing.len];
     // `name size` lines.
     let mut total = 0usize;
     let s = h();
@@ -356,22 +356,15 @@ async fn load_files() -> Result<usize, Error> {
         let mut path = [0u8; 20];
         path[..4].copy_from_slice(b"www/");
         path[4..4 + f.name_len as usize].copy_from_slice(&f.name[..f.name_len as usize]);
-        let d = ask_buf(fs, &Message::new(tag!("open")), &path[..4 + f.name_len as usize])?.await;
-        if d.tag != tag!("file") {
-            return Err(Error::BadCap);
-        }
-        let index = d.data[0];
-        let mut off = 0u64;
-        while off < f.len as u64 {
-            let d = call(fs, &Message::with(tag!("read"), [index, off])).await?;
-            let data = d.payload();
-            if d.tag != tag!("done") || d.data[0] != 0 || data.is_empty() {
-                return Err(Error::BadAddr);
+        let file = Fs(fs).open(&path[..4 + f.name_len as usize]).await.map_err(fs_error)?;
+        // SAFETY: inside the cache buffer, which we hold.
+        let to = unsafe { core::slice::from_raw_parts_mut((cache + f.off as usize) as *mut u8, f.len as usize) };
+        let mut off = 0;
+        while off < to.len() {
+            match Fs(fs).read(file, off as u64, &mut to[off..]).await.map_err(fs_error)? {
+                0 => return Err(Error::BadAddr),
+                n => off += n,
             }
-            let n = data.len().min((f.len as u64 - off) as usize);
-            // SAFETY: inside the cache buffer, which we hold.
-            unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (cache + f.off as usize + off as usize) as *mut u8, n) };
-            off += data.len() as u64;
         }
     }
     let _ = rt::drop_cap(fs);

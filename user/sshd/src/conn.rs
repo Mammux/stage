@@ -32,6 +32,7 @@
 //!   as the shell takes the bytes. When the shell exits we send
 //!   `exit-status`, EOF and CLOSE.
 
+use protocols::fs::Fs;
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::println;
@@ -394,11 +395,11 @@ async fn seed() {
     // A reply's payload lives in the receive page until the next
     // delivery: copy each before asking again.
     let seed = match ask(c.entropy, &Message::with(tag!("random"), [32])) {
-        Ok(a) => <[u8; 32]>::try_from(a.await.payload()).ok(),
+        Ok(a) => a.await.payload_array::<32>(),
         Err(_) => None,
     };
     let public = match ask(me().keys, &Message::new(tag!("public"))) {
-        Ok(a) => <[u8; 32]>::try_from(a.await.payload()).ok(),
+        Ok(a) => a.await.payload_array::<32>(),
         Err(_) => None,
     };
     let (Some(s), Some(p)) = (seed, public) else {
@@ -420,28 +421,15 @@ async fn read_authorized() -> usize {
     if fs == NO_CAP {
         return 0;
     }
-    let (index, len) = match ask_buf(fs, &Message::new(tag!("open")), b"authorized_keys") {
-        Ok(a) => {
-            let d = a.await;
-            if d.tag != tag!("file") {
-                return 0;
-            }
-            (d.data[0], (d.data[1] as usize).min(AUTH_MAX))
-        }
-        Err(_) => return 0,
-    };
+    let Ok(file) = Fs(fs).open(b"authorized_keys").await else { return 0 };
+    let len = (file.size as usize).min(AUTH_MAX);
+    let auth = unsafe { &mut *core::ptr::addr_of_mut!(AUTH) };
     let mut off = 0;
     while off < len {
-        let Ok(a) = ask(fs, &Message::with(tag!("read"), [index, off as u64])) else { return 0 };
-        let d = a.await;
-        let p = d.payload();
-        if d.tag != tag!("done") || d.data[0] != 0 || p.is_empty() {
-            return 0;
+        match Fs(fs).read(file, off as u64, &mut auth[off..len]).await {
+            Ok(n) if n > 0 => off += n,
+            _ => return 0,
         }
-        let n = p.len().min(len - off);
-        let auth = unsafe { &mut *core::ptr::addr_of_mut!(AUTH) };
-        auth[off..off + n].copy_from_slice(&p[..n]);
-        off += n;
     }
     len
 }
@@ -961,7 +949,7 @@ async fn reply(hash: [u8; 32], k_s: [u8; 51], q_s: [u8; kex::HYBRID_REPLY_LEN], 
         Ok(a) => a.await,
         Err(_) => return disconnect(KEY_EXCHANGE_FAILED, "the host key is gone"),
     };
-    let Ok(sig) = <[u8; 64]>::try_from(sig.payload()) else {
+    let Some(sig) = sig.payload_array::<64>() else {
         return disconnect(KEY_EXCHANGE_FAILED, "no signature");
     };
     let c = me();

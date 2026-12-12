@@ -13,3 +13,4 @@ bench = false
 [dependencies]
 rt = { package = "stage-rt", path = "../rt" }
 sshcrypto = { package = "stage-sshcrypto", path = "../../sshcrypto" }
+protocols = { package = "stage-protocols", path = "../protocols", features = ["rt"] }
