@@ -16,11 +16,12 @@
 //! that used come back. Finally the console shell, which was never touched,
 //! is asked to answer and exit.
 
+use protocols::domain::{DomainOpts, Memory, Spawn};
 use rt::abi::{down, kind, rights, tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::exec::{ask, join};
 use rt::println;
 
-use crate::boot::{b, call, client, grant, load_under, named, only, ready, sup, CLIENT, ROOT_USER};
+use crate::boot::{b, client, grant, load_under, named, only, ready, sup, CLIENT, ROOT_USER};
 
 const TIMER: CapSlot = CapSlot(0);
 const REPORT: CapSlot = CapSlot(1);
@@ -106,24 +107,16 @@ fn typed(shell: CapSlot, text: &str) -> bool {
 
 /// A fresh domain under `parent`.
 async fn domain(parent: CapSlot) -> Option<CapSlot> {
-    let mut m = Message::new(tag!("domain"));
-    m.caps[1] = parent;
-    let d = call(SPAWN, &m).await.ok()?;
-    rt::keep(d.caps[0]).ok()
+    Spawn(SPAWN).domain(DomainOpts { parent: Some(parent), ..Default::default() }).await.ok()
 }
 
 async fn kill(dom: CapSlot) -> bool {
-    let mut m = Message::new(tag!("kill"));
-    m.caps[0] = dom;
-    call(SPAWN, &m).await.is_ok()
+    Spawn(SPAWN).kill(dom).await.is_ok()
 }
 
 /// Frames in use, from the memory actor.
 async fn frames() -> u64 {
-    match call(MEMORY, &Message::new(tag!("stats"))).await {
-        Ok(d) => d.data[1],
-        Err(_) => u64::MAX,
-    }
+    Memory(MEMORY).stats().await.map_or(u64::MAX, |s| s.frames_used)
 }
 
 /// Load the shell into a new domain under `server` and wire it as session
@@ -177,11 +170,7 @@ pub async fn test() {
     let (Some((dom_a, sh_a)), Some((dom_b, sh_b))) = (session(server, 0).await, session(server, 1).await) else {
         return fail("sessions");
     };
-    let watch = |a: CapSlot| {
-        let mut m = Message::new(tag!("monitor"));
-        m.caps[0] = a;
-        ask(SPAWN, &m).ok()
-    };
+    let watch = |a: CapSlot| Spawn(SPAWN).monitor(a).ok();
     let (Some(down_a), Some(down_b)) = (watch(sh_a), watch(sh_b)) else { return fail("monitor") };
 
     c.check(wait_for(0, "Type help.").await && wait_for(1, "Type help.").await, "both session shells greet their own terminal");

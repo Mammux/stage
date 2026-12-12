@@ -10,6 +10,7 @@
 //! `cargo xtask test` can check the signature on the host against the key
 //! it made at build time.
 
+use protocols::domain::{Memory, Spawn};
 use protocols::fs::Fs;
 use rt::abi::{rights, tag, Error, Message, NO_CAP};
 use rt::println;
@@ -88,9 +89,7 @@ pub async fn test() {
         Ok((dom, bench)) => {
             // ML-KEM needs more than the default 16 KiB of stack, and a
             // whole hybrid exchange more than the default 20 ms slice.
-            let mut m = Message::with(tag!("stack"), [48]);
-            m.caps[0] = dom;
-            check(call(MEMORY, &m).await.is_ok(), "the bench domain's stacks grow to 48 KiB");
+            check(Memory(MEMORY).stack(dom, 48).await.is_ok(), "the bench domain's stacks grow to 48 KiB");
             let _ = rt::send(bench, NO_CAP, &Message::with(tag!("start"), [b().timebase]));
             let names = ["hybrid key exchange, both sides", "curve25519 exchange, server side", "Ed25519 signature", "Ed25519 check", "32 KiB sealed and opened"];
             for (i, name) in names.iter().enumerate() {
@@ -102,9 +101,7 @@ pub async fn test() {
                     Err(_) => check(false, name),
                 }
             }
-            let mut m = Message::new(tag!("kill"));
-            m.caps[0] = dom;
-            let _ = call(SPAWN, &m).await;
+            let _ = Spawn(SPAWN).kill(dom).await;
             let _ = rt::drop_cap(dom);
             let _ = rt::drop_cap(bench);
         }

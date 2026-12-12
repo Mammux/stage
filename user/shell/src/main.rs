@@ -46,6 +46,7 @@
 
 use core::fmt::Write;
 
+use protocols::domain::{Memory, Spawn};
 use protocols::fs::Fs;
 use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, call, join, CallError, Executor};
@@ -541,11 +542,11 @@ async fn netstat() {
 }
 
 async fn mem() {
-    let Some(d) = call(cap(tag!("memory")), &Message::new(tag!("stats"))).await.ok() else { return };
-    let x = d.data;
-    say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x[0] - x[4], x[4], x[1], x[2], x[3]);
-    let Some(d) = call(cap(tag!("memory")), &Message::new(tag!("counts"))).await.ok() else { return };
-    say!("mem: {} actor(s), {} domain(s)", d.data[0], d.data[1]);
+    let memory = Memory(cap(tag!("memory")));
+    let Ok(x) = memory.stats().await else { return };
+    say!("mem: kernel heap {} bytes in use outside envelope pools ({} in them); {} of {} frames in use; {} buffer(s)", x.heap - x.pooled, x.pooled, x.frames_used, x.frames, x.buffers);
+    let Ok((actors, domains)) = memory.counts().await else { return };
+    say!("mem: {} actor(s), {} domain(s)", actors, domains);
 }
 
 async fn time() {
@@ -556,19 +557,11 @@ async fn time() {
 
 /// Spawn a helper in the shell's own domain running `entry`.
 async fn spawn_helper(entry: u64) -> Option<CapSlot> {
-    let mut m = Message::with(tag!("actor"), [entry, 0]);
-    m.caps[0] = cap(tag!("domain"));
-    let d = call(cap(tag!("spawn")), &m).await.ok()?;
-    if d.tag != tag!("actor") {
-        return None;
-    }
-    rt::keep(d.caps[0]).ok()
+    Spawn(cap(tag!("spawn"))).actor(cap(tag!("domain")), entry, 0).await.ok()
 }
 
 fn monitor(helper: CapSlot) -> Option<rt::exec::Asked> {
-    let mut m = Message::new(tag!("monitor"));
-    m.caps[0] = helper;
-    ask(cap(tag!("spawn")), &m).ok()
+    Spawn(cap(tag!("spawn"))).monitor(helper).ok()
 }
 
 async fn spin() {

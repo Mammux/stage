@@ -28,6 +28,10 @@
 //!
 //! Every request with a continuation gets `#ok`, the requested reply, or
 //! `#error(code)`.
+//!
+//! The same layouts are written down as tables in
+//! `user/protocols/src/domain.rs`, which user-space clients use; change
+//! both together.
 
 use abi::{prot, rights, tag, Error, Message};
 

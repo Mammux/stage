@@ -11,8 +11,11 @@
 mod macros;
 
 pub mod blk;
+pub mod domain;
 pub mod fs;
 
+#[cfg(feature = "client")]
+mod domain_client;
 #[cfg(feature = "client")]
 mod fs_client;
 
@@ -117,6 +120,9 @@ pub(crate) mod test_util {
     impl ReceivePage {
         pub fn delivery(&self) -> &Delivery {
             unsafe { &*(self.0.as_ptr() as *const Delivery) }
+        }
+        pub fn delivery_mut(&mut self) -> &mut Delivery {
+            unsafe { &mut *(self.0.as_mut_ptr() as *mut Delivery) }
         }
         pub fn payload(&self) -> &[u8] {
             unsafe { self.delivery().payload() }

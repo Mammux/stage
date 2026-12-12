@@ -42,6 +42,7 @@
 use rt::abi::layout::ARCHIVE_BASE;
 use rt::abi::fs::WRITE;
 use rt::abi::{down, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
+use protocols::domain::{DomainOpts, Memory, MemoryRequest, Spawn, SpawnRequest};
 use rt::exec::{Executor, Reply};
 use rt::nameserver::{NameServer, Names};
 use rt::println;
@@ -260,13 +261,12 @@ pub fn load(elf: &[u8], dom: CapSlot) -> Result<u64, &'static str> {
         if flags & 1 != 0 {
             p |= prot::X;
         }
-        let mut m = Message::with(tag!("alloc"), [start, pages, p]);
-        m.caps[0] = dom;
-        rt::send(MEMORY, NO_CAP, &m).map_err(|_| "alloc")?;
-        for (k, chunk) in file.chunks(PAYLOAD_MAX).enumerate() {
-            let mut m = Message::with(tag!("load"), [vaddr + (k * PAYLOAD_MAX) as u64]);
-            m.caps[0] = dom;
-            rt::send_buf(MEMORY, NO_CAP, &m, chunk).map_err(|_| "load")?;
+        // One-way sends: the caller's `#sync` waits for them all.
+        let w = MemoryRequest::Alloc { va: start, pages, prot: p, domain: dom }.encode();
+        rt::send(MEMORY, NO_CAP, &w.message).map_err(|_| "alloc")?;
+        for (k, data) in file.chunks(PAYLOAD_MAX).enumerate() {
+            let w = MemoryRequest::Load { va: vaddr + (k * PAYLOAD_MAX) as u64, domain: dom, data }.encode();
+            rt::send_buf(MEMORY, NO_CAP, &w.message, w.payload).map_err(|_| "load")?;
         }
     }
     Ok(u64_at(elf, 0x18))
@@ -371,20 +371,14 @@ async fn load_full(name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: 
 /// Load `elf` (called `name` in messages) into a new domain as
 /// [`load_full`] does: its domain and first actor.
 pub async fn load_elf(elf: &[u8], name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
-    let mut m = Message::with(tag!("domain"), [0, 0, kmem, slice_ms, home.map_or(0, |h| h + 1)]);
-    m.caps[1] = parent;
-    let d = call(SPAWN, &m).await?;
-    let dom = rt::keep(d.caps[0])?;
+    let dom = Spawn(SPAWN).domain(DomainOpts { kmem, slice_ms, home, parent: Some(parent), ..Default::default() }).await?;
     let started = async {
         let entry = load(elf, dom).map_err(|e| {
             println!("root: {}: {}", name, e);
             Error::BadAddr
         })?;
-        call(MEMORY, &Message::new(tag!("sync"))).await?;
-        let mut m = Message::with(tag!("actor"), [entry, 0]);
-        m.caps[0] = dom;
-        let d = call(SPAWN, &m).await?;
-        let actor = rt::keep(d.caps[0])?;
+        Memory(MEMORY).sync().await?;
+        let actor = Spawn(SPAWN).actor(dom, entry, 0).await?;
         println!("root: {} started at entry {:#x}", name, entry);
         Ok(actor)
     };
@@ -407,12 +401,9 @@ pub static mut SHELL_FS: Option<rt::caretaker::Revocable> = None;
 async fn start_blk() -> Result<Child, Error> {
     let (dom, blk) = load_program("blk").await?;
     let up = async {
-        let mut m = Message::with(tag!("map_mmio"), [BLK_VA]);
-        m.caps = [dom, b().blk_mmio];
-        b().blk_mmio = NO_CAP;
-        let d = call(MEMORY, &m).await?;
+        let mmio = core::mem::replace(&mut b().blk_mmio, NO_CAP);
         // The register capability comes back, for the next restart.
-        b().blk_mmio = rt::keep(d.caps[0])?;
+        b().blk_mmio = Memory(MEMORY).map_mmio(dom, BLK_VA, mmio).await?;
         grant(blk, tag!("start"), BLK_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
         grant(blk, tag!("grant"), 0, [only(DMA, rights::GRANT), only(BLK_LINE, rights::SEND)])?;
         call(blk, &Message::new(tag!("init"))).await?;
@@ -453,9 +444,7 @@ async fn start_fs() -> Result<Child, Error> {
 
 /// A start that failed half way: end the new domain.
 fn abandon(dom: CapSlot, actor: CapSlot, e: Error) -> Error {
-    let mut m = Message::new(tag!("kill"));
-    m.caps[0] = dom;
-    let _ = rt::send(SPAWN, NO_CAP, &m);
+    let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: dom }.encode().message);
     let _ = rt::drop_cap(dom);
     let _ = rt::drop_cap(actor);
     e
@@ -500,9 +489,8 @@ async fn boot() -> Result<(), &'static str> {
     let (console_dom, console) = load_program("console").await.map_err(|_| "load console")?;
     let (shell_dom, shell) = load_program("shell").await.map_err(|_| "load shell")?;
     b().console = console;
-    let mut m = Message::with(tag!("map_mmio"), [UART_VA]);
-    m.caps = [console_dom, UART_MMIO];
-    call(MEMORY, &m).await.map_err(|_| "map the UART")?;
+    let uart = Memory(MEMORY).map_mmio(console_dom, UART_VA, UART_MMIO).await.map_err(|_| "map the UART")?;
+    let _ = rt::drop_cap(uart);
 
     // The name server lives in the root domain.
     let names = rt::nameserver::start(SPAWN, ROOT_DOMAIN, nameserver_main as *const () as u64, core::ptr::addr_of_mut!(NS))
@@ -514,10 +502,7 @@ async fn boot() -> Result<(), &'static str> {
         sup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
         rt::supervisor::start(sup, BLK, start_child).await.map_err(|_| "start blk")?;
         rt::supervisor::start(sup, FS, start_child).await.map_err(|_| "start fs")?;
-        let mut m = Message::with(tag!("alloc"), [crate::run::BUF_VA, crate::run::BUF_PAGES, prot::R | prot::W]);
-        m.caps[0] = ROOT_DOMAIN;
-        rt::send(MEMORY, NO_CAP, &m).map_err(|_| "alloc load buffer")?;
-        call(MEMORY, &Message::new(tag!("sync"))).await.map_err(|_| "alloc load buffer")?;
+        Memory(MEMORY).alloc(ROOT_DOMAIN, crate::run::BUF_VA, crate::run::BUF_PAGES, prot::R | prot::W).await.map_err(|_| "alloc load buffer")?;
         // Direction 10: the shell gets the file system through a caretaker
         // in this domain, so that it can be revoked. The caretaker owns a
         // badged SEND-only capability to the file system of its own, which
@@ -715,9 +700,7 @@ fn load_for(d: &Delivery) {
         let mut r = load_with(name, parent, slice_ms).await;
         let _ = rt::drop_cap(parent);
         if let (Ok((dom, _)), true) = (r, stack_kib > 0) {
-            let mut m = Message::with(tag!("stack"), [stack_kib]);
-            m.caps[0] = dom;
-            if let Err(e) = call(MEMORY, &m).await {
+            if let Err(e) = Memory(MEMORY).stack(dom, stack_kib).await {
                 if let Ok((dom, actor)) = r {
                     let _ = rt::drop_cap(dom);
                     let _ = rt::drop_cap(actor);
@@ -790,9 +773,8 @@ async fn start_sshkeys() -> Result<(), Error> {
 async fn start_entropy() -> Result<(), Error> {
     let (rng_dom, rng) = load_program("rng").await?;
     let (_, entropy) = load_program("entropy").await?;
-    let mut m = Message::with(tag!("map_mmio"), [RNG_VA]);
-    m.caps = [rng_dom, rng_slots().0];
-    call(MEMORY, &m).await?;
+    let mmio = Memory(MEMORY).map_mmio(rng_dom, RNG_VA, rng_slots().0).await?;
+    let _ = rt::drop_cap(mmio);
     grant(rng, tag!("start"), RNG_VA, [only(MEMORY, rights::SEND), only(rng_dom, rights::MAP | rights::GRANT)])?;
     grant(rng, tag!("grant"), 0, [only(DMA, rights::GRANT), only(rng_slots().1, rights::SEND)])?;
     call(rng, &Message::new(tag!("init"))).await?;
@@ -886,12 +868,9 @@ async fn start_net_child(i: usize) -> Result<Child, Error> {
 async fn start_driver() -> Result<Child, Error> {
     let (dom, net) = load_program_with("net", 0, NET_SLICE_MS).await?;
     let up = async {
-        let mut m = Message::with(tag!("map_mmio"), [NET_VA]);
-        m.caps = [dom, b().net_mmio];
-        b().net_mmio = NO_CAP;
-        let d = call(MEMORY, &m).await?;
+        let mmio = core::mem::replace(&mut b().net_mmio, NO_CAP);
         // The register capability comes back, for the next restart.
-        b().net_mmio = rt::keep(d.caps[0])?;
+        b().net_mmio = Memory(MEMORY).map_mmio(dom, NET_VA, mmio).await?;
         grant(net, tag!("start"), NET_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
         grant(net, tag!("grant"), 0, [only(DMA, rights::GRANT), only(net_slots().1, rights::SEND)])?;
         if b().steer_key == 0 {
@@ -902,14 +881,10 @@ async fn start_driver() -> Result<Child, Error> {
             let mut m = Message::with(tag!("attach"), [0, k as u64, b().steer_key]);
             m.caps = [client(s, 7), only(net, rights::SEND)];
             rt::send(net, NO_CAP, &m)?;
-            let mut m = Message::with(tag!("alloc_buf"), [sockring::PAGES as u64]);
-            m.caps[0] = b().stack_dom[k];
-            let buf = rt::keep(call(MEMORY, &m).await?.caps[0])?;
-            let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
-            m.caps[0] = buf;
-            let d = call(MEMORY, &m).await?;
-            grant(s, tag!("fring_attach"), 0, [d.caps[0], client(net, 8)])?;
-            grant(net, tag!("ring_attach"), k as u64, [d.caps[1], NO_CAP])?;
+            let (buf, _) = Memory(MEMORY).alloc_buf(b().stack_dom[k], sockring::PAGES as u64).await?;
+            let (buf, copy) = Memory(MEMORY).share(buf, rights::WRITE).await?;
+            grant(s, tag!("fring_attach"), 0, [buf, client(net, 8)])?;
+            grant(net, tag!("ring_attach"), k as u64, [copy, NO_CAP])?;
         }
         let d = call(net, &Message::new(tag!("init"))).await?;
         b().mac = d.data[0];

@@ -33,6 +33,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering::Relaxed;
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use protocols::domain::Memory;
 use protocols::fs::{Fs, FsError};
 use rt::exec::{Executor, Reply};
 use rt::println;
@@ -265,10 +266,8 @@ fn fs_error(e: FsError) -> Error {
 
 /// A new buffer of `pages` pages: (capability, address).
 async fn alloc_buf(pages: usize) -> Result<(CapSlot, usize), Error> {
-    let mut m = Message::with(tag!("alloc_buf"), [pages as u64]);
-    m.caps[0] = h().domain;
-    let d = call(h().memory, &m).await?;
-    Ok((rt::keep(d.caps[0])?, d.data[0] as usize))
+    let (buf, va) = Memory(h().memory).alloc_buf(h().domain, pages as u64).await?;
+    Ok((buf, va as usize))
 }
 
 async fn init(k: CapSlot) {
@@ -301,24 +300,20 @@ async fn setup() -> Result<usize, Error> {
         s.scratch_free[i] = (SCRATCH - i) as u16;
     }
     s.nscratch = SCRATCH;
-    let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
-    m.caps[0] = buf;
-    let d = call(h().memory, &m).await?;
-    h().ring_buf = rt::keep(d.caps[0])?;
+    let (buf, copy) = Memory(h().memory).share(buf, rights::WRITE).await?;
+    h().ring_buf = buf;
     let mut m = Message::with(tag!("attach_ring"), [PORT]);
-    m.caps = [d.caps[1], h().me];
+    m.caps = [copy, h().me];
     let d = call(h().stack, &m).await?;
     h().wake = rt::keep(d.caps[0])?;
     let n = load_files().await.unwrap_or(0);
     if n > 0 {
         // Step 6: the stack gets the file cache read-only, so large
         // bodies go by reference instead of through the transmit arena.
-        let mut m = Message::with(tag!("share"), [0]);
-        m.caps[0] = h().cache_buf;
-        let d = call(h().memory, &m).await?;
-        h().cache_buf = rt::keep(d.caps[0])?;
+        let (buf, copy) = Memory(h().memory).share(h().cache_buf, 0).await?;
+        h().cache_buf = buf;
         let mut m = Message::new(tag!("cache"));
-        m.caps[0] = d.caps[1];
+        m.caps[0] = copy;
         h().cache_shared = call(h().wake, &m).await.is_ok();
     }
     println!("httpd: serving {} file(s) on port {} through a socket ring", n, PORT);
