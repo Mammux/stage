@@ -174,7 +174,7 @@ pub fn handle(d: &Delivery, memory: CapSlot, spawn: CapSlot, console: CapSlot, f
         return fail(r, "a service died with the request");
     }
     if matches!(r.phase, Phase::Open | Phase::Read) {
-        let response = match FsResponse::decode(d) {
+        let response = match FsResponse::decode(d, unsafe { d.payload() }) {
             Ok(response) => response,
             Err(_) => return fail(r, "unexpected file system response"),
         };

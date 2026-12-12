@@ -58,7 +58,7 @@
 #![no_main]
 
 use protocols::fs as fs_protocol;
-use protocols::fs::{FsError, Incoming, Request, Response};
+use protocols::fs::{FsError, Incoming, Request, Response, WriterRequest};
 use rt::abi::disk::{self, DIR_BYTES, DIR_SLOT, MAX_FILES};
 use rt::abi::{fs as badge, rights, tag, ArchiveEntry, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor, Reply};
@@ -336,7 +336,7 @@ fn respond(reply: CapSlot, response: Response<'_>) {
     let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
 }
 
-fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
+fn handle_request(fs: &mut Fs, incoming: Incoming<'_>, badge_value: u64) {
     match incoming.request {
         Request::Open { name: want } => match find(fs, want) {
             Some(i) => respond(incoming.reply, Response::File { index: index(fs, i), size: fs.files[i].e.len }),
@@ -380,11 +380,22 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
             let count = fs.files.iter().filter(|f| f.live).count() as u64;
             respond(incoming.reply, Response::Files { count, free_bytes: free_bytes(fs), listing: &out[..n] });
         }
+        Request::Create { name } if badge_value == 0 || badge_value & badge::WRITE != 0 => create(fs, incoming.reply, name),
+        Request::Remove { name } if badge_value == 0 || badge_value & badge::WRITE != 0 => {
+            if !disk::valid_name(name) {
+                return error(incoming.reply, Error::BadAddr);
+            }
+            let Ok(k) = rt::keep(incoming.reply) else { return };
+            let mut n = [0u8; 16];
+            n[..name.len()].copy_from_slice(name);
+            queue(fs, Change::Remove(n, name.len(), k));
+        }
+        Request::Create { .. } | Request::Remove { .. } => error(incoming.reply, Error::BadCap),
     }
 }
 
 fn ok(reply: CapSlot, v: u64) {
-    let _ = rt::send(reply, NO_CAP, &Message::with(tag!("ok"), [v]));
+    respond(reply, Response::Ok { value: v });
 }
 
 /// The bytes a file occupies on the disk.
@@ -466,16 +477,11 @@ fn find(fs: &Fs, want: &[u8]) -> Option<usize> {
     fs.files.iter().position(|f| f.live && name(&f.e) == want)
 }
 
-fn may_write(d: &Delivery) -> bool {
-    d.badge == 0 || d.badge & badge::WRITE != 0
-}
-
 /// `#create`: reserve the largest free run for a new version of the file
 /// named in the payload, and hand out a handle to it.
-fn create(fs: &mut Fs, d: &Delivery) {
-    let want = unsafe { d.payload() };
+fn create(fs: &mut Fs, reply: CapSlot, want: &[u8]) {
     if !disk::valid_name(want) {
-        return error(d.reply, Error::BadAddr);
+        return error(reply, Error::BadAddr);
     }
     let now = rt::time();
     let idle = IDLE_S * fs.timebase;
@@ -487,21 +493,20 @@ fn create(fs: &mut Fs, d: &Delivery) {
                 fs.writers[w].live = false;
                 w
             }
-            None => return error(d.reply, Error::Full),
+            None => return error(reply, Error::Full),
         },
     };
     let (start, limit) = largest_gap(fs);
     let gen = fs.next_gen & 0xffff_ffff;
     fs.next_gen += 1;
     let Ok(cap) = rt::mint(fs.me, badge::HANDLE | gen << 8 | w as u64, rights::SEND | rights::GRANT) else {
-        return error(d.reply, Error::Full);
+        return error(reply, Error::Full);
     };
     let mut name = [0u8; 16];
     name[..want.len()].copy_from_slice(want);
     fs.writers[w] = Writer { live: true, gen, name, start, limit, written: 0, fill: 0, busy: false, last: now };
-    let mut m = Message::with(tag!("writer"), [limit - start]);
-    m.caps[0] = cap;
-    if rt::send(d.reply, NO_CAP, &m).is_err() {
+    let wire = Response::Writer { room: limit - start, handle: cap }.encode();
+    if rt::send(reply, NO_CAP, &wire.message).is_err() {
         fs.writers[w].live = false;
     }
     let _ = rt::drop_cap(cap);
@@ -551,15 +556,18 @@ fn handle(fs: &mut Fs, d: &Delivery) {
     };
     fs.writers[w].last = rt::time();
     let x = fs.writers[w];
-    match d.tag {
-        t if t == tag!("abort") => {
+    let request = match WriterRequest::decode(d, unsafe { d.payload() }) {
+        Ok(Some(request)) => request,
+        _ => return,
+    };
+    match request {
+        WriterRequest::Abort => {
             if !x.busy {
                 fs.writers[w].live = false;
             }
         }
         _ if x.busy => error(d.reply, Error::Full),
-        t if t == tag!("write") => {
-            let p = unsafe { d.payload() };
+        WriterRequest::Write { data: p } => {
             if x.start + x.written + (x.fill + p.len()) as u64 > x.limit {
                 return error(d.reply, Error::Full);
             }
@@ -576,12 +584,11 @@ fn handle(fs: &mut Fs, d: &Delivery) {
                 error(k, Error::Full);
             }
         }
-        t if t == tag!("commit") => {
+        WriterRequest::Commit => {
             let Ok(k) = rt::keep(d.reply) else { return };
             fs.writers[w].busy = true;
             queue(fs, Change::Commit(w, k));
         }
-        _ => {}
     }
 }
 
@@ -706,9 +713,9 @@ fn fs(_state: usize, d: &'static Delivery) {
         return handle(fs, d);
     }
     if fs_protocol::is_request_tag(d.tag) {
-        match fs_protocol::decode_request(d) {
+        match fs_protocol::decode_request(d, unsafe { d.payload() }) {
             Ok(Some(incoming)) => {
-                handle_request(fs, incoming);
+                handle_request(fs, incoming, d.badge);
                 return;
             }
             Ok(None) => {}
@@ -733,18 +740,6 @@ fn fs(_state: usize, d: &'static Delivery) {
         t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
             rt::println!("fs: crashing on request");
             rt::crash();
-        }
-        t if (t == tag!("create") || t == tag!("remove")) && !may_write(d) => error(d.reply, Error::BadCap),
-        t if t == tag!("create") => create(fs, d),
-        t if t == tag!("remove") => {
-            let want = unsafe { d.payload() };
-            if !disk::valid_name(want) {
-                return error(d.reply, Error::BadAddr);
-            }
-            let Ok(k) = rt::keep(d.reply) else { return };
-            let mut n = [0u8; 16];
-            n[..want.len()].copy_from_slice(want);
-            queue(fs, Change::Remove(n, want.len(), k));
         }
         _ => {}
     }

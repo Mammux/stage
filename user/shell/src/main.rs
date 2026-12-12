@@ -46,7 +46,7 @@
 
 use core::fmt::Write;
 
-use protocols::fs::{DecodeError, Request as FsRequest, Response as FsResponse};
+use protocols::fs::{DecodeError, Request as FsRequest, Response as FsResponse, WriterRequest};
 use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP};
 use rt::exec::{ask, ask_buf, join, Executor};
 use rt::names::Names;
@@ -236,15 +236,18 @@ async fn trace_dump() {
     trace(tag!("dump")).await;
 }
 
+fn ask_fs(target: CapSlot, wire: protocols::Outbound<'_>) -> Result<rt::exec::Asked, rt::abi::Error> {
+    ask_buf(target, &wire.message, wire.payload)
+}
+
 /// `ls` asks the file system through the caretaker root put in front of
 /// it (direction 10): after `revoke`, the send fails with `Dead`.
 async fn ls() {
-    let request = FsRequest::List.encode();
-    let d = match ask_buf(cap(tag!("fs")), &request.message, request.payload) {
+    let d = match ask_fs(cap(tag!("fs")), FsRequest::List.encode()) {
         Ok(a) => a.await,
         Err(e) => return say!("ls: {:?}", e),
     };
-    match FsResponse::decode(&d) {
+    match FsResponse::decode(&d, d.payload()) {
         Ok(FsResponse::Files { count, free_bytes, listing }) => {
             for line in listing.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
                 write(b"  ");
@@ -281,27 +284,31 @@ async fn write_file(line: [u8; 128], len: usize) {
         None => (l, &l[len..]),
     };
     let fname = core::str::from_utf8(name).unwrap_or("?");
-    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("create")), name) else { return say!("write: no file system") };
+    let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Create { name }.encode()) else { return say!("write: no file system") };
     let d = a.await;
-    if d.tag != tag!("writer") {
-        return say!("write {}: {}", fname, fs_error(&d));
-    }
-    let Ok(h) = rt::keep(d.caps[0]) else { return say!("write {}: no handle", fname) };
+    let handle = match FsResponse::decode(&d, d.payload()) {
+        Ok(FsResponse::Writer { handle, .. }) => handle,
+        _ => return say!("write {}: {}", fname, fs_error(&d)),
+    };
+    let Ok(h) = rt::keep(handle) else { return say!("write {}: no handle", fname) };
     let mut body = [0u8; 129];
     body[..text.len()].copy_from_slice(text);
     body[text.len()] = b'\n';
     let n = text.len() + 1;
     let mut res = None;
-    if let Ok(a) = ask_buf(h, &Message::new(tag!("write")), &body[..n]) {
+    if let Ok(a) = ask_fs(h, WriterRequest::Write { data: &body[..n] }.encode()) {
         let d = a.await;
-        if d.tag == tag!("ok") {
-            if let Ok(a) = ask(h, &Message::new(tag!("commit"))) {
+        if matches!(FsResponse::decode(&d, d.payload()), Ok(FsResponse::Ok { .. })) {
+            if let Ok(a) = ask_fs(h, WriterRequest::Commit.encode()) {
                 let d = a.await;
-                res = Some(if d.tag == tag!("ok") { Ok(d.data[0]) } else { Err(fs_error(&d)) });
+                res = Some(match FsResponse::decode(&d, d.payload()) {
+                    Ok(FsResponse::Ok { value }) => Ok(value),
+                    _ => Err(fs_error(&d)),
+                });
             }
         } else {
             res = Some(Err(fs_error(&d)));
-            let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+            let _ = rt::send(h, NO_CAP, &WriterRequest::Abort.encode().message);
         }
     }
     let _ = rt::drop_cap(h);
@@ -316,20 +323,18 @@ async fn write_file(line: [u8; 128], len: usize) {
 async fn cat(line: [u8; 128], len: usize) {
     const MAX: u64 = 16 * 1024;
     let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("open")), &line[..len]) else { return say!("cat: no file system") };
-    let d = a.await;
-    if d.tag != tag!("file") {
-        return say!("cat {}: {}", name, fs_error(&d));
-    }
-    let (index, size) = (d.data[0], d.data[1]);
+    let (index, size) = match open(&line[..len]).await {
+        Ok(file) => file,
+        Err(e) => return say!("cat {}: {}", name, e),
+    };
     let mut off = 0;
     while off < size.min(MAX) {
-        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { return };
+        let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Read { file: index, offset: off }.encode()) else { return };
         let d = a.await;
-        if d.tag != tag!("done") || d.data[0] != 0 {
-            return say!("cat {}: {}", name, fs_error(&d));
-        }
-        let p = d.payload();
+        let p = match FsResponse::decode(&d, d.payload()) {
+            Ok(FsResponse::Done { status: 0, data, .. }) if !data.is_empty() => data,
+            _ => return say!("cat {}: {}", name, fs_error(&d)),
+        };
         let n = (p.len() as u64).min(size.min(MAX) - off) as usize;
         for part in p[..n].split_inclusive(|&b| b == b'\n') {
             match part.split_last() {
@@ -352,12 +357,11 @@ async fn cat(line: [u8; 128], len: usize) {
 
 /// Open `name`: `(index, size)`, or why not.
 async fn open(name: &[u8]) -> Result<(u64, u64), &'static str> {
-    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("open")), name) else { return Err("no file system") };
+    let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Open { name }.encode()) else { return Err("no file system") };
     let d = a.await;
-    if d.tag == tag!("file") {
-        Ok((d.data[0], d.data[1]))
-    } else {
-        Err(fs_error(&d))
+    match FsResponse::decode(&d, d.payload()) {
+        Ok(FsResponse::File { index, size }) => Ok((index, size)),
+        _ => Err(fs_error(&d)),
     }
 }
 
@@ -377,16 +381,17 @@ async fn cp(line: [u8; 128], len: usize) {
         Ok(x) => x,
         Err(e) => return say!("cp {}: {}", f, e),
     };
-    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("create")), to) else { return };
+    let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Create { name: to }.encode()) else { return };
     let d = a.await;
-    if d.tag != tag!("writer") {
-        return say!("cp {}: {}", t, fs_error(&d));
-    }
-    let Ok(h) = rt::keep(d.caps[0]) else { return };
-    if d.data[0] < size {
-        let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+    let (room, handle) = match FsResponse::decode(&d, d.payload()) {
+        Ok(FsResponse::Writer { room, handle }) => (room, handle),
+        _ => return say!("cp {}: {}", t, fs_error(&d)),
+    };
+    let Ok(h) = rt::keep(handle) else { return };
+    if room < size {
+        let _ = rt::send(h, NO_CAP, &WriterRequest::Abort.encode().message);
         let _ = rt::drop_cap(h);
-        return say!("cp {}: no free run of {} bytes ({} at most)", t, size, d.data[0]);
+        return say!("cp {}: no free run of {} bytes ({} at most)", t, size, room);
     }
     say!("cp: copying {} byte(s) from {} to {}", size, f, t);
     flush().await;
@@ -394,30 +399,35 @@ async fn cp(line: [u8; 128], len: usize) {
     let mut off = 0;
     let mut fail = None;
     while off < size {
-        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { break };
+        let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Read { file: index, offset: off }.encode()) else { break };
         let d = a.await;
-        if d.tag != tag!("done") || d.data[0] != 0 {
-            fail = Some(fs_error(&d));
-            break;
-        }
-        let p = d.payload();
+        let p = match FsResponse::decode(&d, d.payload()) {
+            Ok(FsResponse::Done { status: 0, data, .. }) if !data.is_empty() => data,
+            _ => {
+                fail = Some(fs_error(&d));
+                break;
+            }
+        };
         let n = (p.len() as u64).min(size - off) as usize;
-        let Ok(a) = ask_buf(h, &Message::new(tag!("write")), &p[..n]) else { break };
+        let Ok(a) = ask_fs(h, WriterRequest::Write { data: &p[..n] }.encode()) else { break };
         let d = a.await;
-        if d.tag != tag!("ok") {
+        if !matches!(FsResponse::decode(&d, d.payload()), Ok(FsResponse::Ok { .. })) {
             fail = Some(fs_error(&d));
             break;
         }
         off += n as u64;
     }
     let res = if off < size {
-        let _ = rt::send(h, NO_CAP, &Message::new(tag!("abort")));
+        let _ = rt::send(h, NO_CAP, &WriterRequest::Abort.encode().message);
         Err(fail.unwrap_or("no answer"))
     } else {
-        match ask(h, &Message::new(tag!("commit"))) {
+        match ask_fs(h, WriterRequest::Commit.encode()) {
             Ok(a) => {
                 let d = a.await;
-                if d.tag == tag!("ok") { Ok(d.data[0]) } else { Err(fs_error(&d)) }
+                match FsResponse::decode(&d, d.payload()) {
+                    Ok(FsResponse::Ok { value }) => Ok(value),
+                    _ => Err(fs_error(&d)),
+                }
             }
             Err(_) => Err("no answer"),
         }
@@ -440,12 +450,12 @@ async fn sum(line: [u8; 128], len: usize) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut off = 0;
     while off < size {
-        let Ok(a) = ask(cap(tag!("fs")), &Message::with(tag!("read"), [index, off])) else { return };
+        let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Read { file: index, offset: off }.encode()) else { return };
         let d = a.await;
-        if d.tag != tag!("done") || d.data[0] != 0 {
-            return say!("sum {}: {}", name, fs_error(&d));
-        }
-        let p = d.payload();
+        let p = match FsResponse::decode(&d, d.payload()) {
+            Ok(FsResponse::Done { status: 0, data, .. }) if !data.is_empty() => data,
+            _ => return say!("sum {}: {}", name, fs_error(&d)),
+        };
         let n = (p.len() as u64).min(size - off) as usize;
         for &b in &p[..n] {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
@@ -458,9 +468,9 @@ async fn sum(line: [u8; 128], len: usize) {
 /// `rm <name>`.
 async fn rm(line: [u8; 128], len: usize) {
     let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    let Ok(a) = ask_buf(cap(tag!("fs")), &Message::new(tag!("remove")), &line[..len]) else { return say!("rm: no file system") };
+    let Ok(a) = ask_fs(cap(tag!("fs")), FsRequest::Remove { name: &line[..len] }.encode()) else { return say!("rm: no file system") };
     let d = a.await;
-    if d.tag == tag!("ok") {
+    if matches!(FsResponse::decode(&d, d.payload()), Ok(FsResponse::Ok { .. })) {
         say!("rm: removed {}", name);
     } else {
         say!("rm {}: {}", name, fs_error(&d));

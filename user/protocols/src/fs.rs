@@ -13,6 +13,8 @@ pub enum Request<'a> {
     Open { name: &'a [u8] },
     Read { file: u64, offset: u64 },
     List,
+    Create { name: &'a [u8] },
+    Remove { name: &'a [u8] },
 }
 
 impl<'a> Request<'a> {
@@ -21,7 +23,45 @@ impl<'a> Request<'a> {
             Self::Open { name } => Outbound::new(Message::new(tag!("open")), name),
             Self::Read { file, offset } => Outbound::new(Message::with(tag!("read"), [file, offset]), &[]),
             Self::List => Outbound::new(Message::new(tag!("list")), &[]),
+            Self::Create { name } => Outbound::new(Message::new(tag!("create")), name),
+            Self::Remove { name } => Outbound::new(Message::new(tag!("remove")), name),
         }
+    }
+}
+
+/// Requests sent through a writer handle, not the file-system capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterRequest<'a> {
+    Write { data: &'a [u8] },
+    Commit,
+    /// One-way: no reply continuation is required.
+    Abort,
+}
+
+impl<'a> WriterRequest<'a> {
+    pub fn encode(self) -> Outbound<'a> {
+        match self {
+            Self::Write { data } => Outbound::new(Message::new(tag!("write")), data),
+            Self::Commit => Outbound::new(Message::new(tag!("commit")), &[]),
+            Self::Abort => Outbound::new(Message::new(tag!("abort")), &[]),
+        }
+    }
+
+    pub fn decode(d: &Delivery, payload: &'a [u8]) -> Result<Option<Self>, DecodeError> {
+        if d.tag != tag!("write") && d.tag != tag!("commit") && d.tag != tag!("abort") {
+            return Ok(None);
+        }
+        if d.kind != kind::REQUEST {
+            return Err(DecodeError::WrongKind { expected: kind::REQUEST, actual: d.kind });
+        }
+        let request = if d.tag == tag!("write") {
+            Self::Write { data: checked_payload(d, payload)? }
+        } else if d.tag == tag!("commit") {
+            Self::Commit
+        } else {
+            Self::Abort
+        };
+        Ok(Some(request))
     }
 }
 
@@ -32,18 +72,22 @@ pub struct Incoming<'a> {
     pub reply: CapSlot,
 }
 
-/// Decode a file-system request. Unrecognized tags return `Ok(None)` so a
-/// service can continue handling its own control messages.
-pub fn decode_request(d: &Delivery) -> Result<Option<Incoming<'_>>, DecodeError> {
-    let request = match d.tag {
-        t if t == tag!("open") => Request::Open { name: unsafe { d.payload() } },
-        t if t == tag!("read") => Request::Read { file: d.data[0], offset: d.data[1] },
-        t if t == tag!("list") => Request::List,
-        _ => return Ok(None),
-    };
+/// Decode a file-system request using the payload from the same delivery.
+/// Unrecognized tags return `Ok(None)` for service-specific control messages.
+pub fn decode_request<'a>(d: &Delivery, payload: &'a [u8]) -> Result<Option<Incoming<'a>>, DecodeError> {
+    if !is_request_tag(d.tag) {
+        return Ok(None);
+    }
     if d.kind != kind::REQUEST {
         return Err(DecodeError::WrongKind { expected: kind::REQUEST, actual: d.kind });
     }
+    let request = match d.tag {
+        t if t == tag!("open") => Request::Open { name: checked_payload(d, payload)? },
+        t if t == tag!("read") => Request::Read { file: d.data[0], offset: d.data[1] },
+        t if t == tag!("list") => Request::List,
+        t if t == tag!("create") => Request::Create { name: checked_payload(d, payload)? },
+        _ => Request::Remove { name: checked_payload(d, payload)? },
+    };
     Ok(Some(Incoming { request, reply: d.reply }))
 }
 
@@ -53,6 +97,9 @@ pub enum Response<'a> {
     File { index: u64, size: u64 },
     Done { status: u64, sector: u64, data: &'a [u8] },
     Files { count: u64, free_bytes: u64, listing: &'a [u8] },
+    /// `handle` is a receive-window capability; keep it before the handler ends.
+    Writer { room: u64, handle: CapSlot },
+    Ok { value: u64 },
     Error(FsError),
 }
 
@@ -62,12 +109,20 @@ impl<'a> Response<'a> {
             Self::File { index, size } => Outbound::new(Message::with(tag!("file"), [index, size]), &[]),
             Self::Done { status, sector, data } => Outbound::new(Message::with(tag!("done"), [status, sector]), data),
             Self::Files { count, free_bytes, listing } => Outbound::new(Message::with(tag!("files"), [count, free_bytes]), listing),
+            Self::Writer { room, handle } => {
+                let mut message = Message::with(tag!("writer"), [room]);
+                message.caps[0] = handle;
+                Outbound::new(message, &[])
+            }
+            Self::Ok { value } => Outbound::new(Message::with(tag!("ok"), [value]), &[]),
             Self::Error(error) => Outbound::new(Message::with(tag!("error"), [error.code()]), &[]),
         }
     }
 
-    /// Decode a response without extending the lifetime of receive-page data.
-    pub fn decode(d: &'a Delivery) -> Result<Self, DecodeError> {
+    /// Decode using the payload from the same response. For executor replies,
+    /// pass `reply.payload()` rather than calling `Delivery::payload` on the
+    /// executor's copied header. Do not retain receive-page data across awaits.
+    pub fn decode(d: &Delivery, payload: &'a [u8]) -> Result<Self, DecodeError> {
         if d.kind == kind::BROKEN {
             return Err(DecodeError::Broken(d.data[0]));
         }
@@ -76,8 +131,10 @@ impl<'a> Response<'a> {
         }
         match d.tag {
             t if t == tag!("file") => Ok(Self::File { index: d.data[0], size: d.data[1] }),
-            t if t == tag!("done") => Ok(Self::Done { status: d.data[0], sector: d.data[1], data: unsafe { d.payload() } }),
-            t if t == tag!("files") => Ok(Self::Files { count: d.data[0], free_bytes: d.data[1], listing: unsafe { d.payload() } }),
+            t if t == tag!("done") => Ok(Self::Done { status: d.data[0], sector: d.data[1], data: checked_payload(d, payload)? }),
+            t if t == tag!("files") => Ok(Self::Files { count: d.data[0], free_bytes: d.data[1], listing: checked_payload(d, payload)? }),
+            t if t == tag!("writer") => Ok(Self::Writer { room: d.data[0], handle: d.caps[0] }),
+            t if t == tag!("ok") => Ok(Self::Ok { value: d.data[0] }),
             t if t == tag!("error") => Ok(Self::Error(FsError::from_code(d.data[0] as i64))),
             _ => Err(DecodeError::UnknownTag(d.tag)),
         }
@@ -123,11 +180,20 @@ pub enum DecodeError {
     WrongKind { expected: u32, actual: u32 },
     UnknownTag(u64),
     Broken(u64),
+    PayloadLength { expected: usize, actual: usize },
+}
+
+fn checked_payload<'a>(d: &Delivery, payload: &'a [u8]) -> Result<&'a [u8], DecodeError> {
+    let expected = d.buf_len as usize;
+    if payload.len() != expected {
+        return Err(DecodeError::PayloadLength { expected, actual: payload.len() });
+    }
+    Ok(payload)
 }
 
 /// Whether a tag belongs to this protocol, including before decoding kind.
 pub const fn is_request_tag(tag_value: u64) -> bool {
-    tag_value == tag!("open") || tag_value == tag!("read") || tag_value == tag!("list")
+    tag_value == tag!("open") || tag_value == tag!("read") || tag_value == tag!("list") || tag_value == tag!("create") || tag_value == tag!("remove")
 }
 
 #[cfg(test)]
@@ -170,11 +236,11 @@ mod tests {
     fn decodes_requests_with_borrowed_name_and_reply_slot() {
         let page = delivery(tag!("open"), kind::REQUEST, [0; 5], b"hello");
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(decode_request(d), Ok(Some(Incoming { request: Request::Open { name: b"hello" }, reply: CapSlot(3) })));
+        assert_eq!(decode_request(d, b"hello"), Ok(Some(Incoming { request: Request::Open { name: b"hello" }, reply: CapSlot(3) })));
 
         let page = delivery(tag!("read"), kind::REQUEST, [7, 1024, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(decode_request(d), Ok(Some(Incoming { request: Request::Read { file: 7, offset: 1024 }, reply: CapSlot(3) })));
+        assert_eq!(decode_request(d, &[]), Ok(Some(Incoming { request: Request::Read { file: 7, offset: 1024 }, reply: CapSlot(3) })));
     }
 
     #[test]
@@ -206,25 +272,76 @@ mod tests {
     fn response_payload_borrows_the_delivery_page() {
         let page = delivery(tag!("files"), kind::REPLY, [2, 4096, 0, 0, 0], b"a 1\nb 2\n");
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d), Ok(Response::Files { count: 2, free_bytes: 4096, listing: b"a 1\nb 2\n" }));
+        assert_eq!(Response::decode(d, unsafe { d.payload() }), Ok(Response::Files { count: 2, free_bytes: 4096, listing: b"a 1\nb 2\n" }));
 
         let page = delivery(tag!("error"), kind::REPLY, [Error::Full.code() as u64, 0, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d), Ok(Response::Error(FsError::Full)));
+        assert_eq!(Response::decode(d, &[]), Ok(Response::Error(FsError::Full)));
     }
 
     #[test]
     fn rejects_wrong_kinds_unknown_tags_and_broken_replies() {
         let page = delivery(tag!("list"), kind::NOTIFY, [0; 5], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(decode_request(d), Err(DecodeError::WrongKind { expected: kind::REQUEST, actual: kind::NOTIFY }));
+        assert_eq!(decode_request(d, &[]), Err(DecodeError::WrongKind { expected: kind::REQUEST, actual: kind::NOTIFY }));
 
         let page = delivery(tag!("unexpected"), kind::REPLY, [0; 5], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d), Err(DecodeError::UnknownTag(tag!("unexpected"))));
+        assert_eq!(Response::decode(d, &[]), Err(DecodeError::UnknownTag(tag!("unexpected"))));
 
         let page = delivery(tag!("broken"), kind::BROKEN, [2, 0, 0, 0, 0], &[]);
         let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
-        assert_eq!(Response::decode(d), Err(DecodeError::Broken(2)));
+        assert_eq!(Response::decode(d, &[]), Err(DecodeError::Broken(2)));
+    }
+
+    #[test]
+    fn writable_requests_and_responses_preserve_wire_layout() {
+        for (request, tag, payload) in [
+            (Request::Create { name: b"new" }, tag!("create"), &b"new"[..]),
+            (Request::Remove { name: b"old" }, tag!("remove"), &b"old"[..]),
+        ] {
+            let wire = request.encode();
+            assert_eq!((wire.message.tag, wire.payload), (tag, payload));
+            let page = delivery(tag, kind::REQUEST, [0; 5], payload);
+            let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
+            assert_eq!(decode_request(d, unsafe { d.payload() }).unwrap().unwrap().request, request);
+        }
+        for (request, tag, payload) in [
+            (WriterRequest::Write { data: b"data" }, tag!("write"), &b"data"[..]),
+            (WriterRequest::Commit, tag!("commit"), &[][..]),
+            (WriterRequest::Abort, tag!("abort"), &[][..]),
+        ] {
+            let wire = request.encode();
+            assert_eq!((wire.message.tag, wire.payload), (tag, payload));
+            let page = delivery(tag, kind::REQUEST, [0; 5], payload);
+            let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
+            assert_eq!(WriterRequest::decode(d, unsafe { d.payload() }), Ok(Some(request)));
+        }
+        let page = delivery(tag!("write"), kind::REPLY, [0; 5], b"data");
+        let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
+        assert_eq!(WriterRequest::decode(d, b"data"), Err(DecodeError::WrongKind { expected: kind::REQUEST, actual: kind::REPLY }));
+        let page = delivery(tag!("write"), kind::REQUEST, [0; 5], b"data");
+        let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
+        assert_eq!(WriterRequest::decode(d, &[]), Err(DecodeError::PayloadLength { expected: 4, actual: 0 }));
+        let wire = Response::Writer { room: 8192, handle: CapSlot(7) }.encode();
+        assert_eq!((wire.message.tag, wire.message.data[0], wire.message.caps[0]), (tag!("writer"), 8192, CapSlot(7)));
+        let mut page = delivery(tag!("writer"), kind::REPLY, [8192, 0, 0, 0, 0], &[]);
+        let d = unsafe { &mut *(page.0.as_mut_ptr() as *mut Delivery) };
+        d.caps[0] = CapSlot(9);
+        assert_eq!(Response::decode(d, &[]), Ok(Response::Writer { room: 8192, handle: CapSlot(9) }));
+        let wire = Response::Ok { value: 42 }.encode();
+        assert_eq!((wire.message.tag, wire.message.data[0]), (tag!("ok"), 42));
+        let page = delivery(tag!("ok"), kind::REPLY, [42, 0, 0, 0, 0], &[]);
+        let d = unsafe { &*(page.0.as_ptr() as *const Delivery) };
+        assert_eq!(Response::decode(d, &[]), Ok(Response::Ok { value: 42 }));
+    }
+
+    #[test]
+    fn copied_header_uses_explicit_payload() {
+        let page = delivery(tag!("files"), kind::REPLY, [1, 123, 0, 0, 0], b"actual listing");
+        let header = unsafe { *(page.0.as_ptr() as *const Delivery) };
+        let bytes = b"other listing!";
+        assert_eq!(Response::decode(&header, bytes), Ok(Response::Files { count: 1, free_bytes: 123, listing: bytes }));
+        assert_eq!(Response::decode(&header, &[]), Err(DecodeError::PayloadLength { expected: 14, actual: 0 }));
     }
 }

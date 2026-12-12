@@ -277,6 +277,9 @@ fn check_trace(out: &str) -> Result<String, String> {
 fn check_revoke(out: &str) -> Result<String, String> {
     let at = |what: &str, from: usize| out[from..].find(what).map(|i| i + from).ok_or(format!("no \"{what}\" after byte {from}"));
     let listed = at("file(s), ", 0)?;
+    if !out[..listed].lines().any(|line| line.trim_start().starts_with("hello ")) {
+        return Err("ls did not show the hello file".into());
+    }
     let revoked = at("revoke: the root actor revoked our file system capability", listed)?;
     let dead = at("ls: Dead", revoked)?;
     at("exited with code 0", dead)?;
