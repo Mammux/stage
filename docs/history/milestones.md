@@ -43,7 +43,7 @@ build log next to this file if the work had steps worth recording).
 | Typed | Typed file-system protocol codecs (by Copilot) | #18, #24 | 2026-12-12 |
 | Typed | Typed protocols: `messages!`, async clients, `rt::exec::call` (seven steps) | #25 | 2026-12-12 |
 | Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
-| Docs | Documentation split into guide, reference, subsystems, contributing and history | this PR | |
+| Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | |
 
 ## Decisions worth remembering
 
