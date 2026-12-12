@@ -274,6 +274,7 @@ cargo xtask test --args demo=shell   # just one of them
 cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
 cargo xtask trace                 # trace `run hello` in the shell: target/trace*.dot, target/trace.json
 cargo test-host                   # host unit tests for abi and lockfree
+cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple   # protocol codecs
 RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release   # loom
 ```
 
