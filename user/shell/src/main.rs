@@ -46,6 +46,7 @@
 
 use core::fmt::Write;
 
+use protocols::fs::{DecodeError, Request as FsRequest, Response as FsResponse};
 use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP};
 use rt::exec::{ask, ask_buf, join, Executor};
 use rt::names::Names;
@@ -238,22 +239,23 @@ async fn trace_dump() {
 /// `ls` asks the file system through the caretaker root put in front of
 /// it (direction 10): after `revoke`, the send fails with `Dead`.
 async fn ls() {
-    let d = match ask(cap(tag!("fs")), &Message::new(tag!("list"))) {
+    let request = FsRequest::List.encode();
+    let d = match ask_buf(cap(tag!("fs")), &request.message, request.payload) {
         Ok(a) => a.await,
         Err(e) => return say!("ls: {:?}", e),
     };
-    if d.tag == tag!("files") {
-        let list = d.payload();
-        for line in list.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-            write(b"  ");
-            write(line);
-            write(b"\r\n");
+    match FsResponse::decode(&d) {
+        Ok(FsResponse::Files { count, free_bytes, listing }) => {
+            for line in listing.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                write(b"  ");
+                write(line);
+                write(b"\r\n");
+            }
+            say!("{} file(s), {} KiB free", count, free_bytes / 1024);
         }
-        say!("{} file(s), {} KiB free", d.data[0], d.data[1] / 1024);
-    } else if d.tag == tag!("failed") {
-        say!("ls: {}", core::str::from_utf8(d.payload()).unwrap_or("failed"));
-    } else {
-        say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" });
+        Err(DecodeError::Broken(_)) => say!("ls: no answer (#broken)"),
+        Err(_) if d.tag == tag!("failed") => say!("ls: {}", core::str::from_utf8(d.payload()).unwrap_or("failed")),
+        _ => say!("ls: no answer (#{})", if d.tag == tag!("error") { "error" } else { "broken" }),
     }
 }
 

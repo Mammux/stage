@@ -537,6 +537,7 @@ dependencies = [
 name = "stage-fs"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 
@@ -564,6 +565,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-protocols"
+version = "0.1.0"
+dependencies = [
+ "stage-abi",
+]
+
+[[package]]
 name = "stage-rng"
 version = "0.1.0"
 dependencies = [
@@ -574,6 +582,7 @@ dependencies = [
 name = "stage-root"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
  "stage-sockring",
 ]
@@ -589,6 +598,7 @@ dependencies = [
 name = "stage-shell"
 version = "0.1.0"
 dependencies = [
+ "stage-protocols",
  "stage-rt",
 ]
 

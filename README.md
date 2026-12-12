@@ -330,6 +330,19 @@ that it is ready, and every run fails if the trap handler ever allocated.
   request was still queued when the receiver died). A fault kills only the
   faulting actor; its queued requests break, its domain stays.
 
+## Typed user-space protocols (file-system pilot)
+
+`user/protocols` contains shared no_std protocol definitions and codecs.
+The file-system pilot defines typed `Request` and `Response` variants and
+decodes payloads as borrows of the current delivery; user code still uses
+the ordinary `rt::send_buf` and `rt::exec::ask` calls to transport them.
+The v1 codec deliberately preserves the existing tags, data-word positions,
+and payload format, so typed and raw clients can interoperate. The `#files`
+response also exposes its existing free-byte count as a typed field. The
+file-system service, shell `ls`, and root program loader use the typed codec;
+unrelated services and the file-system-to-block-driver protocol remain on the
+raw ABI. Host tests cover the codec independently of the RISC-V syscall runtime.
+
 ## Interposition and tracing (milestone 8)
 
 **Event trace.** Every send is recorded as the paper's event

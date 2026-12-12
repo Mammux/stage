@@ -57,6 +57,8 @@
 #![no_std]
 #![no_main]
 
+use protocols::fs as fs_protocol;
+use protocols::fs::{FsError, Incoming, Request, Response};
 use rt::abi::disk::{self, DIR_BYTES, DIR_SLOT, MAX_FILES};
 use rt::abi::{fs as badge, rights, tag, ArchiveEntry, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor, Reply};
@@ -326,7 +328,59 @@ fn name(e: &ArchiveEntry) -> &[u8] {
 }
 
 fn error(reply: CapSlot, e: Error) {
-    let _ = rt::send(reply, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+    respond(reply, Response::Error(FsError::from_code(e.code())));
+}
+
+fn respond(reply: CapSlot, response: Response<'_>) {
+    let wire = response.encode();
+    let _ = rt::send_buf(reply, NO_CAP, &wire.message, wire.payload);
+}
+
+fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
+    match incoming.request {
+        Request::Open { name: want } => match find(fs, want) {
+            Some(i) => respond(incoming.reply, Response::File { index: index(fs, i), size: fs.files[i].e.len }),
+            None => error(incoming.reply, Error::BadCap),
+        },
+        Request::Read { file, offset } => {
+            let Some(e) = by_index(fs, file) else {
+                return error(incoming.reply, Error::Dead);
+            };
+            if offset % SECTOR != 0 || offset >= e.len {
+                return error(incoming.reply, Error::BadAddr);
+            }
+            let sectors = (e.len - offset).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
+            let sector = (e.offset + offset) / SECTOR;
+            let m = Message::with(tag!("read"), [sector, sectors]);
+            // The caller's continuation goes along: the driver answers it
+            // directly. While we find a restarted driver, reads wait.
+            let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, incoming.reply, &m) };
+            match sent {
+                Ok(_) => {}
+                Err(Error::Dead) => match (fs.pending.iter().position(|p| p.0 == NO_CAP), rt::keep(incoming.reply)) {
+                    (Some(p), Ok(k)) => {
+                        fs.pending[p] = (k, sector, sectors);
+                        if !fs.reconnecting {
+                            fs.reconnecting = true;
+                            if let Err(f) = fs.exec.spawn(reconnect()) {
+                                drop(f);
+                                fs.reconnecting = false;
+                            }
+                        }
+                    }
+                    (_, Ok(k)) => error(k, Error::Full),
+                    _ => {}
+                },
+                Err(e) => error(incoming.reply, e),
+            }
+        }
+        Request::List => {
+            let mut out = [0u8; PAYLOAD_MAX];
+            let n = listing(fs, &mut out);
+            let count = fs.files.iter().filter(|f| f.live).count() as u64;
+            respond(incoming.reply, Response::Files { count, free_bytes: free_bytes(fs), listing: &out[..n] });
+        }
+    }
 }
 
 fn ok(reply: CapSlot, v: u64) {
@@ -651,6 +705,21 @@ fn fs(_state: usize, d: &'static Delivery) {
     if d.badge & badge::HANDLE == badge::HANDLE {
         return handle(fs, d);
     }
+    if fs_protocol::is_request_tag(d.tag) {
+        match fs_protocol::decode_request(d) {
+            Ok(Some(incoming)) => {
+                handle_request(fs, incoming);
+                return;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                if d.is_request() {
+                    error(d.reply, Error::BadAddr);
+                }
+                return;
+            }
+        }
+    }
     match d.tag {
         t if t == tag!("start") && fs.names == NO_CAP => {
             fs.names = rt::keep(d.caps[0]).expect("name server cap");
@@ -664,55 +733,6 @@ fn fs(_state: usize, d: &'static Delivery) {
         t if t == tag!("crash") && d.badge == 0 && d.is_request() => {
             rt::println!("fs: crashing on request");
             rt::crash();
-        }
-        t if t == tag!("open") => {
-            let want = unsafe { d.payload() };
-            match find(fs, want) {
-                Some(i) => {
-                    let m = Message::with(tag!("file"), [index(fs, i), fs.files[i].e.len]);
-                    let _ = rt::send(d.reply, NO_CAP, &m);
-                }
-                None => error(d.reply, Error::BadCap),
-            }
-        }
-        t if t == tag!("read") => {
-            let off = d.data[1];
-            let Some(e) = by_index(fs, d.data[0]) else {
-                return error(d.reply, Error::Dead);
-            };
-            if off % SECTOR != 0 || off >= e.len {
-                return error(d.reply, Error::BadAddr);
-            }
-            let sectors = (e.len - off).div_ceil(SECTOR).min(PAYLOAD_MAX as u64 / SECTOR);
-            let sector = (e.offset + off) / SECTOR;
-            let m = Message::with(tag!("read"), [sector, sectors]);
-            // The caller's continuation goes along: the driver answers it.
-            // While we look for a restarted driver, reads wait.
-            let sent = if fs.reconnecting { Err(Error::Dead) } else { rt::send(fs.blk, d.reply, &m) };
-            match sent {
-                Ok(_) => {}
-                Err(Error::Dead) => match (fs.pending.iter().position(|p| p.0 == NO_CAP), rt::keep(d.reply)) {
-                    (Some(p), Ok(k)) => {
-                        fs.pending[p] = (k, sector, sectors);
-                        if !fs.reconnecting {
-                            fs.reconnecting = true;
-                            if let Err(f) = fs.exec.spawn(reconnect()) {
-                                drop(f);
-                                fs.reconnecting = false;
-                            }
-                        }
-                    }
-                    (_, Ok(k)) => error(k, Error::Full),
-                    _ => {}
-                },
-                Err(e) => error(d.reply, e),
-            }
-        }
-        t if t == tag!("list") => {
-            let mut out = [0u8; PAYLOAD_MAX];
-            let n = listing(fs, &mut out);
-            let count = fs.files.iter().filter(|f| f.live).count() as u64;
-            let _ = rt::send_buf(d.reply, NO_CAP, &Message::with(tag!("files"), [count, free_bytes(fs)]), &out[..n]);
         }
         t if (t == tag!("create") || t == tag!("remove")) && !may_write(d) => error(d.reply, Error::BadCap),
         t if t == tag!("create") => create(fs, d),
