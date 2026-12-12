@@ -1,0 +1,122 @@
+# The network
+
+For contributors working on `user/net`, `user/tcpip`, `sockring`,
+`user/echod` and `user/httpd`. How to reach the guest from the host is in
+[guide/networking.md](../guide/networking.md); how this was built, step by
+step, is in [history/web-server-steps.md](../history/web-server-steps.md).
+The crate comments of `user/tcpip` and `user/net` go into more detail.
+
+No kernel code is involved beyond finding the card: the driver, the stack
+shards, the echo service and the web server are user actors, each in its
+own domain.
+
+```
+            virtio-net
+                |
+        net (driver) ---- frame rings (sockring::frame) ----+
+                |                                            |
+   tcpip shard 0 (ARP, ICMP, UDP, port 7, 22, 23)    tcpip shards 1..3
+        |        |           |                               |
+     echod    telnetd/sshd   httpd worker 0           httpd workers 1..3
+                             (socket ring)              (socket rings)
+```
+
+## The driver
+
+`user/net` negotiates `VIRTIO_F_VERSION_1` and `VIRTIO_NET_F_MAC` (no
+offloads, no merged buffers), with 256 descriptors per queue and 256
+buffers each way. It turns interrupts off while frames keep coming
+(`#poll` to itself, like NAPI) and yields after 64 received frames or 128
+ring entries.
+
+* **Steering.** A TCP segment for port 80 goes to shard
+  `hash(source address, source port) mod shards` with a keyed hash that
+  root picks once (so a restarted driver steers the same way). ARP goes
+  to every shard; everything else (ICMP, UDP, ports 7, 22 and 23) to
+  shard 0.
+* **Frame rings.** Frames go between the driver and each shard through a
+  shared-memory ring with the socket rings' layout: received frames as
+  `FRAME` completions in receive chunks, which come back as `FREE`, and
+  frames to send as `TX` submissions. The driver stops taking submissions
+  while its transmit queue (1,024 frames) is full, and stops passing
+  frames to a shard with no free receive chunk; QEMU then holds further
+  frames back instead of dropping them.
+
+## The stack
+
+`user/tcpip` runs as one shard per hart (at most 4), each with its own
+tables and a home hart (see [scheduler.md](scheduler.md)). It has one
+static address on QEMU's user network, 10.0.2.15/24 with gateway
+10.0.2.2, and no DHCP.
+
+* **Below TCP:** ARP with an eight-entry cache and one packet held while
+  an address resolves; IPv4 without options or fragments; ICMP echo both
+  ways; UDP (`#bind`, `#sendto`, `#datagram`).
+* **TCP** (`user/tcpip/src/tcp.rs`): passive open only. Connections are
+  found through an open-addressing hash table (32,768 slots) over 16,384
+  records of 136 bytes. SYN cookies, so a SYN costs nothing. Send and
+  receive queues in 2 KiB chunks from a pool of 8,192; at most 16 KiB
+  waits to be sent or acknowledged per connection.
+* **Timers:** one timer wheel (256 slots of 10 ms, 64 of 2.56 s) driven by
+  one `#alarm` bit, holding retransmission, delayed ACK (100 ms) and
+  TIME-WAIT (2 s).
+* **Retransmission:** RFC 6298 with Karn's rule (minimum 1 s, doubled per
+  timeout, RST after 8), fast retransmit after three duplicate ACKs, and a
+  Reno-style congestion window. Go-back-N after a timeout; no SACK, no
+  persist timer.
+* **Bounded work.** A handler run sends at most 96 frames and messages;
+  the rest waits for a `#more` it sends itself, so a thousand timers
+  falling due together cannot overrun the slice.
+* The stack and `echod` run with 4 MiB of kernel memory each, and the
+  network domains with a 100 ms slice.
+
+## Connections as capabilities
+
+* `#listen(port, credit)` with a listener capability. When a handshake
+  completes the stack mints a badged capability to itself and hands it to
+  the listener in `#accepted(conn, ip, port)`. `#write`, `#read` and
+  `#close` through it name the connection by its badge (which carries a
+  generation, so a reused connection number is not mistaken for its
+  earlier owner).
+* **Credit.** The listener gets `#accepted`, `#data`, `#sent` and
+  `#closed`, each costing one message of credit, returned with
+  `#credit(port, n)`. Each connection's receive window is credit too:
+  `#data` uses it, `#read(n)` gives it back. Data that arrives while the
+  listener has no credit is kept and delivered when credit returns.
+* **Routes.** `#route` through a connection capability sends that
+  connection's events to another actor (the telnet and SSH connection
+  actors), with 32 messages of credit of its own. Up to 255 routes.
+* **Statistics-only clients.** A client capability with badge bit 61
+  (`STATS_BADGE`) may only `#ping` and ask for statistics.
+
+## Socket rings and the web server
+
+`sockring` is a crate of its own, tested on the host and under loom. One
+buffer capability of 993 pages holds a header, a submission and a
+completion queue of 2,048 entries, and receive and transmit arenas of
+960 chunks of 2 KiB.
+
+* The server submits `WRITE`, `WRITE_SHARED`, `WRITE_REF`, `CONSUMED` and
+  `CLOSE`; the stack completes `ACCEPTED`, `DATA`, `SENT` and `CLOSED`.
+* A consumer that finds its queue empty arms it; a producer that finds it
+  armed disarms it and sends one `#ring` message, so each direction has at
+  most one wake-up in flight however busy it is. A consumer that copies a
+  chunk advances only afterwards (`peek`, then `advance`).
+* **`httpd`** has one worker per shard, a 24-byte record per connection,
+  `GET` and `HEAD`, HTTP/1.0 and 1.1 with keep-alive, `/stats`, `/events`
+  (server push to every subscriber, one shared pool chunk per push) and
+  files from the disk's `www/` directory, read into a file cache at
+  start. Bodies of 4 KiB or more go as `WRITE_REF` into the cache, which
+  the worker shares read-only with its shard, so they are never copied.
+* **Faults.** A worker that dies takes only its own connections: root
+  asks its shard for `#ring_detach(80)` before starting a new worker. A
+  driver that dies loses no connection: the new driver attaches new
+  frame rings to the same shards and TCP resends what was in flight.
+
+## Not done
+
+Active open (`connect`), IP fragments and options, DHCP, answering pings
+from the host (QEMU's user network does not pass them in), restarting
+stack shards, and charging the stack's buffers to its clients' bankers.
+The design's 2.5x speed-up at `-smp 4` is still to be checked on a host
+with 8 or more cores (1.9 to 2.4x on 4 cores).
