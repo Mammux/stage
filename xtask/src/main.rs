@@ -219,7 +219,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun nothing\rtrace dump\rcrash blk\rls\rrun hello\rcrash fs\rls\rrun hello\rnames\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
+    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun primes\rrun primes 25\rrun primes 5000\rrun nothing\rtrace dump\rcrash blk\rls\rrun hello\rcrash fs\rls\rrun hello\rnames\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
         .to_vec()
 }
 
@@ -1000,7 +1000,7 @@ const TESTS: &[Test] = &[
         args: "demo=shell trace=on",
         secs: 60,
         input: shell_input,
-        expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file",
+        expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file|usage: run primes N|73 79 83 89 97\r|48611\r",
         ready: "stage> ",
         check: Some(check_shell),
         net: None,
