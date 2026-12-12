@@ -4,7 +4,7 @@ Every demo is selected with the kernel command line (`demo=NAME`), for
 example `cargo xtask run --args demo=fanout`. `cargo xtask test` boots
 each one at `-smp 1` and `-smp 4` and checks its output; `cargo xtask
 test --args demo=NAME` runs one. `demo=all`, the default for `cargo run`,
-runs every kernel-only demo in one boot.
+runs every demo that needs no typing or network in one boot.
 
 ## The demos
 

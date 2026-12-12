@@ -23,7 +23,7 @@ the load generators needs Linux or another Unix.
 ## Boot it
 
 ```sh
-cargo run                                   # every kernel-only demo on 4 harts, then exit
+cargo run                                   # every non-interactive demo on 4 harts, then exit
 cargo xtask run --args demo=shell           # the interactive system
 cargo xtask run --smp 2 --args demo=fanout  # one demo on 2 harts
 cargo xtask run --release --args demo=shell # optimised kernel
