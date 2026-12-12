@@ -103,40 +103,15 @@ The mailbox, pools and run queue live in their own crate (rather than
 `kernel/src/mailbox.rs` as the design sketches) so they can be tested on the
 host and under loom.
 
-## Build and run
+## Using Stage
 
-Needs a stable Rust toolchain (1.88 or newer), `qemu-system-riscv64` with its
-bundled OpenSBI, and optionally `gdb-multiarch` or `riscv64-unknown-elf-gdb`.
-On Ubuntu: `apt install qemu-system-misc opensbi gdb-multiarch`.
-
-```sh
-cargo run                         # boot all demos on 4 harts (the runner is QEMU)
-cargo xtask run --smp 2 --args "demo=fanout"
-cargo xtask run --args demo=shell   # the shell; files written go to target/disk-rw.img and stay
-cargo xtask test --release        # every demo at -smp 1 and -smp 4, checks PASS and exit code (boots with slice=100)
-cargo xtask test --args demo=shell   # just one of them
-cargo xtask gdb                   # QEMU halted with -s -S, GDB attached
-cargo xtask trace                 # trace `run hello` in the shell: target/trace*.dot, target/trace.json
-cargo test-host                   # host unit tests for abi and lockfree
-cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple   # protocol codecs
-RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release   # loom
-```
-
-The kernel command line (`-append`) selects demos: `demo=hello`, `demo=pingpong`,
-`demo=fanout`, `demo=notify`, `demo=timer`, `demo=paging`, `demo=user`, `demo=bench`, `demo=banker`, `demo=proxy`, `demo=revoke`, `demo=reclaim`, `demo=unref`, `demo=shell` (with `ls`, `run hello`, `write`, `cat`, `revoke` and `trace`), `demo=net`
-(the same system; its test talks to it over the network), `demo=echo`,
-a comma-separated list, or `demo=all` (the default; everything except `shell`, `net` and `echo`,
-which wait for typing). Try `cargo xtask run --args demo=shell`.
-
-QEMU gets a virtio-net card on its user network, with host port 5555
-(`STAGE_NET_PORT` changes it) forwarded to the guest's echo service on TCP and
-UDP port 7. With `cargo xtask run --args demo=shell` running, `nc localhost 5555`
-in another terminal gets every line back, and `ping` and `netstat` work in the
-shell. `STAGE_PCAP=file.pcap` records the card's traffic.
-Try `cargo xtask run --args demo=echo` and type; `q` ends it.
-
-`cargo xtask test` types into the console for `demo=echo` once the kernel prints
-that it is ready, and every run fails if the trap handler ever allocated.
+How to build, boot and use the system is in [docs/guide](docs/guide/):
+[getting started](docs/guide/getting-started.md),
+[the shell](docs/guide/shell.md),
+[networking](docs/guide/networking.md),
+[remote shells](docs/guide/remote-shells.md),
+[tracing](docs/guide/tracing.md) and
+[writing a program](docs/guide/writing-programs.md).
 
 ## Reference
 
