@@ -47,7 +47,7 @@ Numbers from `cargo xtask test --release` in a 4-core cloud container (QEMU 8.2,
 | user, root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, a faulting server, a forged reply, a kept continuation whose holder faults | all checks pass, victims killed, root unharmed | same |
 | banker, endless handlers with 20 and 60 ms slices, a domain out of CPU, a 2,000-message storm at a mailbox of 16, a 200-message flood from a domain with 64 KiB of kernel memory | ended after 20.1 and 60.1 ms; 3 `#exhausted`, 2 grants, 1 kill; every Full answered by one `#writable`; 28 sent, 172 `Full`, one `#exhausted(kmem)`, every byte back | same |
 | bench, ask round trips between user actors (20,000 each) | ~6–9 µs in one domain, ~18–27 µs across domains, ~5–6 µs more through a caretaker | same |
-| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run nothing`, `trace dump`, `crash blk`, `ls`, `run hello`, `crash fs`, `ls`, `run hello`, `names`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `crash blk` and `crash fs` the supervisor restarts the service in a fresh domain and `ls` and `run hello` work without a reboot; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
+| shell, typed `help`, `echo`, `time`, `spin`, `ls`, `run hello`, `run primes` (no N, 25, 5000), `run nothing`, `trace dump`, `crash blk`, `ls`, `run hello`, `crash fs`, `ls`, `run hello`, `names`, `revoke`, `ls`, `run hello`, `crash`, `exit` into a user-mode shell behind a user-mode console driver, event trace on | a 13 KB program read from the virtio disk runs and answers `#exited(0)`; the trace shows the causal chain of `run hello` from the UART interrupt through the disk reads to the reply; after `crash blk` and `crash fs` the supervisor restarts the service in a fresh domain and `ls` and `run hello` work without a reboot; after `revoke`, `ls` fails with `Dead` and `run hello` still works; crash isolated, `#broken` and `#down` reported | same |
 | revoke, caretakers in front of two servers in one domain | 12 of 12 checks: forwarding, clients cannot revoke, `#ok` once the caretaker is dead, `#down(stopped)`, nothing reaches the server afterwards, `Dead` after, the other caretaker unaffected, a request in flight still answered | same |
 | unref, workers whose last capability goes, then 100,000 workers spawned, asked once and dropped (the table has 4,096 slots) | 7 of 7 checks: queued requests are handled before the end, a copy or a capability kept by another actor keeps a worker alive, a KILL-only one does not, a worker's own pending ask keeps it alive until the answer, destroying the domain holding the last capability ends it; all 100,000 reclaimed with actor slots, frames and kernel heap flat | same |
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
@@ -363,7 +363,7 @@ services already used, so typed and raw clients interoperate.
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
 | `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
-| `program` | disk programs: `start` (console in caps[0]), `exited(code)` | `Started` |
+| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)` | `Started`, `Args` |
 
 Clients are `async` methods on a capability that return owned results,
 for example `Fs(cap).open(b"hello").await -> Result<File, FsError>`.
@@ -1074,8 +1074,20 @@ stage> ls
 stage> run hello
 hello: I was loaded from the disk image. The first primes: 2 3 5 7 11 13 17 19 23 29
 run: the program exited with code 0
+stage> run primes 25
+2 3 5 7 11 13 17 19 23 29
+31 37 41 43 47 53 59 61 67 71
+73 79 83 89 97
+run: the program exited with code 0
 ```
 
+* **Arguments**: `run NAME ARGS` passes ARGS (up to 112 bytes) to the
+  program as `#start`'s payload, with the timebase in data[0]
+  (`protocols::program::Started`).
+* **`primes N`** prints the first N primes. It works in rounds of 5 ms
+  and waits for the console's `#flush` between rounds, so no handler gets
+  near the 20 ms slice however large N is (200,000 primes run at the
+  default slice; a debug build runs 100,000 under `slice=8`).
 * **Disk image**: the kernel build writes `target/disk.img`, a `STAGEARC`
   archive (the initial archive's format) with every file on a 512-byte
   sector (since direction 13, the writable format below). `cargo xtask`

@@ -1,15 +1,17 @@
 //! Running programs from the disk (milestone 7).
 //!
-//! The shell sends `#run` with a file name as payload and a continuation.
+//! The shell sends `#run` with a command line as payload (a file name and
+//! the program's arguments) and a continuation.
 //! The root actor runs one task for it on its executor:
 //!
 //! 1. opens and reads the file through the typed file-system client into
 //!    its load buffer (the block driver answers each read here);
 //! 2. loads the ELF into a fresh domain like the boot loader does
 //!    ([`crate::boot::load_elf`]);
-//! 3. sends the program `#start` with the console driver in caps[0] and
-//!    the shell's continuation as its continuation, so the program answers
-//!    the shell itself (`#exited`, or `#broken` if it dies first).
+//! 3. sends the program `#start` ([`protocols::program`]) with the console
+//!    driver in caps[0], the timebase, the arguments, and the shell's
+//!    continuation as its continuation, so the program answers the shell
+//!    itself (`#exited`, or `#broken` if it dies first).
 //!
 //! `#run` may carry two capabilities (SSH design, step 1): caps[0] the
 //! console to give the program instead of the serial console, caps[1] a
@@ -22,6 +24,7 @@
 //! permitted")` unless they come through an admin client badge.
 
 use protocols::fs::{Fs, FsError};
+use protocols::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::println;
 
@@ -35,6 +38,10 @@ const BUF_LEN: u64 = BUF_PAGES * 4096;
 
 /// A `#run` is in progress.
 static mut RUNNING: bool = false;
+
+/// The arguments of the `#run` in progress (kept out of its task, which
+/// must fit an executor slot).
+static mut ARGS: Option<Args> = None;
 
 fn failed(k: CapSlot, why: &str) {
     let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
@@ -65,14 +72,19 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
                 return failed(d.reply, "busy");
             }
             let Ok(cont) = rt::keep(d.reply) else { return };
-            let mut name = [0u8; 16];
             // SAFETY: the payload belongs to this delivery.
-            let n = unsafe { d.payload() };
+            let line = unsafe { d.payload() };
+            let (n, args) = match line.iter().position(|&c| c == b' ') {
+                Some(i) => (&line[..i], Args::new(line[i + 1..].trim_ascii())),
+                None => (line, Args::new(&[])),
+            };
+            let mut name = [0u8; 16];
             let len = n.len().min(16);
             name[..len].copy_from_slice(&n[..len]);
             let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
             let (given, parent) = (keep(d.caps[0]), keep(d.caps[1]));
             *running = true;
+            unsafe { *core::ptr::addr_of_mut!(ARGS) = Some(args) };
             if crate::boot::exec().spawn(run(Fs(fs), name, len, cont, given, parent, console)).is_err() {
                 *running = false;
                 failed(cont, "busy");
@@ -91,12 +103,14 @@ async fn run(fs: Fs, name: [u8; 16], len: usize, cont: CapSlot, given: CapSlot, 
         let size = read(fs, &name[..len]).await?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
         let (dom, actor) = crate::boot::load_elf(elf, label, parent, 0, 0, None).await.map_err(|_| "could not load it")?;
-        let mut m = Message::new(tag!("start"));
         // A SEND-only console capability of its own (it moves), or the
         // console the caller gave (taken over by the send).
-        m.caps[0] = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
+        let console = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
+        // SAFETY: set by `handle` for this run, which is the only one.
+        let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.map_or("", Args::as_str);
+        let start = Program::Start { console, timebase: crate::boot::b().timebase, args: args.as_bytes() }.encode();
         // The shell's continuation goes to the program.
-        let started = rt::send(actor, cont, &m);
+        let started = rt::send_buf(actor, cont, &start.message, start.payload);
         let _ = rt::drop_cap(actor);
         let _ = rt::drop_cap(dom);
         started.map_err(|_| "start")?;

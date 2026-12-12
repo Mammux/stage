@@ -568,6 +568,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-primes"
+version = "0.1.0"
+dependencies = [
+ "stage-protocols",
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-protocols"
 version = "0.1.0"
 dependencies = [
