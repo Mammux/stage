@@ -219,11 +219,9 @@ async fn read_into(sector: u64, out: &'static mut [u8]) -> bool {
         let n = (out.len() - done).min(CHUNK);
         let m = Message::with(tag!("read"), [sector + done as u64 / SECTOR, n as u64 / SECTOR]);
         let Some(d) = blk(m, None).await else { return false };
-        let p = d.payload();
-        if d.data[0] != 0 || p.len() < n {
+        if d.data[0] != 0 || d.copy_payload(&mut out[done..done + n]) < n {
             return false;
         }
-        out[done..done + n].copy_from_slice(&p[..n]);
         done += n;
     }
     true

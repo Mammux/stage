@@ -41,8 +41,8 @@
 
 use rt::abi::layout::ARCHIVE_BASE;
 use rt::abi::fs::WRITE;
-use rt::abi::{down, kind, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
-use rt::exec::{ask, Executor, Reply};
+use rt::abi::{down, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
+use rt::exec::{Executor, Reply};
 use rt::nameserver::{NameServer, Names};
 use rt::println;
 use rt::supervisor::{Child, Event, Supervisor};
@@ -192,17 +192,10 @@ pub fn fail(what: &str) {
     let _ = rt::send(REPORT, NO_CAP, &Message::with(tag!("done"), [0, 0]));
 }
 
-/// Ask and wait: the answer, or the error it carries (`Dead` if the
-/// request broke).
+/// [`rt::exec::call`] with the error as a kernel [`Error`] (`Dead` if the
+/// request broke, the code of an `#error`).
 pub async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
-    let d = ask(target, m)?.await;
-    if d.kind == kind::BROKEN {
-        return Err(Error::Dead);
-    }
-    if d.tag == tag!("error") {
-        return Err(Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap));
-    }
-    Ok(d)
+    Ok(rt::exec::call(target, m).await?)
 }
 
 fn archive() -> &'static [u8] {

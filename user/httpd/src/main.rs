@@ -32,8 +32,8 @@
 use core::fmt::Write as _;
 use core::sync::atomic::Ordering::Relaxed;
 
-use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::exec::{ask, ask_buf, Executor, Reply};
+use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use rt::exec::{ask_buf, Executor, Reply};
 use rt::println;
 use sockring::{cq, sq, Armed, Consumer, Entry, Producer, Ring, CHUNK, RX_CHUNKS, SQ_LEN, TX_CHUNKS};
 
@@ -248,15 +248,9 @@ fn ends() -> (Producer, Consumer) {
 
 // ---- Setup ----------------------------------------------------------------
 
+/// [`rt::exec::call`] with the error as a kernel [`Error`].
 async fn call(target: CapSlot, m: &Message) -> Result<Reply, Error> {
-    let d = ask(target, m)?.await;
-    if d.kind == kind::BROKEN {
-        return Err(Error::Dead);
-    }
-    if d.tag == tag!("error") {
-        return Err(Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap));
-    }
-    Ok(d)
+    Ok(rt::exec::call(target, m).await?)
 }
 
 /// A new buffer of `pages` pages: (capability, address).
@@ -325,7 +319,7 @@ async fn setup() -> Result<usize, Error> {
 async fn load_files() -> Result<usize, Error> {
     let fs = rt::nameserver::lookup(h().names, tag!("fs"), false).await?;
     let d = call(fs, &Message::new(tag!("list"))).await?;
-    let list = d.payload();
+    let list = unsafe { d.payload() }; // fs: typed client in step 4
     // `name size` lines.
     let mut total = 0usize;
     let s = h();
@@ -364,7 +358,7 @@ async fn load_files() -> Result<usize, Error> {
         let mut off = 0u64;
         while off < f.len as u64 {
             let d = call(fs, &Message::with(tag!("read"), [index, off])).await?;
-            let data = d.payload();
+            let data = unsafe { d.payload() }; // fs: typed client in step 4
             if d.tag != tag!("done") || d.data[0] != 0 || data.is_empty() {
                 return Err(Error::BadAddr);
             }

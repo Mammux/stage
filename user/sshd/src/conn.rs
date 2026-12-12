@@ -394,11 +394,11 @@ async fn seed() {
     // A reply's payload lives in the receive page until the next
     // delivery: copy each before asking again.
     let seed = match ask(c.entropy, &Message::with(tag!("random"), [32])) {
-        Ok(a) => <[u8; 32]>::try_from(a.await.payload()).ok(),
+        Ok(a) => a.await.payload_array::<32>(),
         Err(_) => None,
     };
     let public = match ask(me().keys, &Message::new(tag!("public"))) {
-        Ok(a) => <[u8; 32]>::try_from(a.await.payload()).ok(),
+        Ok(a) => a.await.payload_array::<32>(),
         Err(_) => None,
     };
     let (Some(s), Some(p)) = (seed, public) else {
@@ -434,7 +434,7 @@ async fn read_authorized() -> usize {
     while off < len {
         let Ok(a) = ask(fs, &Message::with(tag!("read"), [index, off as u64])) else { return 0 };
         let d = a.await;
-        let p = d.payload();
+        let p = unsafe { d.payload() }; // fs: typed client in step 4
         if d.tag != tag!("done") || d.data[0] != 0 || p.is_empty() {
             return 0;
         }
@@ -961,7 +961,7 @@ async fn reply(hash: [u8; 32], k_s: [u8; 51], q_s: [u8; kex::HYBRID_REPLY_LEN], 
         Ok(a) => a.await,
         Err(_) => return disconnect(KEY_EXCHANGE_FAILED, "the host key is gone"),
     };
-    let Ok(sig) = <[u8; 64]>::try_from(sig.payload()) else {
+    let Some(sig) = sig.payload_array::<64>() else {
         return disconnect(KEY_EXCHANGE_FAILED, "no signature");
     };
     let c = me();

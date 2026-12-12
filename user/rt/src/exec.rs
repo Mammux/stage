@@ -32,7 +32,7 @@ use core::pin::Pin;
 use core::ptr;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use abi::{kind, tag, BrokenReason, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
 
 /// Asks one task can wait for at the same time.
 const ASKS: usize = 4;
@@ -198,17 +198,119 @@ impl core::ops::Deref for Reply {
 }
 
 impl Reply {
-    /// The payload copied with the reply. Empty if a later delivery has
-    /// replaced it in the receive page (the earlier answer of a [`join`]).
-    pub fn payload(&self) -> &'static [u8] {
+    /// Whether the receive page still holds this reply (not a later
+    /// delivery, as for the earlier answer of a [`join`], or one that came
+    /// after an `.await`).
+    fn current(&self) -> bool {
         let p = self.page;
-        if p.badge == self.d.badge && p.tag == self.d.tag && p.kind == self.d.kind {
-            // SAFETY: the receive page holds this delivery's payload.
-            unsafe { p.payload() }
+        p.badge == self.d.badge && p.tag == self.d.tag && p.kind == self.d.kind && p.buf_len == self.d.buf_len
+    }
+
+    /// Run `f` on the reply's payload. It is empty if a later delivery has
+    /// replaced the reply in the receive page. `f` cannot `.await`, and its
+    /// result cannot borrow the bytes, so no slice of the receive page
+    /// outlives the delivery it belongs to.
+    pub fn with_payload<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        if self.current() {
+            // SAFETY: the receive page holds this delivery's payload, and
+            // nothing can replace it while `f` runs (no await in a closure).
+            f(unsafe { self.page.payload() })
+        } else {
+            f(&[])
+        }
+    }
+
+    /// Copy the payload into `out`; how many bytes were copied.
+    pub fn copy_payload(&self, out: &mut [u8]) -> usize {
+        self.with_payload(|p| {
+            let n = p.len().min(out.len());
+            out[..n].copy_from_slice(&p[..n]);
+            n
+        })
+    }
+
+    /// The payload as an `N`-byte array, if it is exactly that long.
+    pub fn payload_array<const N: usize>(&self) -> Option<[u8; N]> {
+        self.with_payload(|p| p.try_into().ok())
+    }
+
+    /// The payload as text (`default` if it is not UTF-8), copied into `out`.
+    pub fn payload_str<'a>(&self, out: &'a mut [u8], default: &'a str) -> &'a str {
+        let n = self.copy_payload(out);
+        core::str::from_utf8(&out[..n]).unwrap_or(default)
+    }
+
+    /// Why the ask broke, if this is a `#broken` notice.
+    pub fn broken(&self) -> Option<BrokenReason> {
+        if self.d.kind == kind::BROKEN {
+            Some(BrokenReason::from_u64(self.d.data[0]).unwrap_or(BrokenReason::Dropped))
+        } else {
+            None
+        }
+    }
+
+    /// The payload, valid only until the next delivery: prefer
+    /// [`with_payload`](Self::with_payload) or the copying helpers. (This
+    /// also shadows [`Delivery::payload`], which on a `Reply` would read
+    /// past the copied header instead of the receive page.)
+    ///
+    /// # Safety
+    /// Do not keep the slice across an `.await`, or past another ask in a
+    /// [`join`]: the receive page then holds another delivery's bytes.
+    pub unsafe fn payload(&self) -> &[u8] {
+        if self.current() {
+            self.page.payload()
         } else {
             &[]
         }
     }
+}
+
+/// Why a [`call`] did not get an ordinary answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// The request could not be sent (`BadCap`, `Dead`, `Full`, ...).
+    Send(Error),
+    /// The reply capability broke: the service died or dropped the request.
+    Broken(BrokenReason),
+    /// The service answered `#error(code)`; the code is the raw data word.
+    Refused(i64),
+}
+
+impl CallError {
+    /// The closest kernel error, for code that reports one.
+    pub fn error(self) -> Error {
+        match self {
+            CallError::Send(e) => e,
+            CallError::Broken(_) => Error::Dead,
+            CallError::Refused(c) => Error::from_code(c).unwrap_or(Error::BadCap),
+        }
+    }
+}
+
+impl From<CallError> for Error {
+    fn from(e: CallError) -> Error {
+        e.error()
+    }
+}
+
+/// [`ask`] and await the answer, with `#broken` and `#error(code)` turned
+/// into an [`Err`]. Any other answer (including service-specific ones such
+/// as `#failed`) is `Ok`.
+pub async fn call(target: CapSlot, m: &Message) -> Result<Reply, CallError> {
+    call_buf(target, m, &[]).await
+}
+
+/// [`call`] with a payload.
+pub async fn call_buf(target: CapSlot, m: &Message, buf: &[u8]) -> Result<Reply, CallError> {
+    let d = ask_buf(target, m, buf).map_err(CallError::Send)?.await;
+    if let Some(why) = d.broken() {
+        return Err(CallError::Broken(why));
+    }
+    if d.tag == tag!("error") {
+        return Err(CallError::Refused(d.data[0] as i64));
+    }
+    Ok(d)
 }
 
 /// An ask in flight: completes with the reply (or `#broken`).

@@ -40,7 +40,7 @@ async fn sign(k: rt::abi::CapSlot, m: &[u8]) -> Result<[u8; 64], Error> {
     if d.tag != tag!("signature") {
         return Err(if d.tag == tag!("error") { Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap) } else { Error::Dead });
     }
-    d.payload().try_into().map_err(|_| Error::BadAddr)
+    d.payload_array().ok_or(Error::BadAddr)
 }
 
 pub async fn test() {
@@ -56,11 +56,7 @@ pub async fn test() {
         println!("keys: {} {}", if good { "ok  " } else { "FAIL" }, what);
     };
     let public = match call(k, &Message::new(tag!("public"))).await {
-        Ok(d) if d.payload().len() == 32 => {
-            let mut p = [0u8; 32];
-            p.copy_from_slice(d.payload());
-            Some(p)
-        }
+        Ok(d) => d.payload_array::<32>(),
         _ => None,
     };
     check(public.is_some(), "the keeper gives its 32-byte public key");
