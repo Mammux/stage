@@ -143,6 +143,15 @@ impl Memory {
         }
     }
 
+    /// The physical address behind `va` in `domain`, for a driver that holds
+    /// the DMA capability `dma`.
+    pub async fn phys(self, domain: CapSlot, va: u64, dma: CapSlot) -> Result<u64, Error> {
+        match self.call(MemoryRequest::Phys { va, domain, dma }).await? {
+            MemoryReply::Phys { pa } => Ok(pa),
+            _ => Err(Error::BadCap),
+        }
+    }
+
     /// Grow `domain`'s handler stacks to `kib` KiB.
     pub async fn stack(self, domain: CapSlot, kib: u64) -> Result<(), Error> {
         self.call(MemoryRequest::Stack { kib, domain }).await.map(drop)

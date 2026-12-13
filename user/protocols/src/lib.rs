@@ -18,6 +18,7 @@ pub mod console;
 pub mod domain;
 pub mod fs;
 pub mod grant;
+pub mod gpu;
 pub mod names;
 pub mod program;
 pub mod proxy;

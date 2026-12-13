@@ -82,6 +82,8 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "sessions" => shell_demo(cx, done, tb, 4),
         "entropy" => shell_demo(cx, done, tb, 16),
         "keys" => shell_demo(cx, done, tb, 32),
+        // The GUI design's demos: the normal boot with a GPU, and a test.
+        "gpu" => shell_demo(cx, done, tb, abi::boot::GPU_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -471,15 +473,22 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
         let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.trace.expect("trace service"), abi::rights::ALL, 0)));
         // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
-        if svc.blk.is_some() || svc.net.is_some() || svc.rng.is_some() {
+        // GUI design, steps 1 and 3: then the GPU's and the input devices'.
+        let [kbd, tablet] = svc.input;
+        if [svc.blk, svc.net, svc.rng, svc.gpu, kbd, tablet].iter().any(Option::is_some) {
             let _ = t.insert(Cap::Dma(abi::rights::GRANT));
         }
-        for (regs, line) in [svc.blk, svc.net, svc.rng].into_iter().flatten() {
+        for (regs, line) in [svc.blk, svc.net, svc.rng, svc.gpu, kbd, tablet].into_iter().flatten() {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
         }
     }
-    let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1 | (svc.rng.is_some() as u64) << 3 | test;
+    let devices = svc.blk.is_some() as u64
+        | (svc.net.is_some() as u64) << 1
+        | (svc.rng.is_some() as u64) << 3
+        | if svc.gpu.is_some() { abi::boot::GPU } else { 0 }
+        | (svc.input.iter().flatten().count() as u64) << abi::boot::INPUT_SHIFT
+        | test;
     let harts = crate::sched::harts().len() as u64;
     cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices, harts])).unwrap();
 }

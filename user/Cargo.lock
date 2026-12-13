@@ -541,6 +541,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-gpu"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-hello"
 version = "0.1.0"
 dependencies = [

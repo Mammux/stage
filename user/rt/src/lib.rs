@@ -16,6 +16,8 @@ pub mod console;
 pub mod domain;
 pub mod exec;
 pub mod fs;
+pub mod gfx;
+pub mod gpu;
 pub mod nameserver;
 pub mod names;
 pub mod program;

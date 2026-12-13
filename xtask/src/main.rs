@@ -1,6 +1,7 @@
 //! Host-side build helper: `cargo xtask <command>`.
 //!
-//! * `run [--smp N] [--release] [--args "..."]` builds the kernel and boots it in QEMU.
+//! * `run [--smp N] [--release] [--args "..."] [--gui]` builds the kernel and boots it in QEMU;
+//!   `--gui` adds the GPU and input devices and shows the screen (`gui.rs`).
 //! * `test [--release]` boots every kernel demo at -smp 1 and -smp 4 and checks
 //!   each one exits through SBI system reset with success and prints `PASS`.
 //! * `gdb [--smp N]` starts QEMU halted with a GDB stub and attaches GDB.
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod gui;
 mod load;
 mod raw;
 mod trace;
@@ -31,10 +33,20 @@ struct Opts {
     args: String,
     input: Option<String>,
     raw: bool,
+    gui: bool,
+}
+
+/// `--gui`: boot the shell with the GPU and input devices, shown in a
+/// window (GUI design).
+fn gui_args(o: &mut Opts) {
+    if o.args.is_empty() {
+        o.args = "demo=shell".into();
+    }
+    o.args.push_str(" gui=on");
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {
-    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false };
+    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false, gui: false };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--smp" => o.smp = it.next().and_then(|s| s.parse().ok()).expect("--smp N"),
@@ -42,11 +54,15 @@ fn parse(mut it: impl Iterator<Item = String>) -> Opts {
             "--args" => o.args = it.next().expect("--args \"...\""),
             "--input" => o.input = Some(it.next().expect("--input \"...\"")),
             "--raw" => o.raw = true,
+            "--gui" => o.gui = true,
             other => {
                 eprintln!("unknown option {other}");
                 exit(2)
             }
         }
+    }
+    if o.gui {
+        gui_args(&mut o);
     }
     o
 }
@@ -147,7 +163,7 @@ fn working_disk() -> PathBuf {
 
 fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>, disk: Option<&Path>) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
-    c.args(["-machine", "virt", "-m", "256M", "-nographic", "-bios", "default"])
+    c.args(["-machine", "virt", "-m", "256M", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
         .arg("-kernel")
         .arg(kernel)
@@ -169,6 +185,9 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
         // SSH design, step 4: an entropy source (QEMU's own random
         // generator behind a virtio-rng device).
         .args(["-device", "virtio-rng-device"]);
+    // GUI design: a GPU and input devices for the GUI demos and `--gui`;
+    // without them, no display at all.
+    gui::add_devices(&mut c, args, port);
     if let Some(p) = raw {
         let _ = std::fs::remove_file(p);
     }
@@ -208,6 +227,10 @@ struct Test {
 
 fn no_input() -> Vec<u8> {
     Vec::new()
+}
+
+fn just_exit() -> Vec<u8> {
+    b"exit\r".to_vec()
 }
 
 /// A line, then a 3000-byte burst to cause an interrupt storm, then `q`.
@@ -1112,6 +1135,8 @@ const TESTS: &[Test] = &[
     },
     Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
+    // GUI design: the host checks the screen through QMP, then exits.
+    Test { args: "demo=gpu", secs: 120, input: just_exit, expect: "gpu: test pattern on screen", ready: "stage> ", check: None, net: Some(("", "gpu: test pattern on screen", gui::gpu_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

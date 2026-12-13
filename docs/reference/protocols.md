@@ -49,6 +49,7 @@ services already used, so typed and raw clients interoperate.
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
 | `grant` | `#grant` with two named capabilities | `rt::names` |
+| `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |
 
 Clients are `async` methods on a capability that return owned results,
 for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.
