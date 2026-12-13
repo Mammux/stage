@@ -131,6 +131,51 @@ impl Qmp {
         Image::from_ppm(&bytes)
     }
 
+    /// Move the tablet to screen pixel `x, y` (QEMU's absolute axes run
+    /// from 0 to 0x7fff over the screen).
+    pub fn pointer(&mut self, x: usize, y: usize) -> Result<(), String> {
+        let (vx, vy) = (x * 32768 / WIDTH, (y * 32768 + HEIGHT - 1) / HEIGHT);
+        self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
+    }
+
+    pub fn button(&mut self, down: bool) -> Result<(), String> {
+        self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"btn","data":{{"down":{down},"button":"left"}}}}]}}}}"#)).map(drop)
+    }
+
+    /// Press and release a key, by QEMU's name for it (`a`, `ret`, ...).
+    pub fn key(&mut self, qcode: &str) -> Result<(), String> {
+        for down in [true, false] {
+            self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{qcode}"}}}}}}]}}}}"#))?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Type text: lower-case letters, digits and spaces.
+    pub fn type_text(&mut self, s: &str) -> Result<(), String> {
+        for ch in s.chars() {
+            match ch {
+                ' ' => self.key("spc")?,
+                '\n' => self.key("ret")?,
+                c => self.key(&c.to_string())?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Drag with the left button from one pixel to another in `steps`.
+    pub fn drag(&mut self, from: (usize, usize), to: (usize, usize), steps: usize) -> Result<(), String> {
+        self.pointer(from.0, from.1)?;
+        self.button(true)?;
+        for k in 1..=steps {
+            let x = from.0 as isize + (to.0 as isize - from.0 as isize) * k as isize / steps as isize;
+            let y = from.1 as isize + (to.1 as isize - from.1 as isize) * k as isize / steps as isize;
+            self.pointer(x as usize, y as usize)?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.button(false)
+    }
+
     /// Wait until `f` holds for a screendump; the last screendump.
     pub fn wait_screen(&mut self, secs: u64, f: impl Fn(&Image) -> bool) -> Result<Image, String> {
         let start = Instant::now();
@@ -243,6 +288,46 @@ pub fn windows_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
             r.check(&format!("the desktop shows outside (got {:06x})", img.at(1000, 700)), img.at(1000, 700) == DESKTOP);
         }
         Err(e) => r.check(&format!("screendump: {e}"), false),
+    }
+    r.finish()
+}
+
+/// Pixels of colour `c` in a rectangle.
+fn count(img: &Image, x: usize, y: usize, w: usize, h: usize, c: u32) -> usize {
+    (y..y + h).flat_map(|yy| (x..x + w).map(move |xx| (xx, yy))).filter(|&(xx, yy)| img.at(xx, yy) == c).count()
+}
+
+/// `demo=input` (step 3): click in app A's window (surface at 64,64,
+/// 320 × 200), type `hi` and Enter, drag the window by its title bar
+/// 200 pixels right and down, and check the screen.
+pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    const A: u32 = 0x2878dc;
+    const DESKTOP: u32 = 0x242830;
+    const FOCUSED: u32 = 0x406eaa;
+    let mut r = Report::new("input");
+    let run = || -> Result<Image, String> {
+        let mut q = Qmp::connect(port)?;
+        q.pointer(164, 164)?;
+        std::thread::sleep(Duration::from_millis(100));
+        q.button(true)?;
+        std::thread::sleep(Duration::from_millis(50));
+        q.button(false)?;
+        q.type_text("hi\n")?;
+        // Give the app's frame time to reach the screen before the drag.
+        std::thread::sleep(Duration::from_millis(300));
+        q.drag((214, 54), (414, 254), 10)?;
+        q.wait_screen(10, |i| i.at(264 + 300, 264 + 150) == A && i.at(70, 70) == DESKTOP)
+    };
+    match run() {
+        Ok(img) => {
+            r.check(&format!("the window moved to 264,264 (got {:06x})", img.at(264 + 300, 264 + 150)), img.at(264 + 300, 264 + 150) == A);
+            r.check(&format!("where it was, the desktop shows (got {:06x})", img.at(70, 70)), img.at(70, 70) == DESKTOP);
+            r.check(&format!("its title bar is focused (got {:06x})", img.at(264 + 30, 264 - 19)), img.at(264 + 30, 264 - 19) == FOCUSED);
+            r.check(&format!("the click left a mark at 100,100 in the window (got {:06x})", img.at(364, 364)), img.at(364, 364) == 0);
+            let ink = count(&img, 264 + 8, 264 + 40, 16, 16, 0);
+            r.check(&format!("the typed text shows ({ink} dark pixels)"), ink > 20);
+        }
+        Err(e) => r.check(&format!("QMP: {e}"), false),
     }
     r.finish()
 }

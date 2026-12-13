@@ -62,7 +62,7 @@ rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               display.rs
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
-              grant, gpu and display tables
+              grant, gpu, display and input tables
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs),
@@ -77,6 +77,7 @@ echod/        echo service on TCP and UDP port 7
 httpd/        the web server on port 80
 rng/          virtio-rng driver
 gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
+input/        virtio-input driver (keyboard or tablet), events with credit
 compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
 entropy/      the entropy actor (ChaCha20, fast key erasure)

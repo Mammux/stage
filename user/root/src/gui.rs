@@ -23,6 +23,12 @@
 //! domain, and B's window must go (the kernel's `#unreferenced` closes
 //! it), showing A beneath. It prints `windows: on screen` for the host's
 //! screendump check.
+//!
+//! `demo=input` (step 3): one `winapp` opens a window and the root actor
+//! prints `input: ready`. The host then clicks in the window, types `hi`
+//! and Enter, and drags the window by its title bar, all through QMP, and
+//! checks the screen; the app's `winapp: typed hi` and `winapp: click at`
+//! lines show the events arrived.
 
 use rt::abi::{boot, rights, tag, CapSlot, Error, Message, NO_CAP};
 use rt::display::{theme, BORDER, TITLE_H};
@@ -43,9 +49,20 @@ static mut COMP: CapSlot = NO_CAP;
 /// Labels registered with the compositor so far.
 static mut LABELS: u64 = 0;
 
+/// Where the input drivers see their device registers.
+const INPUT_VA: u64 = 0x1000_0000;
+/// The compositor's badge bits for input drivers (`compositor::INPUT`).
+const INPUT_BADGE: u64 = 1 << 63 | 0x100;
+
 /// The GPU's registers and line.
 fn gpu_slots() -> (CapSlot, CapSlot) {
     let first = 10 + 2 * (b().disk as u32 + b().net as u32 + b().rng as u32);
+    (CapSlot(first), CapSlot(first + 1))
+}
+
+/// Input device `k`'s registers and line, after the GPU's.
+fn input_slots(k: u32) -> (CapSlot, CapSlot) {
+    let first = gpu_slots().0 .0 + 2 * b().gpu as u32 + 2 * k;
     (CapSlot(first), CapSlot(first + 1))
 }
 
@@ -74,6 +91,24 @@ async fn start_compositor(gpu: CapSlot) -> Result<(), Error> {
     call(comp, &Message::new(tag!("init"))).await?;
     let _ = rt::drop_cap(dom);
     unsafe { COMP = comp };
+    for k in 0..b().inputs as u32 {
+        start_input(comp, k).await?;
+    }
+    Ok(())
+}
+
+/// Input driver `k` (keyboard or tablet) in a domain of its own, wired to
+/// the compositor both ways: events one way, credit the other.
+async fn start_input(comp: CapSlot, k: u32) -> Result<(), Error> {
+    let (dom, input) = load_program("input").await?;
+    let mmio = Memory(MEMORY).map_mmio(dom, INPUT_VA, input_slots(k).0).await?;
+    let _ = rt::drop_cap(mmio);
+    grant(input, tag!("start"), INPUT_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
+    grant(input, tag!("grant"), 0, [only(DMA, rights::GRANT), only(input_slots(k).1, rights::SEND)])?;
+    call(input, &Message::new(tag!("init"))).await?;
+    grant(comp, tag!("input"), k as u64, [only(input, rights::SEND), NO_CAP])?;
+    grant(input, tag!("sink"), 0, [rt::mint(comp, INPUT_BADGE | k as u64, rights::SEND)?, NO_CAP])?;
+    let _ = (rt::drop_cap(dom), rt::drop_cap(input));
     Ok(())
 }
 
@@ -100,6 +135,8 @@ pub async fn test() {
         gpu_test().await
     } else if t & boot::WINDOWS_TEST != 0 {
         windows_test().await
+    } else if t & boot::INPUT_TEST != 0 {
+        input_test().await
     } else {
         Ok(())
     };
@@ -226,5 +263,17 @@ async fn windows_test() -> Result<(), &'static str> {
     }
     println!("windows: all {} checks passed after {} compositions", ok, stats.data[0]);
     println!("windows: on screen, A at {},{}, B was at {},{}", a.x, a.y, bb.x, bb.y);
+    Ok(())
+}
+
+async fn input_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    if b().inputs < 2 {
+        return Err("needs a virtio keyboard and a virtio tablet");
+    }
+    let a = start_app("app A", COLOUR_A, 320, 200).await?;
+    println!("input: ready, window at {},{}", a.x, a.y);
     Ok(())
 }

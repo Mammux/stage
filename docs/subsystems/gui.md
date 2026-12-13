@@ -76,13 +76,45 @@ pinned to hart 0, so they never run at the same time and share the scene
 The colours are in `rt::display::theme`, which the tests compare pixels
 with.
 
+## Input (`user/input`)
+
+One virtio-input driver per device, each in its own domain: QEMU's
+keyboard and tablet. `#init` reads the device's name and, if it has
+absolute axes (a pointer), their range from the configuration space, and
+fills the event queue with 64 eight-byte buffers. Evdev events become
+`#key(code, down)` (keys other than mouse buttons) and, at each
+`EV_SYN`, one `#pointer(x, y, buttons)` with both axes scaled to
+0..65536 (`stage_protocols::input`).
+
+**Credit.** A driver may have 64 events unacknowledged; the compositor
+returns credit with `#ack(16)`. Out of credit, the driver leaves key
+events in the device's queue and folds pointer motion into the next
+`#pointer`.
+
+**In the compositor.** The root actor gives the compositor a capability
+to each driver (`#input(k)`, for credit) and each driver a capability to
+the compositor badged `INPUT | k`. Keys go to the focused window with
+the shift, control and alt state. The pointer moves the GPU's cursor
+plane, which needs no composition. A left click raises and focuses the
+window under it; on the close box it sends `#close`, on the title bar it
+starts a drag, in the surface it sends the click and keeps the pointer
+for that window until the buttons are released. A click on the desktop
+takes the focus away, and focus changes send `#focus(on)`.
+
+**Event credit for apps.** An app may have 32 events outstanding and
+returns credit with `#ack`. Without credit its key events are dropped
+and counted (`#stats`), and its pointer motion waits as one event for
+the next credit.
+
 ## Apps (`rt::display`, `user/winapp`)
 
 `Surface::new` allocates a buffer of one or more frames in the app's
 domain and shares it read-only; `Display::window` opens a window;
 `Window::present(frame, damage)` returns once the frame is on screen,
-when the other frame may be drawn. `winapp` is the demos' app: a window
-of one colour with its name.
+when the other frame may be drawn. `rt::display::ascii` maps evdev key codes to
+US-keyboard characters. `winapp` is the demos' app: a window of one
+colour with its name, a line of the text typed into it and a mark where
+it was last clicked.
 
 ## Drawing (`rt::gfx`)
 
@@ -108,3 +140,7 @@ show the cursor plane.
   reads the framebuffer (its own `#mode` share) and checks colours,
   stacking, focus, labels and border; it kills the second app's domain
   and waits for its window to go. The host checks the final screen.
+* `demo=input`: one `winapp`. The host clicks in it, types `hi` and
+  Enter and drags it by the title bar through QMP, then checks that it
+  moved, that the mark and the text are drawn and that the app printed
+  what it received.

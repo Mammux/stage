@@ -19,6 +19,7 @@ pub mod display;
 pub mod domain;
 pub mod fs;
 pub mod grant;
+pub mod input;
 pub mod gpu;
 pub mod names;
 pub mod program;

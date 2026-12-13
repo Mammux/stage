@@ -1138,6 +1138,7 @@ const TESTS: &[Test] = &[
     // GUI design: the host checks the screen through QMP, then exits.
     Test { args: "demo=gpu", secs: 120, input: just_exit, expect: "gpu: test pattern on screen", ready: "stage> ", check: None, net: Some(("", "gpu: test pattern on screen", gui::gpu_check)) },
     Test { args: "demo=windows", secs: 120, input: just_exit, expect: "windows: all", ready: "stage> ", check: None, net: Some(("", "windows: on screen", gui::windows_check)) },
+    Test { args: "demo=input", secs: 120, input: just_exit, expect: "winapp: typed hi|winapp: click at 100,100", ready: "stage> ", check: None, net: Some(("", "input: ready", gui::input_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

@@ -50,6 +50,7 @@ services already used, so typed and raw clients interoperate.
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
 | `grant` | `#grant` with two named capabilities | `rt::names` |
 | `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |
+| `input` | input driver to compositor: `key`, `pointer`; `ack` back | none (driver and compositor only) |
 | `display` | compositor: `window`; windows `present`, `move`, `raise`, `title`, `ack`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
 
 Clients are `async` methods on a capability that return owned results,

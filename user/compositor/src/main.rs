@@ -23,15 +23,30 @@
 //! presented frame. Every window gets a border and a title bar with its
 //! label, which the app cannot change, before its own title.
 //!
+//! Input (step 3): the input drivers send `#key` and `#pointer` with
+//! credit, which the core returns 16 at a time. Keys go to the focused
+//! window, with the shift, control and alt state. The pointer moves the
+//! GPU's cursor plane (no composition). A left click raises and focuses
+//! the window under it; on the close box it sends `#close`, on the title
+//! bar it starts a drag that moves the window, in the surface it sends
+//! the click and grabs the pointer until the buttons are released.
+//! Clicking the desktop takes the focus away. An app may have 32 events
+//! outstanding and returns credit with `#ack`; past that, its key events
+//! are dropped and counted and its pointer motion is folded into one
+//! event that goes out with the next credit.
+//!
 //! Set-up by the root actor: `#start` with caps [GPU driver, spawn
 //! actor], `#grant` with caps [own domain (SPAWN, GRANT), own actor
-//! (SEND)], then `#init` with a continuation.
+//! (SEND)], then `#init` with a continuation; then `#input(k)` with caps
+//! [input driver `k`] for each input driver, whose events come through a
+//! capability badged `INPUT | k`.
 #![no_std]
 #![no_main]
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
 use rt::display::theme::*;
-use rt::display::{Request, Response, BORDER, EVENT_CREDIT, TITLE_H, TITLE_MAX};
+use rt::display::{Event, Request, Response, ALT, BORDER, CTRL, EVENT_CREDIT, SHIFT, TITLE_H, TITLE_MAX};
+use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
 use rt::domain::Spawn;
 use rt::exec::Executor;
 use rt::gfx::{Canvas, Rect, CHAR_W};
@@ -46,6 +61,12 @@ const BAND: i32 = 96;
 /// Badge bit 63 of everything minted here; window capabilities add
 /// `WINDOW` and their number.
 const WINDOW: u64 = 1 << 63 | 0x57_0000;
+/// Badge bits of the input drivers' capabilities to the core (the root
+/// actor mints them).
+pub const INPUT: u64 = 1 << 63 | 0x100;
+const INPUTS: usize = 2;
+/// Events from a driver before the core returns credit.
+const ACK_EVERY: u64 = 16;
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,6 +98,10 @@ struct Win {
     present: CapSlot,
     answering: bool,
     credit: u64,
+    /// Pointer motion waiting for credit, and key events dropped for the
+    /// lack of it.
+    pointer: Option<(i32, i32, u64)>,
+    dropped: u64,
     title: [u8; TITLE_MAX],
     title_len: usize,
 }
@@ -98,6 +123,8 @@ const NO_WIN: Win = Win {
     present: NO_CAP,
     answering: false,
     credit: 0,
+    pointer: None,
+    dropped: 0,
     title: [0; TITLE_MAX],
     title_len: 0,
 };
@@ -126,6 +153,20 @@ struct Comp {
     placed: i32,
     /// Compositions done, for the tests.
     frames: u64,
+    /// The input drivers, and events taken from each since the last
+    /// `#ack`.
+    inputs: [CapSlot; INPUTS],
+    consumed: [u64; INPUTS],
+    /// The pointer on screen and its buttons; the modifier keys held.
+    px: i32,
+    py: i32,
+    buttons: u64,
+    modifiers: u64,
+    /// A window being dragged by its title bar (and where in it the
+    /// pointer took hold), or one that has the pointer while a button
+    /// pressed in it is held.
+    drag: Option<(usize, i32, i32)>,
+    grab: Option<usize>,
 }
 
 static mut C: Comp = Comp {
@@ -147,6 +188,14 @@ static mut C: Comp = Comp {
     focus: None,
     placed: 0,
     frames: 0,
+    inputs: [NO_CAP; INPUTS],
+    consumed: [0; INPUTS],
+    px: -1,
+    py: -1,
+    buttons: 0,
+    modifiers: 0,
+    drag: None,
+    grab: None,
 };
 
 static mut EXEC: Executor<8, 48> = Executor::new();
@@ -215,7 +264,13 @@ impl Comp {
                 let o = self.wins[w].outer();
                 self.damage(Rect::new(o.x, o.y, o.w, TITLE_H + BORDER));
             }
+            if let Some(old) = self.focus {
+                self.event(old, Event::Focus { on: 0 });
+            }
             self.focus = f;
+            if let Some(new) = f {
+                self.event(new, Event::Focus { on: 1 });
+            }
         }
     }
 
@@ -342,6 +397,12 @@ impl Comp {
             }
         }
         self.wins[i] = NO_WIN;
+        if self.drag.is_some_and(|d| d.0 == i) {
+            self.drag = None;
+        }
+        if self.grab == Some(i) {
+            self.grab = None;
+        }
         if let Some(k) = self.z[..self.nz].iter().position(|&x| x == i) {
             self.z.copy_within(k + 1..self.nz, k);
             self.nz -= 1;
@@ -352,6 +413,123 @@ impl Comp {
             self.set_focus(top);
         }
         self.damage(w.outer());
+    }
+}
+
+impl Comp {
+    /// Send an event to window `i`'s app, if it has credit.
+    fn event(&mut self, i: usize, e: Event) -> bool {
+        let w = &mut self.wins[i];
+        if w.state != State::Live || w.events == NO_CAP {
+            return false;
+        }
+        if w.credit == 0 {
+            w.dropped += 1;
+            return false;
+        }
+        if rt::send(w.events, NO_CAP, &e.encode().message).is_ok() {
+            w.credit -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Pointer motion for window `i` at `x, y` in its surface: now, or
+    /// with the next credit.
+    fn pointer_event(&mut self, i: usize, x: i32, y: i32, buttons: u64) {
+        if self.wins[i].credit == 0 {
+            self.wins[i].pointer = Some((x, y, buttons));
+        } else {
+            self.event(i, Event::Pointer { x: x as i64 as u64, y: y as i64 as u64, buttons });
+        }
+    }
+
+    /// One event taken from driver `k`: return credit every so often.
+    fn consumed(&mut self, k: usize) {
+        self.consumed[k] += 1;
+        if self.consumed[k] >= ACK_EVERY {
+            let n = core::mem::take(&mut self.consumed[k]);
+            let _ = rt::send(self.inputs[k], NO_CAP, &input::Request::Ack { n }.encode().message);
+        }
+    }
+
+    fn key(&mut self, code: u64, down: u64) {
+        let bit = match code {
+            42 | 54 => SHIFT,
+            29 | 97 => CTRL,
+            56 | 100 => ALT,
+            _ => 0,
+        };
+        if down != 0 {
+            self.modifiers |= bit;
+        } else {
+            self.modifiers &= !bit;
+        }
+        if let Some(f) = self.focus {
+            let modifiers = self.modifiers;
+            self.event(f, Event::Key { code, down, modifiers });
+        }
+    }
+
+    /// The topmost window whose frame holds `x, y`.
+    fn under(&self, x: i32, y: i32) -> Option<usize> {
+        self.z[..self.nz].iter().rev().copied().find(|&i| self.wins[i].state == State::Live && self.wins[i].outer().contains(x, y))
+    }
+
+    fn pointer(&mut self, x16: u64, y16: u64, buttons: u64) {
+        let s = self.screen();
+        let x = ((x16.min(POINTER_RANGE - 1) * s.w as u64) / POINTER_RANGE) as i32;
+        let y = ((y16.min(POINTER_RANGE - 1) * s.h as u64) / POINTER_RANGE) as i32;
+        if (x, y) != (self.px, self.py) {
+            let _ = self.gpu.cursor(x, y, true);
+        }
+        let (old, pressed, released) = (self.buttons, buttons & !self.buttons, self.buttons & !buttons);
+        (self.px, self.py, self.buttons) = (x, y, buttons);
+        if let Some((i, dx, dy)) = self.drag {
+            if buttons & BUTTON_LEFT != 0 && (x - dx, y - dy) != (self.wins[i].x, self.wins[i].y) {
+                let before = self.wins[i].outer();
+                (self.wins[i].x, self.wins[i].y) = (x - dx, y - dy);
+                self.damage(before);
+                self.damage(self.wins[i].outer());
+            }
+            if released & BUTTON_LEFT != 0 {
+                self.drag = None;
+            }
+            return;
+        }
+        if pressed & BUTTON_LEFT != 0 && self.grab.is_none() {
+            let Some(i) = self.under(x, y) else {
+                self.set_focus(None);
+                return;
+            };
+            if self.focus != Some(i) || self.z[self.nz - 1] != i {
+                self.raise(i);
+            }
+            let w = self.wins[i];
+            if w.close_box().contains(x, y) {
+                self.event(i, Event::Close);
+                return;
+            }
+            if y < w.y {
+                self.drag = Some((i, x - w.x, y - w.y));
+                return;
+            }
+            if x >= w.x && y < w.y + w.height && x < w.x + w.width {
+                self.grab = Some(i);
+            }
+        }
+        // The window holding the pointer, else the focused one under it.
+        let target = self.grab.or(self.focus.filter(|&f| self.under(x, y) == Some(f)));
+        if let Some(i) = target {
+            let w = self.wins[i];
+            let inside = x >= w.x && y >= w.y && x < w.x + w.width && y < w.y + w.height;
+            if inside || self.grab == Some(i) || old != buttons {
+                self.pointer_event(i, x - w.x, y - w.y, buttons);
+            }
+        }
+        if buttons == 0 {
+            self.grab = None;
+        }
     }
 }
 
@@ -469,12 +647,29 @@ fn core(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("stats") && d.badge == 0 => {
             let open = c.wins.iter().filter(|w| w.state == State::Live).count() as u64;
-            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64)]));
+            let dropped = c.wins.iter().map(|w| w.dropped).sum();
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped]));
+            return;
+        }
+        t if t == tag!("input") && d.badge == 0 => {
+            let k = d.data[0] as usize;
+            if k < INPUTS {
+                c.inputs[k] = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+            }
             return;
         }
         t if t == tag!("compose") => return c.start(),
         t if t == tag!("band") && c.composing => return c.next_band(),
         _ => {}
+    }
+    if d.badge & !0xff == INPUT && ((d.badge & 0xff) as usize) < INPUTS {
+        let k = (d.badge & 0xff) as usize;
+        match input::decode(d) {
+            Ok(Some(input::Request::Key { code, down })) => c.key(code, down),
+            Ok(Some(input::Request::Pointer { x, y, buttons })) => c.pointer(x, y, buttons),
+            _ => return,
+        }
+        return c.consumed(k);
     }
     let payload = unsafe { d.payload() };
     match rt::display::decode_request(d, payload) {
@@ -541,7 +736,12 @@ fn window(i: usize, d: &'static Delivery) {
             c.damage(Rect::new(o.x, o.y, o.w, TITLE_H + BORDER));
             let _ = rt::respond(r.reply, Response::Ok);
         }
-        Request::Ack { n } => c.wins[i].credit = (w.credit + n).min(EVENT_CREDIT),
+        Request::Ack { n } => {
+            c.wins[i].credit = (w.credit + n).min(EVENT_CREDIT);
+            if let Some((x, y, b)) = c.wins[i].pointer.take() {
+                c.pointer_event(i, x, y, b);
+            }
+        }
         Request::Window { .. } => error(r.reply, Error::BadCap),
     }
 }

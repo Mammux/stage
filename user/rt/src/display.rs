@@ -146,3 +146,20 @@ pub mod theme {
 pub fn events_cap(actor: CapSlot, badge: u64) -> Result<CapSlot, Error> {
     crate::mint(actor, badge, rights::SEND)
 }
+
+/// Bits of `Event::Key`'s `modifiers`.
+pub const SHIFT: u64 = 1;
+pub const CTRL: u64 = 2;
+pub const ALT: u64 = 4;
+
+/// The character a key (Linux evdev code) types on a US keyboard, with
+/// or without shift; `\r` for Enter, 8 for Backspace, `\t` for Tab.
+pub fn ascii(code: u64, shift: bool) -> Option<u8> {
+    const PLAIN: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+    const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+    let t = if shift { SHIFTED } else { PLAIN };
+    match t.get(code as usize) {
+        Some(&0) | None => None,
+        Some(&c) => Some(c),
+    }
+}
