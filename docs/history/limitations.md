@@ -55,9 +55,19 @@ leaves something out.
 
 ## Network
 
-* No active open (`connect`), IP fragments or options, DHCP, or answering
-  pings from the host.
+* No IP fragments or options, DHCP, or answering pings from the host.
+  Active open (`#connect`) only on shard 0.
 * Stack shards are not restarted, and the stack's buffers are not charged
   to its clients' bankers.
 * The design's 2.5x speed-up at `-smp 4` is not shown on a 4-core host
   (1.9 to 2.4x); it is to be checked on 8 or more cores.
+
+## Links between instances
+
+* One-way sends have no backpressure across a link: a send the bridge
+  has no room for is dropped and counted. Streams must take credit from
+  their receiver.
+* No reconnection, no encryption or authentication of the peer, two
+  instances only (no three-party handoff), no buffer capabilities across
+  a link, and a capability that comes home arrives as a proxy for a
+  proxy.

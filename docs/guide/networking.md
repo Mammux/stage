@@ -10,6 +10,7 @@ ports on 127.0.0.1 to the guest:
 | 5556 | 80 | web server |
 | 5557 | 22 | SSH (`cargo xtask run` only) |
 | 5558 | 23 | telnet |
+| 5559 | 4433 | link bridge (with `link=listen` only) |
 
 `STAGE_NET_PORT` moves the base port (the others follow at +1, +2, +3).
 `cargo run` forwards all but SSH.
@@ -58,6 +59,34 @@ cargo xtask run --release --raw --args demo=net
 cargo xtask rawload --conns 2000 --requests 160
 cargo xtask rawload --conns 10000 --events 60       # then `push hello` in the guest
 ```
+
+## Linking two instances
+
+Two Stage instances can send each other messages through a link: a
+bridge on each side, one TCP connection between them. A capability to an
+actor on the other instance works like a local one. Start one instance
+with `link=listen` (its bridge listens on guest port 4433) and the other
+with `link=connect:PORT`, which connects to the host's port `PORT`
+(10.0.2.2 from the guest). On QEMU's user network both guests are
+10.0.2.15, so `cargo xtask run` forwards host port base+4 (5559) to a
+listening instance's 4433. The second instance needs other host ports:
+
+```sh
+cargo xtask run --args "demo=shell link=listen"                          # terminal 1
+STAGE_NET_PORT=6555 cargo xtask run --args "demo=shell link=connect:5559" # terminal 2
+```
+
+The connecting instance runs the checks of `demo=link` and prints
+`link:` lines. At "link: freeze the peer now" it waits up to 15 s for
+the link to go: end the first QEMU (Ctrl-A x) to see it break. A linked instance boots from the build's disk image without keeping
+writes, so two can run at once.
+
+`cargo xtask test --args demo=link` does this with two QEMUs and checks
+the result. Each side publishes `lecho` (a small echo service) and its
+file system `fs` to the other; nothing else can be looked up. The link
+has no encryption or authentication, so use it only between instances
+you trust, on a network you trust. How it works is in
+[subsystems/link.md](../subsystems/link.md).
 
 How the stack works inside is in
 [subsystems/network.md](../subsystems/network.md).

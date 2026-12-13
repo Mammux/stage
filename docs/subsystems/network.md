@@ -52,7 +52,8 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
 * **Below TCP:** ARP with an eight-entry cache and one packet held while
   an address resolves; IPv4 without options or fragments; ICMP echo both
   ways; UDP (`#bind`, `#sendto`, `#datagram`).
-* **TCP** (`user/tcpip/src/tcp.rs`): passive open only. Connections are
+* **TCP** (`user/tcpip/src/tcp.rs`): `#listen`, and `#connect` on shard 0
+  (below). Connections are
   found through an open-addressing hash table (32,768 slots) over 16,384
   records of 136 bytes. SYN cookies, so a SYN costs nothing. Send and
   receive queues in 2 KiB chunks from a pool of 8,192; at most 16 KiB
@@ -89,6 +90,15 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
 * **Statistics-only clients.** A client capability with badge bit 61
   (`STATS_BADGE`) may only `#ping` and ask for statistics.
 
+* **Active open.** `#connect(ip, port)` to shard 0, with a holder
+  capability and a continuation, opens a connection from an ephemeral
+  port (49152 and up). Its events go to the holder as for a routed
+  connection, with route credit; the continuation gets
+  `#ok(conn, ip, port, badge)` once the handshake is done, `#error(Dead)`
+  after a reset or five unanswered SYNs (31 s), or `#error(Full)` when 8
+  opens already wait. The link bridge
+  ([link.md](link.md)) uses it.
+
 ## Socket rings and the web server
 
 `sockring` is a crate of its own, tested on the host and under loom. One
@@ -115,7 +125,7 @@ completion queue of 2,048 entries, and receive and transmit arenas of
 
 ## Not done
 
-Active open (`connect`), IP fragments and options, DHCP, answering pings
+IP fragments and options, DHCP, answering pings
 from the host (QEMU's user network does not pass them in), restarting
 stack shards, and charging the stack's buffers to its clients' bankers.
 The design's 2.5x speed-up at `-smp 4` is still to be checked on a host

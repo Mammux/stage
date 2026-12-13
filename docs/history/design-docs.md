@@ -14,6 +14,7 @@ difference is either a bug or a recorded decision (see
 | [Stage web server for thousands of connections](https://claude.ai/artifact/QZ8U6n9D8DibnQYhjdDqZ8) | Direction 9b: sharded stack, socket rings, httpd | Adopted 2026-12-10, built in PR 17 ([log](web-server-steps.md)) |
 | [Stage SSH server design](https://claude.ai/artifact/2G3Y8Dxm51jRkCoT5KRPqZ) | Telnet and SSH, session shells, profiles | Built in PR 19 ([log](ssh-steps.md)) |
 | [Typed protocols plan](https://claude.ai/artifact/KiZgtf7iqrgsLEqTmf54JR) | `messages!` tables, typed clients, `rt::exec::call` | Built in PRs 25 and 26 |
+| [Stage networked messages: bridges and proxies](https://claude.ai/artifact/VQh5aNm8KZtYBGJ9aSdtsk) | Messages between instances: a bridge per TCP link, proxies, registry, credit | Recommended option chosen 2026-12-13; built in one PR (see [milestones](milestones.md)) |
 
 The links open for people the documents are shared with. Everything a
 contributor needs to work on the code is in this repository.

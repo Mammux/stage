@@ -49,6 +49,8 @@ services already used, so typed and raw clients interoperate.
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
 | `grant` | `#grant` with two named capabilities | `rt::names` |
+| `bridge` | a link bridge's control capability: `start`, `grant`, `names`, `publish`, `init`, `peer`, `linkstats`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `peer`, `stats`) |
+| `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), pinned by host tests | used by `user/bridge` |
 
 Clients are `async` methods on a capability that return owned results,
 for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.

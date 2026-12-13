@@ -1233,8 +1233,17 @@ fn main() {
                     telnet_port(net_port())
                 ),
             }
-            let disk = working_disk();
-            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref(), Some(&disk)).status().expect("run qemu");
+            // A linked instance (`link=`) gets the build's disk image
+            // read-only, so two can run at once; a listening one also gets
+            // host port base+4 forwarded to its bridge's port 4433.
+            let linked = o.args.split(' ').any(|a| a.starts_with("link="));
+            let mut extra = String::new();
+            if o.args.split(' ').any(|a| a == "link=listen") {
+                extra = format!(",hostfwd=tcp:127.0.0.1:{}-:4433", net_port() + 4);
+                println!("link: host port {} reaches the bridge (link=connect:{} on the other instance)", net_port() + 4, net_port() + 4);
+            }
+            let disk = (!linked).then(working_disk);
+            let st = qemu_with(&k, o.smp, &o.args, net_port(), raw.as_ref(), disk.as_deref(), &extra).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {

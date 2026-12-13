@@ -44,7 +44,8 @@ build log next to this file if the work had steps worth recording).
 | Typed | Typed protocols: `messages!`, async clients, `rt::exec::call` (seven steps) | #25 | 2026-12-12 |
 | Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
 | Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | 2026-12-13 |
-| Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | |
+| Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | 2026-12-13 |
+| Link | Messages between instances: TCP `#connect`, the link wire format, bridge and proxies, `link=` at boot, `demo=link` (six steps) | | |
 
 ## Decisions worth remembering
 
@@ -71,3 +72,10 @@ build log next to this file if the work had steps worth recording).
   `stage-protocols` holds only the tables (depends on `abi`), `rt` depends
   on it for its own services, and the async clients moved into `rt`
   (`rt::fs`, `rt::console`, `rt::program`, `rt::domain`).
+* **One-way sends across a link can be refused** (link, 2026-12-13). A
+  proxy is a forwarding hop that must consume each message, so a sender
+  that never waits cannot be slowed down end to end. The bridge answers
+  an ask it has no room for with `#error(Full)` and drops a one-way send
+  (counted as `refused`); streams take credit from their receiver. The
+  design doc's "backpressure end to end, never drops" goal was revised
+  to this.

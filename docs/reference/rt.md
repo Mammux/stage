@@ -166,3 +166,21 @@ struct whose address is the actor's state.
 all three requests, `#add(500, 1)` is rejected, and five requests sent at
 once to a slow server (it keeps each continuation and answers later) reach
 it one at a time and are answered in order.
+
+## Links to other instances (`rt::bridge`)
+
+A bridge (`user/bridge`, see [subsystems/link.md](../subsystems/link.md))
+links two Stage instances. Its creator holds a control capability and
+uses the client `rt::bridge::Bridge(cap)`: `init().await` waits until
+the link is up, `peer().await` gives a proxy for the peer's registry,
+on which `rt::nameserver::lookup` finds what the peer published, and
+`Bridge::stats(cap).await` reads the counters of this bridge or, through
+the registry, the peer's. What a lookup returns is a proxy: use it like
+the real capability. Asks are answered, or break with `#broken` if the
+link is lost; sends to a proxy of a lost link fail with `Dead`.
+
+Two differences from a local capability: a one-way send the link has no
+room for is dropped (an ask gets `#error(Full)`), so a stream should
+close every window of sends with an ask; and buffer capabilities are
+refused. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
+themselves, used only by the bridge.
