@@ -48,6 +48,7 @@ build log next to this file if the work had steps worth recording).
 | Link | Messages between instances: TCP `#connect`, the link wire format, bridge and proxies, `link=` at boot, `demo=link` (six steps) | #29 | |
 | GUI | virtio-gpu driver, compositor with windows as capabilities, keyboard and tablet, terminal window (four steps) | #30 | 2026-12-13 |
 | GUI step 5 | Capability features: revoking a display, restarting the compositor, embedding a plugin | #31 | |
+| Link | The shell uses the linked instance's disk through `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`); root registers the peer's `fs` as `peerfs` (three steps) | | |
 
 ## Decisions worth remembering
 

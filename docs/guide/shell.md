@@ -14,7 +14,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `echo <text>` | prints the text | |
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
-| `ls` | lists the disk and its free space | file system |
+| `ls [peer:]` | lists the disk and its free space; `ls peer:` the linked instance's | file system |
 | `run <program> [args]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
@@ -33,6 +33,14 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
 | `push <text>` | sends an event to every `/events` subscriber of the web server | admin |
 | `exit` | ends the shell (and a remote session) | |
+
+With a link to another instance (`link=`, see
+[networking.md](networking.md#linking-two-instances)), a file name that
+starts with `peer:` is on the other instance's disk: `ls peer:`,
+`cat peer:readme`, `sum peer:hello`, and `cp peer:readme mine` to copy a
+file here. The other instance publishes its read-only file system, so
+`write`, `rm` and `cp` to a `peer:` name answer "not permitted". These
+need the `names` capability (the console shell has it).
 
 ## Programs on the disk
 

@@ -76,14 +76,28 @@ cargo xtask run --args "demo=shell link=listen"                          # termi
 STAGE_NET_PORT=6555 cargo xtask run --args "demo=shell link=connect:5559" # terminal 2
 ```
 
-The connecting instance runs the checks of `demo=link` and prints
-`link:` lines. At "link: freeze the peer now" it waits up to 15 s for
-the link to go: end the first QEMU (Ctrl-A x) to see it break. A linked instance boots from the build's disk image without keeping
-writes, so two can run at once.
+Once both print "link: the peer's file system is peerfs", each shell
+can use the other instance's disk through `peer:` names:
 
-`cargo xtask test --args demo=link` does this with two QEMUs and checks
-the result. Each side publishes `lecho` (a small echo service) and its
-file system `fs` to the other; nothing else can be looked up. The link
+```
+stage> ls peer:
+stage> cat peer:readme
+stage> cp peer:readme mine
+```
+
+The peer's file system is read-only from here, so `write peer:x` and
+`rm peer:x` answer "not permitted". When the link goes (end the other
+QEMU with Ctrl-A x), `peer:` names fail with `Dead` or `#broken`; reboot
+both to link again. A linked instance boots from the build's disk image
+without keeping writes, so two can run at once.
+
+`cargo xtask test --args demo=link` does this with two QEMUs: the
+connecting instance runs root's checks of the link and prints `link:`
+lines, the listening one's shell lists, reads and copies the other's
+files, and at "link: freeze the peer now" the test freezes the listening
+QEMU to see the link break. Each side publishes `lecho` (a small echo
+service) and its read-only file system `fs` to the other; nothing else
+can be looked up. The link
 has no encryption or authentication, so use it only between instances
 you trust, on a network you trust. How it works is in
 [subsystems/link.md](../subsystems/link.md).

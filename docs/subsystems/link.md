@@ -105,10 +105,18 @@ make a new bridge.
 ## Root's side
 
 `link=listen` or `link=connect:PORT` reaches root as `#boot` data word
-4. Root starts the bridge after the rest of the system, and `lecho` (an
-echo, call-back and counting service) in its own domain. The connecting
-end runs the checks of `demo=link` (`user/root/src/link.rs`) on an
-executor of its own (`Executor<1, 2048>`, for the clients' copy buffers).
+4 (1 for listen, 2 | PORT << 8 for connect, plus 4 with `demo=link`).
+Root starts the bridge after the rest of the system, and `lecho` (an
+echo, call-back and counting service) in its own domain. With
+`demo=link` the connecting end runs the link's checks
+(`user/root/src/link.rs`) on an executor of its own (`Executor<1, 2048>`,
+for the clients' copy buffers). Otherwise both ends look up the peer's
+`fs` through its registry and register the proxy with the local name
+server as `peerfs`. The shell looks `peerfs` up for each command on a
+`peer:` name and drops its copy after; `rt::fs::Fs` works through the
+proxy unchanged, since file data travels in payloads. The published `fs`
+is the name server's, badged without WRITE, so the peer cannot write. Nothing
+unregisters `peerfs` when the link goes: lookups then find a dead proxy.
 
 ## Not done
 
