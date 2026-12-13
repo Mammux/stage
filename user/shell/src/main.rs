@@ -13,7 +13,7 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
-//! `ls`, `run <program>`, `write <file> <text>`, `cat <file>`,
+//! `ls [peer:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
 //! `push` asks every web server worker to send `text` as an event to its
@@ -38,7 +38,11 @@
 //! system actor; a program started by `run` answers the shell
 //! itself with `#exited(code)`. `trace` drives the kernel event trace;
 //! `trace dump` waits until the console has written everything, so the
-//! dump does not mix with shell output. `crash` spawns a helper actor in
+//! dump does not mix with shell output. A file name that starts with
+//! `peer:` is on the linked instance's disk (`link=`): the file commands
+//! look `peerfs` up in the name server, where root registered the
+//! bridge's proxy for the peer's file system, and use it as they use
+//! `fs`. `crash` spawns a helper actor in
 //! the shell's own domain, monitors it and asks it to fault: the shell
 //! gets `#broken(HolderDead)` and `#down(faulted)` and keeps running.
 #![no_std]
@@ -47,7 +51,7 @@
 use core::fmt::Write;
 
 use rt::domain::{Memory, Spawn};
-use rt::fs::Fs;
+use rt::fs::{Fs, FsError};
 use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, call, join, CallError, Executor};
 use rt::names::Names;
@@ -235,10 +239,44 @@ fn fs() -> Fs {
     Fs(cap(tag!("fs")))
 }
 
-/// `ls`.
-async fn ls() {
+/// Names that start with this are on the linked instance's disk.
+const PEER: &[u8] = b"peer:";
+
+/// The file system `name` is on, and the name without `peer:`. The
+/// peer's comes from the name server, as a capability of our own to the
+/// bridge's proxy: give it back with [`release`].
+async fn locate(name: &[u8]) -> Result<(Fs, &[u8]), &'static str> {
+    let Some(rest) = name.strip_prefix(PEER) else { return Ok((fs(), name)) };
+    if !sh().caps.has(tag!("names")) {
+        return Err("not permitted");
+    }
+    match rt::nameserver::lookup(cap(tag!("names")), tag!("peerfs"), false).await {
+        Ok(c) => Ok((Fs(c), rest)),
+        Err(_) => Err("no linked instance (boot with link=listen or link=connect:PORT)"),
+    }
+}
+
+fn release(f: Fs) {
+    if f.0 != cap(tag!("fs")) {
+        let _ = rt::drop_cap(f.0);
+    }
+}
+
+/// `ls` or `ls peer:`.
+async fn ls(line: [u8; 128], len: usize) {
+    let arg = core::str::from_utf8(&line[..len]).unwrap_or("?");
+    let (fs, rest) = match locate(&line[..len]).await {
+        Ok(x) => x,
+        Err(e) => return say!("ls {}: {}", arg, e),
+    };
+    if !rest.is_empty() {
+        release(fs);
+        return say!("usage: ls [peer:]");
+    }
     let mut out = [0u8; PAYLOAD_MAX];
-    match fs().list(&mut out).await {
+    let r = fs.list(&mut out).await;
+    release(fs);
+    match r {
         Ok(l) => {
             for line in out[..l.len].split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
                 write(b"  ");
@@ -263,12 +301,18 @@ async fn write_file(line: [u8; 128], len: usize) {
     let mut body = [0u8; 129];
     body[..text.len()].copy_from_slice(text);
     body[text.len()] = b'\n';
+    let (fs, name) = match locate(name).await {
+        Ok(x) => x,
+        Err(e) => return say!("write {}: {}", fname, e),
+    };
     let res = async {
-        let mut w = fs().create(name).await?;
+        let mut w = fs.create(name).await?;
         w.write(&body[..text.len() + 1]).await?;
         w.commit().await
     };
-    match res.await {
+    let res = res.await;
+    release(fs);
+    match res {
         Ok(len) => say!("write: {} now has {} byte(s)", fname, len),
         Err(e) => say!("write {}: {}", fname, e),
     }
@@ -278,34 +322,42 @@ async fn write_file(line: [u8; 128], len: usize) {
 async fn cat(line: [u8; 128], len: usize) {
     const MAX: u64 = 16 * 1024;
     let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    let file = match fs().open(&line[..len]).await {
-        Ok(f) => f,
+    let (fs, fname) = match locate(&line[..len]).await {
+        Ok(x) => x,
         Err(e) => return say!("cat {}: {}", name, e),
     };
-    let mut buf = [0u8; PAYLOAD_MAX];
-    let mut off = 0;
-    while off < file.size.min(MAX) {
-        let n = match fs().read(file, off, &mut buf).await {
-            Ok(n) => n.min((MAX - off) as usize),
-            Err(e) => return say!("cat {}: {}", name, e),
-        };
-        for part in buf[..n].split_inclusive(|&b| b == b'\n') {
-            match part.split_last() {
-                Some((b'\n', body)) => {
-                    write(body);
-                    write(b"\r\n");
+    let res = async {
+        let file = fs.open(fname).await?;
+        let mut buf = [0u8; PAYLOAD_MAX];
+        let mut off = 0;
+        while off < file.size.min(MAX) {
+            let n = fs.read(file, off, &mut buf).await?.min((MAX - off) as usize);
+            for part in buf[..n].split_inclusive(|&b| b == b'\n') {
+                match part.split_last() {
+                    Some((b'\n', body)) => {
+                        write(body);
+                        write(b"\r\n");
+                    }
+                    _ => write(part),
                 }
-                _ => write(part),
             }
+            off += n as u64;
+            // Let the console catch up before the next chunk.
+            flush().await;
         }
-        off += n as u64;
-        // Let the console catch up before the next chunk.
-        flush().await;
+        Ok::<u64, FsError>(file.size)
+    };
+    let res = res.await;
+    release(fs);
+    match res {
+        Ok(size) => {
+            if size > MAX {
+                say!("cat: ... {} more byte(s)", size - MAX);
+            }
+            say!("cat: {} byte(s)", size);
+        }
+        Err(e) => say!("cat {}: {}", name, e),
     }
-    if file.size > MAX {
-        say!("cat: ... {} more byte(s)", file.size - MAX);
-    }
-    say!("cat: {} byte(s)", file.size);
 }
 
 /// Split `a b` into two names.
@@ -316,15 +368,32 @@ fn two(line: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// `cp <from> <to>` (direction 13): read one file and write a new version
-/// of the other, 2 KiB at a time, then commit.
+/// of the other, 2 KiB at a time, then commit. Either may be `peer:`.
 async fn cp(line: [u8; 128], len: usize) {
     let Some((from, to)) = two(&line[..len]) else { return say!("usage: cp <from> <to>") };
     let (f, t) = (core::str::from_utf8(from).unwrap_or("?"), core::str::from_utf8(to).unwrap_or("?"));
-    let file = match fs().open(from).await {
+    let (src, from) = match locate(from).await {
         Ok(x) => x,
         Err(e) => return say!("cp {}: {}", f, e),
     };
-    let mut w = match fs().create(to).await {
+    let (dst, to) = match locate(to).await {
+        Ok(x) => x,
+        Err(e) => {
+            release(src);
+            return say!("cp {}: {}", t, e);
+        }
+    };
+    copy(src, from, f, dst, to, t).await;
+    release(src);
+    release(dst);
+}
+
+async fn copy(src: Fs, from: &[u8], f: &str, dst: Fs, to: &[u8], t: &str) {
+    let file = match src.open(from).await {
+        Ok(x) => x,
+        Err(e) => return say!("cp {}: {}", f, e),
+    };
+    let mut w = match dst.create(to).await {
         Ok(w) if w.room < file.size => return say!("cp {}: no free run of {} bytes ({} at most)", t, file.size, w.room),
         Ok(w) => w,
         Err(e) => return say!("cp {}: {}", t, e),
@@ -336,7 +405,7 @@ async fn cp(line: [u8; 128], len: usize) {
     let res = async {
         let mut off = 0;
         while off < file.size {
-            let n = fs().read(file, off, &mut buf).await?;
+            let n = src.read(file, off, &mut buf).await?;
             w.write(&buf[..n]).await?;
             off += n as u64;
         }
@@ -353,30 +422,42 @@ async fn cp(line: [u8; 128], len: usize) {
 /// `sum <name>`: FNV-1a over the file's bytes, to compare copies.
 async fn sum(line: [u8; 128], len: usize) {
     let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    let file = match fs().open(&line[..len]).await {
+    let (fs, fname) = match locate(&line[..len]).await {
         Ok(x) => x,
         Err(e) => return say!("sum {}: {}", name, e),
     };
-    let mut buf = [0u8; PAYLOAD_MAX];
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut off = 0;
-    while off < file.size {
-        let n = match fs().read(file, off, &mut buf).await {
-            Ok(n) => n,
-            Err(e) => return say!("sum {}: {}", name, e),
-        };
-        for &b in &buf[..n] {
-            h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+    let res = async {
+        let file = fs.open(fname).await?;
+        let mut buf = [0u8; PAYLOAD_MAX];
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut off = 0;
+        while off < file.size {
+            let n = fs.read(file, off, &mut buf).await?;
+            for &b in &buf[..n] {
+                h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
+            }
+            off += n as u64;
         }
-        off += n as u64;
+        Ok::<_, FsError>((h, file.size))
+    };
+    let res = res.await;
+    release(fs);
+    match res {
+        Ok((h, size)) => say!("sum: {} {:016x} {} byte(s)", name, h, size),
+        Err(e) => say!("sum {}: {}", name, e),
     }
-    say!("sum: {} {:016x} {} byte(s)", name, h, file.size);
 }
 
 /// `rm <name>`.
 async fn rm(line: [u8; 128], len: usize) {
     let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
-    match fs().remove(&line[..len]).await {
+    let (fs, fname) = match locate(&line[..len]).await {
+        Ok(x) => x,
+        Err(e) => return say!("rm {}: {}", name, e),
+    };
+    let res = fs.remove(fname).await;
+    release(fs);
+    match res {
         Ok(()) => say!("rm: removed {}", name),
         Err(e) => say!("rm {}: {}", name, e),
     }
@@ -653,6 +734,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
+            say!("with a link to another instance, peer:<file> is on its disk: ls peer:, cat peer:readme, cp peer:readme mine");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
@@ -661,16 +743,16 @@ fn run(cmd: &str) {
             "" | "dump" => return start(trace_dump(), After::Prompt),
             _ => say!("usage: trace on|off|dump"),
         },
-        "ls" => return start(ls(), After::Prompt),
         "write" | "cat" | "rm" | "cp" | "sum" if rest.trim().is_empty() => {
             say!("usage: write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>")
         }
-        "write" | "cat" | "rm" | "cp" | "sum" => {
+        "ls" | "write" | "cat" | "rm" | "cp" | "sum" => {
             let arg = rest.trim().as_bytes();
             let mut buf = [0u8; 128];
             let n = arg.len().min(buf.len());
             buf[..n].copy_from_slice(&arg[..n]);
             return match word {
+                "ls" => start(ls(buf, n), After::Prompt),
                 "write" => start(write_file(buf, n), After::Prompt),
                 "cat" => start(cat(buf, n), After::Prompt),
                 "cp" => start(cp(buf, n), After::Prompt),
