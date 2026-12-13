@@ -11,6 +11,7 @@ pub use abi;
 /// The message tables (`messages!`), for protocols that have no client here.
 pub use protocols;
 
+pub mod bridge;
 pub mod caretaker;
 pub mod console;
 pub mod display;

@@ -162,6 +162,12 @@ fn working_disk() -> PathBuf {
 }
 
 fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>, disk: Option<&Path>) -> Command {
+    qemu_with(kernel, smp, args, port, raw, disk, "")
+}
+
+/// `qemu` with more of QEMU's user-network options after the usual
+/// forwards (`extra` starts with a comma).
+fn qemu_with(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>, disk: Option<&Path>, extra: &str) -> Command {
     let mut c = Command::new("qemu-system-riscv64");
     c.args(["-machine", "virt", "-m", "256M", "-bios", "default"])
         .args(["-smp", &smp.to_string()])
@@ -179,7 +185,7 @@ fn qemu(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&PathBuf>
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23", http_port(port), ssh_port(port), telnet_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23{extra}", http_port(port), ssh_port(port), telnet_port(port)),
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -264,6 +270,86 @@ const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
 /// host can compare across boots.
+/// Networked messages (`demo=link`): two QEMUs on QEMU's user network,
+/// both 10.0.2.15. The peer listens (`link=listen`) and its QEMU forwards
+/// a free host port to its bridge's port 4433; the other connects to that
+/// port on the host (`link=connect:PORT`, 10.0.2.2 from inside) and runs
+/// root's checks through the link. When it asks, the peer's QEMU is
+/// frozen (SIGSTOP), so the link goes silent and the keepalive has to
+/// notice; then the checking instance exits and the peer is killed.
+fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let link_port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(4433);
+    let spawn = |mut cmd: Command| {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run qemu");
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        for r in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
+            let (out, mut r) = (out.clone(), r);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+        (child, out)
+    };
+    let has = |out: &Arc<Mutex<Vec<u8>>>, what: &str| String::from_utf8_lossy(&out.lock().unwrap()).contains(what);
+    let wait = |out: &Arc<Mutex<Vec<u8>>>, what: &str, limit: Duration| {
+        let start = Instant::now();
+        while !has(out, what) && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        has(out, what)
+    };
+    let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
+    let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} link=listen"), free_port(), None, None, &fwd));
+    let mut ok = wait(&peer_out, "bridge: listening on tcp port 4433", Duration::from_secs(60));
+    let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} link=connect:{link_port}"), free_port(), None, None));
+    let start = Instant::now();
+    let limit = Duration::from_secs(t.secs);
+    let mut frozen = false;
+    while ok && start.elapsed() < limit {
+        if !frozen && has(&a_out, "link: freeze the peer now") {
+            let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
+            frozen = true;
+        }
+        if has(&a_out, "link: all checks passed") || has(&a_out, "link: check failed") || has(&a_out, "panic") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // End the checking instance through its shell, as the other tests do.
+    if let Some(stdin) = a.stdin.as_mut() {
+        let _ = stdin.write_all(b"exit\r");
+        let _ = stdin.flush();
+    }
+    let exited = Instant::now();
+    ok = loop {
+        if let Some(st) = a.try_wait().unwrap() {
+            break ok && st.success();
+        }
+        if exited.elapsed() > Duration::from_secs(30) || start.elapsed() > limit {
+            let _ = a.kill();
+            let _ = a.wait();
+            a_out.lock().unwrap().extend_from_slice(b"\n<timed out>");
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = peer.kill();
+    let _ = peer.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    let a_text = String::from_utf8_lossy(&a_out.lock().unwrap()).into_owned();
+    let peer_text = String::from_utf8_lossy(&peer_out.lock().unwrap()).into_owned();
+    (ok, format!("{a_text}\n----- the peer -----\n{peer_text}"))
+}
+
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));
     std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
@@ -1138,6 +1224,17 @@ const TESTS: &[Test] = &[
         check: Some(check_logins),
         net: Some(("mem\r", "mem: kernel heap", talk_logins)),
     },
+    // Networked messages: two instances, a bridge each, root's checks
+    // through the link (see link_test).
+    Test {
+        args: "demo=link",
+        secs: 120,
+        input: no_input,
+        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)",
+        ready: "",
+        check: None,
+        net: None,
+    },
     Test { args: "demo=keys", secs: 120, input: no_input, expect: "keys: all", ready: "", check: Some(check_keys), net: None },
     Test { args: "demo=entropy", secs: 120, input: no_input, expect: "entropy: all", ready: "", check: Some(check_entropy), net: None },
     // GUI design: the host checks the screen through QMP, then exits.
@@ -1169,8 +1266,17 @@ fn main() {
                     telnet_port(net_port())
                 ),
             }
-            let disk = working_disk();
-            let st = qemu(&k, o.smp, &o.args, net_port(), raw.as_ref(), Some(&disk)).status().expect("run qemu");
+            // A linked instance (`link=`) gets the build's disk image
+            // read-only, so two can run at once; a listening one also gets
+            // host port base+4 forwarded to its bridge's port 4433.
+            let linked = o.args.split(' ').any(|a| a.starts_with("link="));
+            let mut extra = String::new();
+            if o.args.split(' ').any(|a| a == "link=listen") {
+                extra = format!(",hostfwd=tcp:127.0.0.1:{}-:4433", net_port() + 4);
+                println!("link: host port {} reaches the bridge (link=connect:{} on the other instance)", net_port() + 4, net_port() + 4);
+            }
+            let disk = (!linked).then(working_disk);
+            let st = qemu_with(&k, o.smp, &o.args, net_port(), raw.as_ref(), disk.as_deref(), &extra).status().expect("run qemu");
             exit(st.code().unwrap_or(1));
         }
         "gdb" => {
@@ -1211,6 +1317,8 @@ fn main() {
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
                     let (ok, out) = if args.contains("disk=keep") {
                         storage_test(&k, smp, &boot, t)
+                    } else if args.starts_with("demo=link") {
+                        link_test(&k, smp, &boot, t)
                     } else {
                         run_with_timeout(qemu(&k, smp, &boot, port, raw.as_ref(), None), Duration::from_secs(t.secs), &(t.input)(), t.ready, net)
                     };
@@ -1224,7 +1332,7 @@ fn main() {
                     let checked = t.check.map(|c| c(&out));
                     pass &= !matches!(checked, Some(Err(_)));
                     println!("{} {args:<16} -smp {smp}  ({:.1}s)", if pass { "ok  " } else { "FAIL" }, t0.elapsed().as_secs_f64());
-                    for line in out.lines().filter(|l| l.contains("RESULT") || l.starts_with("cp: ") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:")) {
+                    for line in out.lines().filter(|l| l.contains("RESULT") || l.starts_with("cp: ") || l.contains("panic") || l.starts_with("host:") || l.contains("echod:") || l.starts_with("netstat:") || (l.contains("] link: ") && !l.contains("link: up"))) {
                         println!("       {line}");
                     }
                     match checked {

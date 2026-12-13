@@ -44,6 +44,13 @@ pub const SENDBUF: usize = 16384;
 pub const WINDOW: usize = 4096;
 pub const MSS: usize = 1460;
 const MAX_LISTENERS: usize = 8;
+/// Active opens waiting for their SYN-ACK at once.
+const MAX_CONNECTS: usize = 8;
+/// Retransmissions of a SYN before `#connect` gives up: after 1 + 2 + 4
+/// + 8 + 16 seconds.
+const SYN_RETRIES: u8 = 4;
+/// Local ports for active opens: 49152 and up (RFC 6335's dynamic range).
+const EPHEMERAL: u16 = 49152;
 
 const TICK_MS: u64 = 10;
 const L0: u32 = 256;
@@ -89,6 +96,8 @@ pub enum State {
     Closing,
     /// Both FINs are acknowledged and ours came first: absorb a late FIN.
     TimeWait,
+    /// Our SYN is out (`#connect`, active open); waiting for the SYN-ACK.
+    SynSent,
 }
 
 /// One connection: no buffers inside, 136 bytes.
@@ -214,6 +223,15 @@ pub struct Route {
     pub credit: i64,
 }
 
+/// An active open whose continuation waits for the handshake.
+#[derive(Clone, Copy)]
+struct Connect {
+    /// Connection index + 1 (0 = free) and its generation.
+    conn: u32,
+    gen: u16,
+    reply: CapSlot,
+}
+
 #[derive(Clone, Copy)]
 pub struct Listener {
     pub port: u16,
@@ -270,6 +288,9 @@ pub struct Tcp {
     pub listeners: [Listener; MAX_LISTENERS],
     pub routes: [Route; MAX_ROUTES],
     pub routed: u64,
+    connects: [Connect; MAX_CONNECTS],
+    next_port: u16,
+    pub connected: u64,
     secret: u64,
     /// Next never-used record and chunk; freed ones go on free lists.
     conn_hwm: u32,
@@ -307,6 +328,9 @@ impl Tcp {
             listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING }; MAX_LISTENERS],
             routes: [Route { cap: NO_CAP, credit: 0 }; MAX_ROUTES],
             routed: 0,
+            connects: [Connect { conn: 0, gen: 0, reply: NO_CAP }; MAX_CONNECTS],
+            next_port: 0,
+            connected: 0,
             secret: 0,
             conn_hwm: 0,
             conn_free: 0,
@@ -335,6 +359,28 @@ impl Tcp {
             peak_open: 0,
         }
     }
+}
+
+/// The MSS option of a SYN's options, or 536 (RFC 9293's default).
+fn peer_mss(opts: &[u8]) -> u16 {
+    let mut o = 0;
+    while o < opts.len() {
+        match opts[o] {
+            0 => break,
+            1 => o += 1,
+            k => {
+                let len = *opts.get(o + 1).unwrap_or(&0) as usize;
+                if len < 2 || o + len > opts.len() {
+                    break;
+                }
+                if k == 2 && len == 4 {
+                    return be16(opts, o + 2);
+                }
+                o += len;
+            }
+        }
+    }
+    536
 }
 
 fn mix(mut x: u64) -> u64 {
@@ -847,6 +893,15 @@ impl Stack {
         match c.state {
             State::Free => {}
             State::TimeWait => self.free(i, false),
+            State::SynSent => {
+                c.retries += 1;
+                if c.retries > SYN_RETRIES {
+                    return self.free(i, true);
+                }
+                self.tcp.retransmits += 1;
+                c.rto_ms = (c.rto_ms * 2).min(MAX_RTO_MS);
+                self.send_syn(i);
+            }
             _ if !Self::outstanding(c) => {}
             _ => {
                 c.retries += 1;
@@ -1188,10 +1243,18 @@ impl Stack {
             return;
         }
         let was_open = c.state != State::TimeWait;
+        let syn_sent = c.state == State::SynSent;
         self.timer_cancel(i);
         self.hash_remove(i);
         self.queue_clear(i);
-        if was_open {
+        if syn_sent {
+            // Never established: the asker hears, the holder does not.
+            if let Some(reply) = self.take_connect(i) {
+                let _ = rt::send(reply, NO_CAP, &Message::with(tag!("error"), [Error::Dead.code() as u64]));
+                let _ = rt::drop_cap(reply);
+            }
+            self.tcp.closed += 1;
+        } else if was_open {
             self.tcp.closed += 1;
             if tell {
                 self.tell_closed(i);
@@ -1271,6 +1334,9 @@ impl Stack {
                 }
             }
         };
+        if tcb(i).state == State::SynSent {
+            return self.syn_sent(i, seq, ack, flags, wnd, &b[20..off]);
+        }
         if flags & RST != 0 {
             return self.free(i, true);
         }
@@ -1450,29 +1516,151 @@ impl Stack {
         if self.listener_for(dport).is_none() {
             return self.reset(src, dport, sport, seq, 0, SYN, 1);
         }
-        // The peer's MSS option, if any.
-        let mut peer_mss = 536u16;
-        let mut o = 0;
-        while o < opts.len() {
-            match opts[o] {
-                0 => break,
-                1 => o += 1,
-                k => {
-                    let len = *opts.get(o + 1).unwrap_or(&0) as usize;
-                    if len < 2 || o + len > opts.len() {
-                        break;
-                    }
-                    if k == 2 && len == 4 {
-                        peer_mss = be16(opts, o + 2);
-                    }
-                    o += len;
-                }
-            }
-        }
+        let peer_mss = peer_mss(opts);
         let idx = COOKIE_MSS.iter().rposition(|&m| m <= peer_mss).unwrap_or(0) as u32;
         let iss = self.syn_cookie(src, sport, dport, seq, idx);
         self.tcp.cookies_sent += 1;
         self.tcp_segment(src, dport, sport, iss, seq.wrapping_add(1), SYN | ACK, WINDOW as u16, &[]);
+    }
+
+    // ---- Active open (`#connect`) ----------------------------------------
+
+    /// `#connect(ip, port)` with caps [holder] and a continuation: open a
+    /// connection to `ip:port`. Its events go to `holder`, as if routed
+    /// there (`#route`), with route credit. The continuation gets `#ok(conn,
+    /// ip, port, badge)` with the connection capability once the handshake
+    /// is done, or `#error(Dead)` after a reset or `SYN_RETRIES`
+    /// retransmissions. A failure to start answers at once.
+    pub fn tcp_connect(&mut self, ip: u32, port: u16, holder: CapSlot, reply: CapSlot) -> Result<(), Error> {
+        if reply == NO_CAP || holder == NO_CAP || port == 0 {
+            return Err(Error::BadCap);
+        }
+        let slot = self.tcp.connects.iter().position(|c| c.conn == 0).ok_or(Error::Full)?;
+        let route = self.tcp.routes.iter().position(|r| r.cap == NO_CAP).ok_or(Error::Full)?;
+        // A local port no connection to this peer uses.
+        let mut lport = 0;
+        for _ in 0..16384 {
+            let p = EPHEMERAL + self.tcp.next_port % 16384;
+            self.tcp.next_port = self.tcp.next_port.wrapping_add(1);
+            if self.lookup(ip, port, p).is_none() && self.listener_for(p).is_none() {
+                lport = p;
+                break;
+            }
+        }
+        if lport == 0 {
+            return Err(Error::Full);
+        }
+        let holder = rt::keep(holder)?;
+        let reply = match rt::keep(reply) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = rt::drop_cap(holder);
+                return Err(e);
+            }
+        };
+        let Some(i) = self.conn_alloc() else {
+            let _ = rt::drop_cap(holder);
+            let _ = rt::drop_cap(reply);
+            return Err(Error::Full);
+        };
+        self.tcp.routes[route] = Route { cap: holder, credit: ROUTE_CREDIT };
+        self.tcp.routed += 1;
+        let iss = mix(self.tcp.secret ^ rt::time() ^ (i as u64) << 40) as u32;
+        let c = tcb(i);
+        c.state = State::SynSent;
+        c.route = route as u8 + 1;
+        c.ip = ip;
+        c.rport = port;
+        c.lport = lport;
+        c.snd_una = iss;
+        c.snd_nxt = iss.wrapping_add(1);
+        c.snd_max = c.snd_nxt;
+        c.credit = WINDOW as u32;
+        c.adv_wnd = WINDOW as u32;
+        c.mss = MSS as u16;
+        c.rto_ms = INIT_RTO_MS;
+        let gen = c.gen;
+        self.tcp.connects[slot] = Connect { conn: i as u32 + 1, gen, reply };
+        self.hash_insert(i);
+        self.send_syn(i);
+        Ok(())
+    }
+
+    /// Our SYN for connection `i`, and its retransmission timer.
+    fn send_syn(&mut self, i: usize) {
+        let c = tcb(i);
+        let (ip, l, r, iss, rto) = (c.ip, c.lport, c.rport, c.snd_una, c.rto_ms);
+        self.tcp_segment(ip, l, r, iss, 0, SYN, WINDOW as u16, &[]);
+        self.timer_set(i, rto);
+    }
+
+    /// Take the continuation of connection `i`'s `#connect`, if it waits.
+    fn take_connect(&mut self, i: usize) -> Option<CapSlot> {
+        let gen = tcb(i).gen;
+        let c = self.tcp.connects.iter_mut().find(|c| c.conn == i as u32 + 1 && c.gen == gen)?;
+        c.conn = 0;
+        Some(core::mem::replace(&mut c.reply, NO_CAP))
+    }
+
+    /// A segment for a connection in `SynSent`: a SYN-ACK for our SYN
+    /// completes the handshake; a reset for it ends the attempt.
+    fn syn_sent(&mut self, i: usize, seq: u32, ack: u32, flags: u8, wnd: u32, opts: &[u8]) {
+        let c = tcb(i);
+        let ours = flags & ACK != 0 && ack == c.snd_max;
+        if flags & ACK != 0 && !ours {
+            let (ip, l, r) = (c.ip, c.lport, c.rport);
+            if flags & RST == 0 {
+                self.tcp_segment(ip, l, r, ack, 0, RST, 0, &[]);
+            }
+            return;
+        }
+        if flags & RST != 0 {
+            if ours {
+                self.free(i, true);
+            }
+            return;
+        }
+        if flags & SYN == 0 || !ours {
+            return;
+        }
+        let mss = peer_mss(opts);
+        let c = tcb(i);
+        c.state = State::Established;
+        c.rcv_nxt = seq.wrapping_add(1);
+        c.snd_una = ack;
+        c.snd_nxt = ack;
+        c.snd_max = ack;
+        c.peer_wnd = wnd;
+        c.mss = mss.min(MSS as u16);
+        c.cwnd = 10 * c.mss as u32;
+        c.ssthresh = 64 * 1024;
+        c.retries = 0;
+        c.rto_ms = INIT_RTO_MS;
+        self.timer_cancel(i);
+        self.ack_now(i);
+        let Some(reply) = self.take_connect(i) else { return };
+        let c = tcb(i);
+        let (ip, port) = (c.ip, c.rport);
+        let sent = match rt::mint(self.me, Self::badge(i), rights::SEND | rights::GRANT) {
+            Ok(cap) => {
+                let mut m = Message::with(tag!("ok"), [i as u64, ip as u64, port as u64, Self::badge(i)]);
+                m.caps[0] = cap;
+                let sent = rt::send(reply, NO_CAP, &m).is_ok();
+                let _ = rt::drop_cap(cap);
+                sent
+            }
+            Err(_) => false,
+        };
+        let _ = rt::drop_cap(reply);
+        if sent {
+            self.tcp.connected += 1;
+        } else {
+            // Nobody holds the connection: reset it.
+            let c = tcb(i);
+            let (l, nxt) = (c.lport, c.snd_nxt);
+            self.tcp_segment(ip, l, port, nxt, 0, RST, 0, &[]);
+            self.free(i, false);
+        }
     }
 
     /// The ACK that completes a handshake: if it carries a valid cookie

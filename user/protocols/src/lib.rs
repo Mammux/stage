@@ -13,14 +13,16 @@
 mod macros;
 
 pub mod blk;
+pub mod bridge;
 pub mod caretaker;
 pub mod console;
 pub mod display;
 pub mod domain;
 pub mod fs;
 pub mod grant;
-pub mod input;
 pub mod gpu;
+pub mod input;
+pub mod link;
 pub mod names;
 pub mod program;
 pub mod proxy;

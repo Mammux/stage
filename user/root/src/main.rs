@@ -16,6 +16,7 @@ mod run;
 mod entropy;
 mod gui;
 mod keys;
+mod link;
 mod sessions;
 mod supervise;
 mod unref;

@@ -35,10 +35,12 @@ runs every demo that needs no typing or network in one boot.
 | `input` | the keyboard and tablet drivers: the host clicks, types and drags a window through QMP |
 | `term` | a terminal window running a shell; the host types commands through QMP and reads the screen |
 | `windows` | the compositor: two apps' windows, stacking, focus, labels, and a window that closes when its app's domain dies |
+| `link` | two instances linked by bridges; the test boots both and freezes one (`cargo xtask test` only) |
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
 
 Other boot arguments: `slice=N` (default handler slice in ms; the tests
-use 100), `trace=on`, `telnet=off`, `gui=on` (set by `cargo xtask run --gui`), and for `demo=shell` the test
+use 100), `trace=on`, `telnet=off`, `gui=on` (set by `cargo xtask run --gui`), `link=listen` or `link=connect:PORT`
+(start a bridge, see [the guide](../guide/networking.md#linking-two-instances)), and for `demo=shell` the test
 `disk=keep`, which boots three times on one writable disk.
 
 ## Latest numbers
@@ -63,6 +65,7 @@ treat single figures as rough.
 | supervise, a one-for-one supervisor (2 restarts per second) and a name server in one domain | 10 of 10 checks: children found by name, clients cannot register, `#none` for a missing name, lookups give SEND-only capabilities, a waiting lookup answered on registration, a crashed child restarted and found again while its sibling is untouched, the limit counted per window, past it both children stopped and their names gone | same |
 | proxy, monitor, intention and serializer proxies in front of user servers | 3 of 3 observed; 1 request rejected with `#violation`; 5 requests reach a slow server one at a time, answered in order | same |
 | shell disk=keep, three boots on one writable copy of the disk: write, replace, write and remove a file, copy 1 MiB; reboot and read it all back, then start another 1 MiB copy and kill QEMU during it; boot again | the second boot reads the first boot's files, the copy's checksum matches the original's; after the kill the torn copy is not on the disk, the directory is the one from before and the earlier copy is intact. 1 MiB copied (read, written, committed) in ~0.35 s, ~3 MiB/s | same |
+| link, two instances on QEMU's user network, one bridge each, linked over TCP through a forwarded host port (five runs each, debug kernel, the container above) | the peer's `lecho` and `fs` found through its registry, 100 asks answered in order with their payloads in 0.9–1.3 ms each, `ls` of the peer's disk through `rt::fs`, a capability sent to the peer and asked back, 5,000 one-way sends in windows of 200 counted in 233–315 ms, an unpublished name not found, the peer's exports back to 0 after our proxies go; with the peer frozen, the ask in flight breaks after 5.4–5.5 s and sends to the proxies fail with `Dead` | asks 1.3–1.75 ms, 5,000 sends in 320–444 ms, `#broken` after 5.2–5.4 s |
 | echo, a line plus a 3,000-byte burst typed into the console | all bytes echoed, 0 trap allocations | same |
 | net, host talks to the guest's echo service through a forwarded port while the stack drops every 10th TCP data segment it sends; the shell pings the gateway | a line and 64 KiB echoed over TCP (6 retransmissions), a UDP datagram echoed, ping answered in ~1 ms, the connection closed from both ends; echod routed the connection to a capability of its own (`#route`) and the route was released; a STATS capability is refused `#lossy` and answers `#stats` | same |
 | sessions, two session shells with the `user` profile in domains under a server domain, beside the console shell | 17 of 17 checks: each greets and answers on its own terminal, `ls` and `run hello` work with the program's output on the session's terminal, `revoke`, `crash blk`, `names`, `trace` and `ping` refused, the file system refuses `write` and `rm`, `exit` reaches the session's report capability, killing one session's domain leaves the other, killing the server domain ends the other session and a domain two levels down, every frame comes back; the console shell still answers | same |
