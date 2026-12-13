@@ -55,11 +55,13 @@ www/          files the web server serves (copied onto the disk)
 ## User workspace (`user/`)
 
 ```
-rt/           the runtime: system calls, entry!, println!, exec.rs (executor, ask,
-              call, Reply), names.rs, caretaker.rs, supervisor.rs, nameserver.rs,
-              proxy.rs
-protocols/    stage-protocols: messages! (macros.rs) and the fs, blk, domain,
-              console and program tables, with their clients (*_client.rs)
+rt/           the runtime: system calls, entry!, println!, respond, exec.rs
+              (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
+              nameserver.rs, proxy.rs, and the typed clients fs.rs, console.rs,
+              program.rs, domain.rs
+protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
+              fs, blk, domain, console, program, names, caretaker, proxy and
+              grant tables
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs)

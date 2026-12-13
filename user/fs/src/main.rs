@@ -57,10 +57,10 @@
 #![no_std]
 #![no_main]
 
-use protocols::blk;
-use protocols::fs as fs_protocol;
-use protocols::fs::{Incoming, Request, Response, WriterRequest};
-use protocols::Code;
+use rt::protocols::blk;
+use rt::fs as fs_protocol;
+use rt::fs::{Incoming, Request, Response, WriterRequest};
+use rt::protocols::Code;
 use rt::abi::disk::{self, DIR_BYTES, DIR_SLOT, MAX_FILES};
 use rt::abi::{fs as badge, rights, tag, ArchiveEntry, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask_buf, Executor};
@@ -342,7 +342,7 @@ fn error(reply: CapSlot, e: Error) {
 }
 
 fn respond(reply: CapSlot, response: Response<'_>) {
-    let _ = protocols::respond(reply, response);
+    let _ = rt::respond(reply, response);
 }
 
 fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {

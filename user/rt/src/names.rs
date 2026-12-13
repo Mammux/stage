@@ -5,7 +5,8 @@
 //! words 0 and 1 name them (names are `tag!` values, 0 for an empty slot).
 //! [`Names::grant`] keeps each one under its name; [`Names::get`] finds it.
 
-use abi::{tag, CapSlot, Delivery, NO_CAP};
+use abi::{CapSlot, Delivery, NO_CAP};
+use protocols::grant::Request;
 
 pub struct Names<const N: usize> {
     entries: [(u64, CapSlot); N],
@@ -20,15 +21,14 @@ impl<const N: usize> Names<N> {
     /// Keep the capabilities of a `#grant` under their names. False if `d`
     /// is not a `#grant`.
     pub fn grant(&mut self, d: &Delivery) -> bool {
-        if d.tag != tag!("grant") {
+        let Ok(Some(Request::Grant { name0, name1, cap0, cap1 })) = Request::decode(d, &[]) else {
             return false;
-        }
-        for i in 0..2 {
-            let name = d.data[i];
-            if name == 0 || d.caps[i] == NO_CAP {
+        };
+        for (name, cap) in [(name0, cap0), (name1, cap1)] {
+            if name == 0 || cap == NO_CAP {
                 continue;
             }
-            if let Ok(slot) = crate::keep(d.caps[i]) {
+            if let Ok(slot) = crate::keep(cap) {
                 self.put(name, slot);
             }
         }
@@ -55,7 +55,6 @@ impl<const N: usize> Names<N> {
 
 /// Send `to` a `#grant` naming up to two capabilities (`(name, slot)`).
 pub fn grant(to: CapSlot, caps: [(u64, CapSlot); 2]) -> Result<u64, abi::Error> {
-    let mut m = abi::Message::with(tag!("grant"), [caps[0].0, caps[1].0]);
-    m.caps = [caps[0].1, caps[1].1];
-    crate::send(to, NO_CAP, &m)
+    let [(name0, cap0), (name1, cap1)] = caps;
+    crate::send(to, NO_CAP, &Request::Grant { name0, name1, cap0, cap1 }.encode().message)
 }

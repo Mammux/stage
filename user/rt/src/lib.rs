@@ -8,17 +8,30 @@
 #![no_std]
 
 pub use abi;
+/// The message tables (`messages!`), for protocols that have no client here.
+pub use protocols;
 
 pub mod caretaker;
+pub mod console;
+pub mod domain;
 pub mod exec;
+pub mod fs;
 pub mod nameserver;
 pub mod names;
+pub mod program;
 pub mod proxy;
 pub mod supervisor;
 
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;
 use core::fmt::{self, Write};
+
+/// Send `message` (any protocol message, or an `Outbound`) through `to`
+/// with no continuation: how a service answers a request's `reply`.
+pub fn respond<'a>(to: CapSlot, message: impl Into<protocols::Outbound<'a>>) -> Result<u64, Error> {
+    let w = message.into();
+    send_buf(to, abi::NO_CAP, &w.message, w.payload)
+}
 
 fn result(a0: i64) -> Result<u64, Error> {
     if a0 < 0 {

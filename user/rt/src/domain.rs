@@ -1,12 +1,12 @@
-//! Typed clients for the spawn and memory actors (feature `rt`).
+//! Typed clients for the spawn and memory actors.
 //! Capabilities that arrive with an answer are kept before the method
 //! returns; errors are kernel errors, `Dead` when the request broke.
 
-use abi::{CapSlot, Error, NO_CAP};
-use rt::exec::{ask_buf, Asked, Reply};
+pub use protocols::domain::*;
 
-use crate::domain::{MemoryReply, MemoryRequest, SpawnReply, SpawnRequest};
-use crate::{Code, DecodeError, Outbound};
+use abi::{CapSlot, Error, NO_CAP};
+use crate::exec::{ask_buf, Asked, Reply};
+
 
 async fn ask(target: CapSlot, wire: Outbound<'_>) -> Result<Reply, Error> {
     Ok(ask_buf(target, &wire.message, wire.payload)?.await)
@@ -27,7 +27,7 @@ fn keep(slot: CapSlot) -> Result<CapSlot, Error> {
     if slot == NO_CAP {
         Ok(NO_CAP)
     } else {
-        rt::keep(slot)
+        crate::keep(slot)
     }
 }
 

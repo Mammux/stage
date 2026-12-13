@@ -18,7 +18,9 @@
 //!   `limit` requests outstanding there and holds the rest in its own queue,
 //!   in arrival order. With `limit = 1` it is a serializer.
 
-use abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use abi::{CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use protocols::proxy::{Notice, Refusal};
+use protocols::Code;
 
 use crate::{drop_cap, keep, send, send_buf};
 
@@ -70,8 +72,8 @@ impl Monitor {
 
 impl Proxy for Monitor {
     fn handle(&mut self, d: &Delivery) {
-        let note = Message::with(tag!("observed"), [d.badge, d.tag, d.data[0], d.data[1], 0]);
-        let _ = send(self.observer, NO_CAP, &note);
+        let note = Notice::Observed { badge: d.badge, tag: d.tag, data0: d.data[0], data1: d.data[1] };
+        let _ = send(self.observer, NO_CAP, &note.encode().message);
         if forward(self.target, d).is_ok() {
             self.forwarded += 1;
         }
@@ -101,7 +103,7 @@ impl Proxy for Intention {
         crate::println!("intention: rejected #{:x} with data {:?}", d.tag, &d.data[..2]);
         // The continuation, if any, learns why; dropping it instead would
         // only say #broken.
-        let _ = send(d.reply, NO_CAP, &Message::with(tag!("violation"), [d.tag, d.data[0]]));
+        let _ = crate::respond(d.reply, Refusal::Violation { tag: d.tag, data0: d.data[0] });
     }
 }
 
@@ -161,7 +163,7 @@ impl<const N: usize> Scheduler<N> {
                 self.max_outstanding = self.max_outstanding.max(self.outstanding);
             }
             Err(e) => {
-                let _ = send(client, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+                refuse(client, e);
             }
         }
     }
@@ -205,7 +207,7 @@ impl<const N: usize> Proxy for Scheduler<N> {
         }
         // Hold it: keep what came with it, so it survives this handler.
         if self.len == N || payload.len() > HELD_MAX {
-            let _ = send(client, NO_CAP, &Message::with(tag!("error"), [Error::Full.code() as u64]));
+            refuse(client, Error::Full);
             return;
         }
         let mut h = Held { msg: message(d), reply: client, len: payload.len(), buf: [0; HELD_MAX] };
@@ -219,4 +221,9 @@ impl<const N: usize> Proxy for Scheduler<N> {
         self.len += 1;
         self.held += 1;
     }
+}
+
+/// Answer `client` with `#error(e)`.
+fn refuse(client: CapSlot, e: Error) {
+    let _ = send(client, NO_CAP, &Refusal::Error { code: Code::from_error(e) }.encode().message);
 }

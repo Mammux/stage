@@ -1,10 +1,11 @@
-//! The console client (feature `rt`).
+//! The console client.
+
+pub use protocols::console::*;
 
 use core::fmt;
 
 use abi::{CapSlot, Error, PAYLOAD_MAX};
 
-use crate::console::Request;
 
 /// A console capability. `write!(console, ...)` formats the whole text
 /// first and sends it as one `#write` (more if it is over 2 KiB).
@@ -16,14 +17,14 @@ impl Console {
     pub fn write(self, bytes: &[u8]) -> Result<(), Error> {
         for data in bytes.chunks(PAYLOAD_MAX) {
             let w = Request::Write { data }.encode();
-            rt::send_buf(self.0, abi::NO_CAP, &w.message, w.payload)?;
+            crate::send_buf(self.0, abi::NO_CAP, &w.message, w.payload)?;
         }
         Ok(())
     }
 
     /// Wait until everything written before is out.
     pub async fn flush(self) -> Result<(), Error> {
-        rt::exec::call(self.0, &Request::Flush.encode().message).await?;
+        crate::exec::call(self.0, &Request::Flush.encode().message).await?;
         Ok(())
     }
 }

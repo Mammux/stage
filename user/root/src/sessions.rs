@@ -16,7 +16,7 @@
 //! that used come back. Finally the console shell, which was never touched,
 //! is asked to answer and exit.
 
-use protocols::domain::{DomainOpts, Memory, Spawn};
+use rt::domain::{DomainOpts, Memory, Spawn};
 use rt::abi::{down, kind, rights, tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::exec::{ask, join};
 use rt::println;

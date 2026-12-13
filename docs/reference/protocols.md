@@ -3,7 +3,13 @@
 For anyone writing a program or a service in user space. The messages
 between user actors are written down as typed tables in `user/protocols`
 (the `stage-protocols` crate), following the design doc's "Typed
-protocols" section. Kernel service messages are listed in
+protocols" section. The crate holds only the tables and depends on `abi`
+alone, so its codecs are tested on the host. `rt` depends on it: rt's own
+services (name server, caretakers, supervisor, proxies) speak through its
+tables, and the typed clients live in `rt` next to the executor they need
+(`rt::fs`, `rt::console`, `rt::program`, `rt::domain`, each re-exporting
+its tables). `rt::protocols` re-exports the crate, so a program depends on
+`rt` alone. Kernel service messages are listed in
 [kernel-services.md](kernel-services.md); the executor that clients run
 on is in [rt.md](rt.md).
 
@@ -32,22 +38,26 @@ services already used, so typed and raw clients interoperate.
 
 ## Modules
 
-| Module | Messages | Client (feature `rt`) |
+| Module | Messages | Client in `rt` |
 |---|---|---|
 | `fs` | file system: `open`, `read`, `list`, `create`, `remove`; writer `write`, `commit`, `abort` | `Fs`, `Writer` (aborts on drop), `FsError` |
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
 | `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
 | `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)` | `Started`, `Args` |
+| `names` | name server: `take`, `register`, `unregister`, `lookup`, `list`; `ok`, `found`, `none`, `names` | `rt::nameserver` (`register`, `lookup`) |
+| `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
+| `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
+| `grant` | `#grant` with two named capabilities | `rt::names` |
 
 Clients are `async` methods on a capability that return owned results,
-for example `Fs(cap).open(b"hello").await -> Result<File, FsError>`.
+for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.
 `FsError` is in the file system's terms (`NotFound`, `NotPermitted`,
 `NoSpace`, `Changed`, ...), mapped from the v1 kernel codes by the request
 that produced them; v1 cannot tell a missing file from a missing write
 right on `#remove` (`NotFoundOrNotPermitted`). Services decode into an
 `Incoming` (request, continuation, badge) and answer with
-`protocols::respond(reply, response)`.
+`rt::respond(reply, response)`.
 
 ## A disk program
 
@@ -71,9 +81,8 @@ whose closure cannot `.await`, or copies it (`copy_payload`,
 `payload_array`, `payload_str`), so no slice of the receive page outlives
 its delivery. The fs, shell, root (program loader, driver start-up,
 sessions, key checks), sshd and httpd use the typed clients; root's `run`
-loader is one async task. The name server, supervisor and caretakers live
-in `rt`, which `stage-protocols` depends on, so they keep their own
-codecs. The codec tests run on the host:
+loader is one async task. The supervisor talks to the spawn actor through
+the `domain` tables. The codec tests run on the host:
 `cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple`.
 
 ## Changing a protocol

@@ -56,7 +56,10 @@
 //! [`caretaker`] does both as one `async` step on an [`exec`](crate::exec)
 //! executor. [`revoke`] sends `#revoke` through the revoke capability.
 
-use abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use abi::{kind, rights, CapSlot, Delivery, Error, NO_CAP};
+use protocols::caretaker::{Request, Response};
+use protocols::domain::SpawnRequest;
+use protocols::Code;
 
 use crate::{drop_cap, mint, send};
 
@@ -92,37 +95,30 @@ impl Caretaker {
         if d.kind != kind::REQUEST {
             return;
         }
-        match d.badge {
-            0 if d.tag == tag!("take") && !self.set_up => {
-                self.target = CapSlot(d.data[0] as u32);
-                self.me = CapSlot(d.data[1] as u32);
-                self.spawn = CapSlot(d.data[2] as u32);
+        if d.badge == FORWARD {
+            return self.forward(d);
+        }
+        let Ok(Some(r)) = Request::decode(d, &[]) else { return };
+        match (d.badge, r) {
+            (0, Request::Take { target, me, spawn }) if !self.set_up => {
+                self.target = CapSlot(target as u32);
+                self.me = CapSlot(me as u32);
+                self.spawn = CapSlot(spawn as u32);
                 self.set_up = true;
             }
-            FORWARD => {
-                if self.revoked || self.target == NO_CAP {
-                    return refuse(d, Error::Dead);
-                }
-                self.forwarded += 1;
-                // SAFETY: the payload belongs to this delivery.
-                let e = crate::send_buf_done(self.target, d.reply, &crate::proxy::message(d), unsafe { d.payload() });
-                // Only a failed send returns: the target is gone or full.
-                self.forwarded -= 1;
-                refuse(d, e);
-            }
-            REVOKE if d.tag == tag!("retarget") => {
+            (REVOKE, Request::Retarget { target }) => {
                 // Direction 11: a supervisor points the caretaker at the
                 // restarted service, so clients keep their capability.
                 if self.revoked {
                     return refuse(d, Error::Dead);
                 }
-                let Ok(new) = crate::keep(d.caps[0]) else {
+                let Ok(new) = crate::keep(target) else {
                     return refuse(d, Error::BadCap);
                 };
                 let _ = drop_cap(core::mem::replace(&mut self.target, new));
-                let _ = send(d.reply, NO_CAP, &Message::new(tag!("ok")));
+                let _ = crate::respond(d.reply, Response::Ok);
             }
-            REVOKE if d.tag == tag!("revoke") => {
+            (REVOKE, Request::Revoke) => {
                 if self.revoked {
                     return refuse(d, Error::Dead);
                 }
@@ -130,20 +126,32 @@ impl Caretaker {
                 let _ = drop_cap(core::mem::replace(&mut self.target, NO_CAP));
                 // The spawn actor stops us and answers the revoker's
                 // continuation with #ok once we are dead.
-                let mut m = Message::new(tag!("stop"));
-                m.caps[0] = core::mem::replace(&mut self.me, NO_CAP);
-                let e = crate::send_done(self.spawn, d.reply, &m);
-                self.me = m.caps[0];
+                let me = core::mem::replace(&mut self.me, NO_CAP);
+                let e = crate::send_done(self.spawn, d.reply, &SpawnRequest::Stop { actor: me }.encode().message);
+                self.me = me;
                 refuse(d, e);
             }
             _ => {}
         }
     }
+
+    /// Pass a message from a client on to the target, unchanged.
+    fn forward(&mut self, d: &Delivery) {
+        if self.revoked || self.target == NO_CAP {
+            return refuse(d, Error::Dead);
+        }
+        self.forwarded += 1;
+        // SAFETY: the payload belongs to this delivery.
+        let e = crate::send_buf_done(self.target, d.reply, &crate::proxy::message(d), unsafe { d.payload() });
+        // Only a failed send returns: the target is gone or full.
+        self.forwarded -= 1;
+        refuse(d, e);
+    }
 }
 
 /// Answer `d`'s continuation, if any, with `#error(e)`.
 fn refuse(d: &Delivery, e: Error) {
-    let _ = send(d.reply, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+    let _ = crate::respond(d.reply, Response::Error { code: Code::from_error(e) });
 }
 
 /// Define the handler entry of a caretaker whose [`Caretaker`] is the
@@ -182,7 +190,7 @@ pub fn take(actor: CapSlot, target: CapSlot, spawn: CapSlot) -> Result<Revocable
     let revoke = mint(actor, REVOKE, rights::SEND | rights::GRANT)?;
     // Queued before anyone else can have a capability to the caretaker,
     // so it is the first message it handles.
-    send(actor, NO_CAP, &Message::with(tag!("take"), [target.0 as u64, me.0 as u64, spawn.0 as u64]))?;
+    send(actor, NO_CAP, &Request::Take { target: target.0 as u64, me: me.0 as u64, spawn: spawn.0 as u64 }.encode().message)?;
     drop_cap(actor)?;
     Ok(Revocable { forward, revoke })
 }
@@ -199,13 +207,7 @@ pub async fn caretaker(
 ) -> Result<Revocable, Error> {
     // SAFETY: the caller gives us a Caretaker no actor uses yet.
     unsafe { state.write(Caretaker::new()) };
-    let mut m = Message::with(tag!("actor"), [entry, state as u64]);
-    m.caps[0] = domain;
-    let d = crate::exec::ask(spawn, &m)?.await;
-    if d.tag != tag!("actor") || d.kind != kind::REPLY {
-        return Err(if d.tag == tag!("error") { Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap) } else { Error::Dead });
-    }
-    let actor = crate::keep(d.caps[0])?;
+    let actor = crate::domain::Spawn(spawn).actor(domain, entry, state as u64).await?;
     take(actor, target, spawn)
 }
 
@@ -214,9 +216,7 @@ pub async fn caretaker(
 /// reach a restarted service. The caretaker owns `target` from now on.
 /// `reply` gets `#ok`, or `#error(Dead)` once revoked.
 pub fn retarget(revoker: CapSlot, target: CapSlot, reply: CapSlot) -> Result<u64, Error> {
-    let mut m = Message::new(tag!("retarget"));
-    m.caps[0] = target;
-    send(revoker, reply, &m)
+    send(revoker, reply, &Request::Retarget { target }.encode().message)
 }
 
 /// Revoke: `#revoke` through the revoke capability, with `reply` (a reply
@@ -225,5 +225,5 @@ pub fn retarget(revoker: CapSlot, target: CapSlot, reply: CapSlot) -> Result<u64
 /// `#broken` if it died some other way first. A send that fails with
 /// `Dead` means it is gone already.
 pub fn revoke(revoker: CapSlot, reply: CapSlot) -> Result<u64, Error> {
-    send(revoker, reply, &Message::new(tag!("revoke")))
+    send(revoker, reply, &Request::Revoke.encode().message)
 }

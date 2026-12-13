@@ -10,8 +10,8 @@
 //! `cargo xtask test` can check the signature on the host against the key
 //! it made at build time.
 
-use protocols::domain::{Memory, Spawn};
-use protocols::fs::Fs;
+use rt::domain::{Memory, Spawn};
+use rt::fs::Fs;
 use rt::abi::{rights, tag, Error, Message, NO_CAP};
 use rt::println;
 

@@ -38,9 +38,7 @@ leaves something out.
   supervised; their peers hold their capabilities from boot.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
-* The name server, supervisor and caretakers keep their own codecs in
-  `rt` rather than typed `messages!` tables (`stage-protocols` depends on
-  `rt`). The console driver and the telnet and SSH terminal handlers
+* The console driver and the telnet and SSH terminal handlers
   still match tags by hand. Wire format v1 cannot tell a missing file
   from a missing write right on `#remove`.
 

@@ -4,9 +4,6 @@
 
 pub use crate::{DecodeError, Outbound};
 
-#[cfg(feature = "rt")]
-pub use crate::console_client::Console;
-
 crate::messages! {
     /// Requests to a console.
     pub request enum Request<'a> {

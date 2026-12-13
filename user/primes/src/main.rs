@@ -9,7 +9,7 @@
 
 use core::fmt::{self, Write};
 
-use protocols::program::Started;
+use rt::program::Started;
 use rt::abi::Delivery;
 use rt::exec::Executor;
 

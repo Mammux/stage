@@ -1,29 +1,27 @@
 //! Typed wire protocols shared by Stage user-space services and clients
 //! (design doc, "Typed protocols").
 //!
-//! Each module holds one service's requests and responses, their codecs,
-//! and (with the `rt` feature, which pulls in the `rt` crate) a client type
-//! whose `async` methods return owned results. Without the feature the
-//! crate depends only on `abi`, so its codecs are tested on the host.
+//! Each module holds one service's requests and responses as `messages!`
+//! tables and their codecs. The crate depends only on `abi`, so the codecs
+//! are tested on the host, and `rt` builds on it: its own services (name
+//! server, caretakers, supervisor) use these tables, and the typed clients
+//! (`rt::fs::Fs`, `rt::console::Console`, `rt::program::Started`, ...) live
+//! there, next to the executor they need.
 #![no_std]
 
 #[macro_use]
 mod macros;
 
 pub mod blk;
+pub mod caretaker;
 pub mod console;
 pub mod domain;
 pub mod fs;
+pub mod grant;
+pub mod names;
 pub mod program;
+pub mod proxy;
 
-#[cfg(feature = "rt")]
-mod console_client;
-#[cfg(feature = "rt")]
-mod domain_client;
-#[cfg(feature = "rt")]
-mod fs_client;
-#[cfg(feature = "rt")]
-mod program_client;
 
 use abi::{CapSlot, Delivery, Error, Message};
 
@@ -56,14 +54,6 @@ impl<'a> Outbound<'a> {
     pub const fn new(message: Message, payload: &'a [u8]) -> Self {
         Self { message, payload }
     }
-}
-
-/// Send `message` (any protocol message, or an [`Outbound`]) through `to`
-/// with no continuation: how a service answers a request's `reply`.
-#[cfg(feature = "rt")]
-pub fn respond<'a>(to: CapSlot, message: impl Into<Outbound<'a>>) -> Result<u64, Error> {
-    let w = message.into();
-    rt::send_buf(to, abi::NO_CAP, &w.message, w.payload)
 }
 
 /// The code carried by an `#error(code)` answer: the kernel's error

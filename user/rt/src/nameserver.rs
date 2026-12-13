@@ -38,7 +38,10 @@
 //! the `#actor` answer's capability and a spawn capability slot; it
 //! returns the register and lookup capabilities.
 
-use abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use abi::{rights, CapSlot, Delivery, Error, NO_CAP, REPLY_NEW};
+use protocols::domain::{SpawnReply, SpawnRequest};
+use protocols::names::{decode_request, Request, Response};
+use protocols::Code;
 
 use crate::{drop_cap, keep, mint, send};
 
@@ -82,34 +85,33 @@ impl NameServer {
 
     /// Handle one delivery: the name server's whole behaviour.
     pub fn handle(&mut self, d: &Delivery) {
-        if d.kind == kind::REPLY && d.tag == tag!("down") {
+        if let Ok(SpawnReply::Down { .. }) = SpawnReply::decode(d, &[]) {
             if let Some(e) = self.entries.iter_mut().find(|e| e.name != 0 && e.watch == d.badge) {
                 let _ = drop_cap(e.cap);
                 *e = EMPTY;
             }
             return;
         }
-        if d.kind != kind::REQUEST {
-            return;
-        }
-        match (d.badge, d.tag) {
-            (0, t) if t == tag!("take") && !self.set_up => {
-                self.spawn = CapSlot(d.data[0] as u32);
+        // SAFETY: the payload belongs to this delivery.
+        let Ok(Some(i)) = decode_request(d, unsafe { d.payload() }) else { return };
+        match (i.badge, i.request) {
+            (0, Request::Take { spawn }) if !self.set_up => {
+                self.spawn = CapSlot(spawn as u32);
                 self.set_up = true;
             }
-            (REGISTER, t) if t == tag!("register") => {
-                let r = self.register(d);
-                answer(d, r.map(|_| Message::new(tag!("ok"))));
+            (REGISTER, Request::Register { name, actor, label }) => {
+                let r = self.register(name, actor, label);
+                answer(i.reply, r.map(|_| Response::Ok));
             }
-            (REGISTER, t) if t == tag!("unregister") => {
-                if let Some(e) = self.entries.iter_mut().find(|e| e.name != 0 && e.name == d.data[0]) {
+            (REGISTER, Request::Unregister { name }) => {
+                if let Some(e) = self.entries.iter_mut().find(|e| e.name != 0 && e.name == name) {
                     let _ = drop_cap(e.cap);
                     *e = EMPTY;
                 }
-                answer(d, Ok(Message::new(tag!("ok"))));
+                answer(i.reply, Ok(Response::Ok));
             }
-            (REGISTER | LOOKUP, t) if t == tag!("lookup") => self.lookup(d),
-            (REGISTER | LOOKUP, t) if t == tag!("list") => {
+            (REGISTER | LOOKUP, Request::Lookup { name, wait }) => self.lookup(name, wait != 0, i.reply),
+            (REGISTER | LOOKUP, Request::List) => {
                 let mut out = [0u8; ENTRIES * (LABEL + 1)];
                 let mut n = 0;
                 let mut count = 0;
@@ -119,19 +121,18 @@ impl NameServer {
                     n += e.len + 1;
                     count += 1;
                 }
-                let _ = crate::send_buf(d.reply, NO_CAP, &Message::with(tag!("names"), [count]), &out[..n]);
+                answer(i.reply, Ok(Response::Names { count, labels: &out[..n] }));
             }
-            (LOOKUP, t) if t == tag!("register") || t == tag!("unregister") => answer(d, Err(Error::BadCap)),
+            (LOOKUP, Request::Register { .. } | Request::Unregister { .. }) => answer(i.reply, Err(Error::BadCap)),
             _ => {}
         }
     }
 
-    fn register(&mut self, d: &Delivery) -> Result<(), Error> {
-        let name = d.data[0];
+    fn register(&mut self, name: u64, actor: CapSlot, label: &[u8]) -> Result<(), Error> {
         if name == 0 {
             return Err(Error::BadCap);
         }
-        let cap = keep(d.caps[0])?;
+        let cap = keep(actor)?;
         // It must be an actor capability with GRANT: we hand out copies.
         let Ok(watched) = mint(cap, 0, rights::SEND) else {
             let _ = drop_cap(cap);
@@ -151,11 +152,7 @@ impl NameServer {
                 }
             },
         };
-        let mut m = Message::new(tag!("monitor"));
-        m.caps[0] = watched;
-        let watch = send(self.spawn, REPLY_NEW, &m).unwrap_or(0);
-        // SAFETY: the payload belongs to this delivery.
-        let label = unsafe { d.payload() };
+        let watch = send(self.spawn, REPLY_NEW, &SpawnRequest::Monitor { actor: watched }.encode().message).unwrap_or(0);
         let len = label.len().min(LABEL);
         let mut e = Entry { name, cap, watch, label: [0; LABEL], len };
         e.label[..len].copy_from_slice(&label[..len]);
@@ -169,38 +166,35 @@ impl NameServer {
         Ok(())
     }
 
-    fn lookup(&mut self, d: &Delivery) {
-        let (name, wait) = (d.data[0], d.data[1] != 0);
+    fn lookup(&mut self, name: u64, wait: bool, reply: CapSlot) {
         self.lookups += 1;
         if let Some(e) = self.entries.iter().find(|e| e.name != 0 && e.name == name) {
-            return found(e.cap, name, d.reply);
+            return found(e.cap, name, reply);
         }
         if !wait {
-            let _ = send(d.reply, NO_CAP, &Message::with(tag!("none"), [name]));
-            return;
+            return answer(reply, Ok(Response::None { name }));
         }
         match self.waiters.iter().position(|w| w.0 == 0) {
-            Some(i) => match keep(d.reply) {
-                Ok(k) => self.waiters[i] = (name, k),
-                Err(_) => {}
-            },
-            None => answer(d, Err(Error::Full)),
+            Some(i) => {
+                if let Ok(k) = keep(reply) {
+                    self.waiters[i] = (name, k);
+                }
+            }
+            None => answer(reply, Err(Error::Full)),
         }
     }
 }
 
 /// Answer `reply` with `#found(name)` and a SEND-only copy of `cap`.
 fn found(cap: CapSlot, name: u64, reply: CapSlot) {
-    let mut m = Message::with(tag!("found"), [name]);
-    m.caps[0] = mint(cap, 0, rights::SEND).unwrap_or(NO_CAP);
-    if send(reply, NO_CAP, &m).is_err() && m.caps[0] != NO_CAP {
-        let _ = drop_cap(m.caps[0]);
+    let actor = mint(cap, 0, rights::SEND).unwrap_or(NO_CAP);
+    if crate::respond(reply, Response::Found { name, actor }).is_err() && actor != NO_CAP {
+        let _ = drop_cap(actor);
     }
 }
 
-fn answer(d: &Delivery, r: Result<Message, Error>) {
-    let m = r.unwrap_or_else(|e| Message::with(tag!("error"), [e.code() as u64]));
-    let _ = send(d.reply, NO_CAP, &m);
+fn answer(reply: CapSlot, r: Result<Response, Error>) {
+    let _ = crate::respond(reply, r.unwrap_or_else(|e| Response::Error { code: Code::from_error(e) }));
 }
 
 /// Define the handler entry of a name server whose [`NameServer`] is the
@@ -245,7 +239,7 @@ pub fn take(actor: CapSlot, spawn: CapSlot) -> Result<Names, Error> {
     let register = mint(actor, REGISTER, rights::SEND | rights::GRANT)?;
     let lookup = mint(actor, LOOKUP, rights::SEND | rights::GRANT)?;
     // Queued before anyone else holds a capability to the server.
-    send(actor, NO_CAP, &Message::with(tag!("take"), [spawn.0 as u64]))?;
+    send(actor, NO_CAP, &Request::Take { spawn: spawn.0 as u64 }.encode().message)?;
     drop_cap(actor)?;
     Ok(Names { register, lookup })
 }
@@ -256,38 +250,32 @@ pub fn take(actor: CapSlot, spawn: CapSlot) -> Result<Names, Error> {
 pub async fn start(spawn: CapSlot, domain: CapSlot, entry: u64, state: *mut NameServer) -> Result<Names, Error> {
     // SAFETY: the caller gives us a NameServer no actor uses yet.
     unsafe { state.write(NameServer::new()) };
-    let mut m = Message::with(tag!("actor"), [entry, state as u64]);
-    m.caps[0] = domain;
-    let d = crate::exec::ask(spawn, &m)?.await;
-    if d.tag != tag!("actor") || d.kind != kind::REPLY {
-        return Err(Error::Dead);
-    }
-    take(keep(d.caps[0])?, spawn)
+    let actor = crate::domain::Spawn(spawn).actor(domain, entry, state as u64).await?;
+    take(actor, spawn)
 }
 
 /// `#register(name)`: publish `cap` (an actor capability with GRANT; it
 /// is copied) under `label`'s name, through a register capability. `reply`
 /// gets `#ok` or `#error`.
 pub fn register(names: CapSlot, label: &str, cap: CapSlot, reply: CapSlot) -> Result<u64, Error> {
-    let mut m = Message::with(tag!("register"), [abi::tag_of(label)]);
-    m.caps[0] = cap;
-    crate::send_buf(names, reply, &m, label.as_bytes())
+    let w = Request::Register { name: abi::tag_of(label), actor: cap, label: label.as_bytes() }.encode();
+    crate::send_buf(names, reply, &w.message, w.payload)
 }
 
 /// `#unregister(name)` through a register capability.
 pub fn unregister(names: CapSlot, label: &str) -> Result<u64, Error> {
-    send(names, NO_CAP, &Message::with(tag!("unregister"), [abi::tag_of(label)]))
+    send(names, NO_CAP, &Request::Unregister { name: abi::tag_of(label) }.encode().message)
 }
 
 /// Look `name` up (an [`exec`](crate::exec) task): the capability, kept
 /// in a slot of this domain, or `Err(BadCap)` if nothing is registered
 /// under it. With `wait`, a missing name waits for its registration.
 pub async fn lookup(names: CapSlot, name: u64, wait: bool) -> Result<CapSlot, Error> {
-    let d = crate::exec::ask(names, &Message::with(tag!("lookup"), [name, wait as u64]))?.await;
-    match d.tag {
-        t if t == tag!("found") && d.kind == kind::REPLY => keep(d.caps[0]),
-        t if t == tag!("error") && d.kind == kind::REPLY => Err(Error::from_code(d.data[0] as i64).unwrap_or(Error::BadCap)),
-        t if t == tag!("none") && d.kind == kind::REPLY => Err(Error::BadCap),
+    let d = crate::exec::ask(names, &Request::Lookup { name, wait: wait as u64 }.encode().message)?.await;
+    match Response::decode(&d, &[]) {
+        Ok(Response::Found { actor, .. }) => keep(actor),
+        Ok(Response::Error { code }) => Err(Error::from_code(code.code() as i64).unwrap_or(Error::BadCap)),
+        Ok(Response::None { .. }) => Err(Error::BadCap),
         _ => Err(Error::Dead),
     }
 }

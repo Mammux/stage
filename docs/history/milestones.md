@@ -43,7 +43,8 @@ build log next to this file if the work had steps worth recording).
 | Typed | Typed file-system protocol codecs (by Copilot) | #18, #24 | 2026-12-12 |
 | Typed | Typed protocols: `messages!`, async clients, `rt::exec::call` (seven steps) | #25 | 2026-12-12 |
 | Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
-| Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | |
+| Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | 2026-12-13 |
+| Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | |
 
 ## Decisions worth remembering
 
@@ -64,5 +65,9 @@ build log next to this file if the work had steps worth recording).
   SSH design: the connection actor keeps its caretaker to the key keeper
   until the session ends, because rekeying needs a new signature.
 * **Typed protocols keep wire format v1.** Typed and raw clients
-  interoperate; the name server, supervisor and caretakers keep their own
-  codecs in `rt`, because `stage-protocols` depends on `rt`.
+  interoperate.
+* **Tables below `rt`, clients in `rt`** (2026-12-13, Magnus's choice).
+  Cargo refuses a cycle even through an optional feature, so
+  `stage-protocols` holds only the tables (depends on `abi`), `rt` depends
+  on it for its own services, and the async clients moved into `rt`
+  (`rt::fs`, `rt::console`, `rt::program`, `rt::domain`).
