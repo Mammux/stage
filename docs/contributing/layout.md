@@ -83,6 +83,7 @@ input/        virtio-input driver (keyboard or tablet), events with credit
 compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
 term/         a terminal window running a shell
+plugin/       a plugin an app embeds in its window (GUI step 5)
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

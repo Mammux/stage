@@ -20,7 +20,7 @@ pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 4] = ["demo=gpu", "demo=windows", "demo=input", "demo=term"];
+const DEMOS: [&str; 7] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed"];
 
 /// Whether a boot with these arguments needs the GUI devices, and whether
 /// it shows them in a window.

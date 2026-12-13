@@ -34,6 +34,9 @@ runs every demo that needs no typing or network in one boot.
 | `gpu` | the virtio-gpu driver shows a test pattern; the host checks it in a screendump |
 | `input` | the keyboard and tablet drivers: the host clicks, types and drags a window through QMP |
 | `term` | a terminal window running a shell; the host types commands through QMP and reads the screen |
+| `embed` | an app embeds a plugin from another domain; the plugin dies and a placeholder takes its place |
+| `winrestart` | the compositor faults; its supervisor restarts it and the apps open their windows again |
+| `winrevoke` | the root actor revokes one app's display; its windows close and it can open no more |
 | `windows` | the compositor: two apps' windows, stacking, focus, labels, and a window that closes when its app's domain dies |
 | `link` | two instances linked by bridges; the test boots both and freezes one (`cargo xtask test` only) |
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
@@ -76,6 +79,9 @@ treat single figures as rough.
 | gpu, the virtio-gpu driver and a test pattern drawn by the root actor | the screendump is 1024 × 768 and the four quadrants and the centre have the colours drawn | same |
 | windows, two apps open overlapping 320 × 200 windows on the compositor | 10 of 10 checks in the guest: each surface shows, the second is on top with the focused title bar, both labels drawn, border and desktop; killing the second app's domain closes its window and shows the first beneath; the host's screendump agrees | same |
 | input, one app's window; the host clicks in it, types `hi` and Enter, and drags it 200 pixels by its title bar | the app reports the click at 100,100 and the typed line; the screendump shows the window moved, focused, with the mark and the text, and the desktop where it was | same |
+| embed, an app with a plugin in a 160 × 100 rectangle; the plugin's domain is killed | 6 of 6 checks: the plugin's pixels fill exactly its rectangle; after the kill a placeholder does, the rest of the window is untouched and stays open | same |
+| winrestart, two apps; the compositor faults | 8 of 8 checks: restarted once, both windows back (in either order) with their labels, both input drivers wired, a display can still be revoked | same |
+| winrevoke, two apps; the root actor revokes the second one's display | 7 of 7 checks: the window goes, the app still answers but cannot open another, the compositor refuses the label, the first app keeps its window and the focus | same |
 | term, a terminal window and its shell; the host types `ls`, `run hello` and `exit` | the host reads `file(s)`, `exited with code 0` and `[shell exited]` off the screen; the root actor's 6 checks of the grid pass | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 

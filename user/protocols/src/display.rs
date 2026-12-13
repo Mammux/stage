@@ -41,6 +41,10 @@ crate::messages! {
         Title("title") { payload text },
         /// To a window: `n` more events may be sent.
         Ack("ack") { word n @ 0 },
+        /// To a window: never answered while the window is open. When it
+        /// closes for any reason (its label revoked, the compositor gone),
+        /// the continuation is dropped and the app hears `#broken`.
+        Watch("watch") {},
     }
 }
 
@@ -71,6 +75,20 @@ crate::messages! {
     }
 }
 
+crate::messages! {
+    /// Embedding (step 5): an app shows a plugin, running in another
+    /// domain, in a rectangle of its window.
+    pub request enum Embed {
+        /// App to plugin: draw into `buffer` (writable), `width` ×
+        /// `height` pixels with rows `stride` bytes apart, and tell `host`
+        /// what changed.
+        Start("plugin") { word width @ 0, word height @ 1, word stride @ 2, cap buffer @ 0, cap host @ 1 },
+        /// Plugin to app: `x, y, w, h` of the buffer changed. Answered
+        /// with `#ok` once the app's window shows it.
+        Damage("damage") { word x @ 0, word y @ 1, word w @ 2, word h @ 3 },
+    }
+}
+
 /// A decoded display or window request.
 pub type Incoming<'a> = crate::Incoming<Request<'a>>;
 
@@ -97,6 +115,10 @@ mod tests {
         assert_eq!(decode_request(page.delivery(), page.payload()).unwrap().unwrap().request, Request::Title { text: b"clock" });
         let page = delivery(tag!("pointer"), kind::REQUEST, [(-3i64) as u64, 7, 1, 0, 0], &[]);
         assert_eq!(Event::decode(page.delivery(), &[]), Ok(Some(Event::Pointer { x: (-3i64) as u64, y: 7, buttons: 1 })));
+        let e = Embed::Start { width: 160, height: 100, stride: 640, buffer: CapSlot(2), host: CapSlot(3) }.encode().message;
+        assert_eq!((e.tag, e.data[..3] == [160, 100, 640], e.caps), (tag!("plugin"), true, [CapSlot(2), CapSlot(3)]));
+        let page = delivery(tag!("damage"), kind::REQUEST, [1, 2, 3, 4, 0], &[]);
+        assert_eq!(Embed::decode(page.delivery(), &[]), Ok(Some(Embed::Damage { x: 1, y: 2, w: 3, h: 4 })));
         let r = Response::Window { id: 3, x: 40, y: 60, window: CapSlot(9) }.encode().message;
         assert_eq!((r.data[0], r.data[1], r.data[2], r.caps[0]), (3, 40, 60, CapSlot(9)));
     }

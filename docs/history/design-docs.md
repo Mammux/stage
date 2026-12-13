@@ -15,7 +15,7 @@ difference is either a bug or a recorded decision (see
 | [Stage SSH server design](https://claude.ai/artifact/2G3Y8Dxm51jRkCoT5KRPqZ) | Telnet and SSH, session shells, profiles | Built in PR 19 ([log](ssh-steps.md)) |
 | [Typed protocols plan](https://claude.ai/artifact/KiZgtf7iqrgsLEqTmf54JR) | `messages!` tables, typed clients, `rt::exec::call` | Built in PRs 25 and 26 |
 | [Stage networked messages: bridges and proxies](https://claude.ai/artifact/VQh5aNm8KZtYBGJ9aSdtsk) | Messages between instances: a bridge per TCP link, proxies, registry, credit | Recommended option chosen 2026-12-13; built in PR 29 |
-| [Stage GUI: compositor, surfaces and windows](https://claude.ai/artifact/5yxmaeiPtk5ozoA2EKFcPC) | virtio-gpu and input drivers, compositor, windows as capabilities, `rt::gfx` | Adopted 2026-12-13; steps 1 to 4 in progress |
+| [Stage GUI: compositor, surfaces and windows](https://claude.ai/artifact/5yxmaeiPtk5ozoA2EKFcPC) | virtio-gpu and input drivers, compositor, windows as capabilities, `rt::gfx` | Adopted 2026-12-13; steps 1 to 4 built in PR 30, step 5 in PR 31 |
 
 The links open for people the documents are shared with. Everything a
 contributor needs to work on the code is in this repository.

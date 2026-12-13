@@ -61,6 +61,9 @@ leaves something out.
 * An app without event credit loses key events (they are counted).
 * The terminal knows no escape sequences (they are skipped) and has no
   scrollback.
+* After a compositor restart, windows reopen where the new compositor
+  places them, not where they were, and the focus starts empty.
+* An embedded plugin gets no input events, and an app embeds at most one.
 
 ## Network
 

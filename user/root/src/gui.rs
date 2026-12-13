@@ -46,7 +46,10 @@ use rt::gfx::{rgb, Canvas, Rect};
 use rt::gpu::{Gpu, Mode};
 use rt::println;
 
-use crate::boot::{b, call, grant, load_program, load_program_on, load_under, only, DMA, MEMORY, SPAWN};
+use rt::caretaker::Caretaker;
+use rt::supervisor::{Child, Event, Supervisor};
+
+use crate::boot::{b, call, grant, load_program, load_program_on, load_under, only, DMA, MEMORY, ROOT_DOMAIN, SPAWN, TIMER};
 
 const REPORT: CapSlot = CapSlot(1);
 /// Where the GPU driver sees its registers.
@@ -91,23 +94,100 @@ pub async fn start() -> Result<(), Error> {
     Ok(())
 }
 
-/// The compositor, in a domain whose actors stay on hart 0.
-async fn start_compositor(gpu: CapSlot) -> Result<(), Error> {
-    let home = (b().harts > 1).then_some(0);
-    let (dom, comp) = load_program_on("compositor", 0, 0, home).await?;
-    grant(comp, tag!("start"), 0, [only(gpu, rights::SEND), only(SPAWN, rights::SEND)])?;
-    grant(comp, tag!("grant"), 0, [only(dom, rights::SPAWN | rights::GRANT), only(comp, rights::SEND)])?;
-    call(comp, &Message::new(tag!("init"))).await?;
-    let _ = rt::drop_cap(dom);
-    unsafe { COMP = comp };
+/// The compositor's supervisor (step 5): at most three restarts in ten
+/// seconds.
+static mut GUISUP: Supervisor<1> = Supervisor::new(["compositor"]);
+const COMPOSITOR: usize = 0;
+
+fn guisup() -> &'static mut Supervisor<1> {
+    unsafe { &mut *core::ptr::addr_of_mut!(GUISUP) }
+}
+
+/// The compositor, under its supervisor, then the input drivers.
+async fn start_compositor(_gpu: CapSlot) -> Result<(), Error> {
+    guisup().configure(SPAWN, NO_CAP, 3, 10 * b().timebase);
+    rt::supervisor::start(guisup, COMPOSITOR, start_comp_child).await?;
     for k in 0..b().inputs as u32 {
-        start_input(comp, k).await?;
+        start_input(unsafe { COMP }, k).await?;
     }
     Ok(())
 }
 
+/// Start a compositor, in a domain whose actors stay on hart 0, and
+/// connect what the last one had (step 5): the labels by name, the input
+/// drivers, and every display caretaker, which is pointed at the new
+/// compositor with its label's badge. Apps whose windows closed with the
+/// old one open them again through their unchanged display capability.
+async fn start_comp_child(_: usize) -> Result<Child, Error> {
+    let home = (b().harts > 1).then_some(0);
+    let (dom, comp) = load_program_on("compositor", 0, 0, home).await?;
+    let gpu = unsafe { GPU };
+    grant(comp, tag!("start"), 0, [only(gpu, rights::SEND), only(SPAWN, rights::SEND)])?;
+    grant(comp, tag!("grant"), 0, [only(dom, rights::SPAWN | rights::GRANT), only(comp, rights::SEND)])?;
+    call(comp, &Message::new(tag!("init"))).await?;
+    let old = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(COMP) }, only(comp, rights::SEND | rights::GRANT));
+    if old != NO_CAP {
+        let _ = rt::drop_cap(old);
+    }
+    let comp_send = unsafe { COMP };
+    for id in 1..=unsafe { LABELS } as usize {
+        let l = labels()[id];
+        rt::send_buf(comp_send, NO_CAP, &Message::with(tag!("label"), [id as u64]), &l.name[..l.len])?;
+        if l.revoke != NO_CAP {
+            rt::caretaker::retarget(l.revoke, rt::mint(comp_send, 1 << 63 | id as u64, rights::SEND)?, NO_CAP)?;
+        } else {
+            // A revoked label stays revoked.
+            rt::send(comp_send, NO_CAP, &Message::with(tag!("revoke"), [id as u64]))?;
+        }
+    }
+    for k in 0..INPUTS_MAX {
+        let input = unsafe { INPUT_DRV[k] };
+        if input != NO_CAP {
+            wire_input(comp_send, input, k as u32)?;
+        }
+    }
+    Ok(Child { actor: comp, domain: dom, publish: NO_CAP })
+}
+
+/// The compositor went down: restart it. True if the delivery was the
+/// compositor supervisor's.
+pub fn handle_sup(d: &rt::abi::Delivery) -> bool {
+    match guisup().handle(d) {
+        Event::Restart(_, why) => {
+            println!("root: the compositor went down ({}), restarting it", rt::abi::down::name(why));
+            let task = async {
+                match rt::supervisor::start(guisup, COMPOSITOR, start_comp_child).await {
+                    Ok(()) => println!("root: compositor is back (restart {})", guisup().restarts(COMPOSITOR)),
+                    Err(e) => println!("root: the compositor could not be restarted: {:?}", e),
+                }
+            };
+            if crate::boot::exec().spawn(task).is_err() {
+                println!("root: no room to restart the compositor");
+            }
+            true
+        }
+        Event::GaveUp(_, why) => {
+            println!("root: the compositor went down ({}) too often: giving up on it", rt::abi::down::name(why));
+            true
+        }
+        Event::None => false,
+    }
+}
+
+/// The input drivers (SEND and GRANT, to mint from), to wire them to a
+/// restarted compositor.
+const INPUTS_MAX: usize = 2;
+static mut INPUT_DRV: [CapSlot; INPUTS_MAX] = [NO_CAP; INPUTS_MAX];
+
+/// Wire input driver `k` to the compositor both ways: events one way,
+/// credit the other. A new `#sink` gives the driver full credit again.
+fn wire_input(comp: CapSlot, input: CapSlot, k: u32) -> Result<(), Error> {
+    grant(comp, tag!("input"), k as u64, [only(input, rights::SEND), NO_CAP])?;
+    grant(input, tag!("sink"), 0, [rt::mint(comp, INPUT_BADGE | k as u64, rights::SEND)?, NO_CAP])
+}
+
 /// Input driver `k` (keyboard or tablet) in a domain of its own, wired to
-/// the compositor both ways: events one way, credit the other.
+/// the compositor.
 async fn start_input(comp: CapSlot, k: u32) -> Result<(), Error> {
     let (dom, input) = load_program("input").await?;
     let mmio = Memory(MEMORY).map_mmio(dom, INPUT_VA, input_slots(k).0).await?;
@@ -115,26 +195,90 @@ async fn start_input(comp: CapSlot, k: u32) -> Result<(), Error> {
     grant(input, tag!("start"), INPUT_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
     grant(input, tag!("grant"), 0, [only(DMA, rights::GRANT), only(input_slots(k).1, rights::SEND)])?;
     call(input, &Message::new(tag!("init"))).await?;
-    grant(comp, tag!("input"), k as u64, [only(input, rights::SEND), NO_CAP])?;
-    grant(input, tag!("sink"), 0, [rt::mint(comp, INPUT_BADGE | k as u64, rights::SEND)?, NO_CAP])?;
+    wire_input(comp, input, k)?;
+    unsafe { INPUT_DRV[k as usize] = only(input, rights::SEND | rights::GRANT) };
     let _ = (rt::drop_cap(dom), rt::drop_cap(input));
     Ok(())
 }
 
+/// Labels the compositor can show (its `MAX_LABELS`), and how long a
+/// label's name may be.
+const MAX_LABELS: usize = 16;
+const NAME_MAX: usize = 24;
+
+/// What the root actor remembers of a label (step 5): its name, to
+/// register it again with a restarted compositor, and the revoke
+/// capability of the caretaker in front of the display capability it
+/// handed out.
+#[derive(Clone, Copy)]
+struct Label {
+    name: [u8; NAME_MAX],
+    len: usize,
+    revoke: CapSlot,
+}
+
+static mut LABEL_TAB: [Label; MAX_LABELS] = [Label { name: [0; NAME_MAX], len: 0, revoke: NO_CAP }; MAX_LABELS];
+static mut DISPLAY_CARE: [Caretaker; MAX_LABELS] = [const { Caretaker::new() }; MAX_LABELS];
+rt::caretaker_entry!(display_caretaker_main);
+
+fn labels() -> &'static mut [Label; MAX_LABELS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(LABEL_TAB) }
+}
+
 /// A display capability for a program the root actor starts: SEND only,
-/// badged with a new label that the compositor shows as `name` on every
-/// window opened through it.
-pub fn display_for(name: &str) -> Result<CapSlot, Error> {
+/// to a caretaker in front of the compositor, badged with a new label
+/// that the compositor shows as `name` on every window opened through it.
+/// The root actor keeps the caretaker's revoke capability: it can take
+/// the display away (`revoke_display`) and point it at a restarted
+/// compositor. Returns the capability and the label.
+pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
     let comp = unsafe { COMP };
     if comp == NO_CAP {
         return Err(Error::Dead);
     }
     let id = unsafe {
+        if LABELS as usize + 1 >= MAX_LABELS {
+            return Err(Error::Full);
+        }
         LABELS += 1;
         LABELS
     };
+    let l = &mut labels()[id as usize];
+    l.len = name.len().min(NAME_MAX);
+    l.name[..l.len].copy_from_slice(&name.as_bytes()[..l.len]);
     rt::send_buf(comp, NO_CAP, &Message::with(tag!("label"), [id]), name.as_bytes())?;
-    rt::mint(comp, 1 << 63 | id, rights::SEND)
+    let target = rt::mint(comp, 1 << 63 | id, rights::SEND)?;
+    let state = unsafe { core::ptr::addr_of_mut!(DISPLAY_CARE[id as usize]) };
+    let r = rt::caretaker::caretaker(SPAWN, ROOT_DOMAIN, display_caretaker_main as *const () as u64, state, target).await?;
+    labels()[id as usize].revoke = r.revoke;
+    Ok((r.forward, id))
+}
+
+/// Take label `id`'s display away (step 5): revoke the caretaker in
+/// front of it, so its holder can open no more windows, then have the
+/// compositor close every window opened through it and refuse the label
+/// from now on. The app keeps running.
+pub async fn revoke_display(id: u64) -> Result<(), Error> {
+    let l = &mut labels()[id as usize];
+    let revoke = core::mem::replace(&mut l.revoke, NO_CAP);
+    if revoke == NO_CAP {
+        return Err(Error::Dead);
+    }
+    let r = rt::exec::ask(revoke, &rt::protocols::caretaker::Request::Revoke.encode().message)?.await;
+    let _ = rt::drop_cap(revoke);
+    if r.tag != tag!("ok") {
+        return Err(Error::Dead);
+    }
+    call(unsafe { COMP }, &Message::with(tag!("revoke"), [id])).await?;
+    Ok(())
+}
+
+/// Give a program the root actor started the timer, so it can retry
+/// opening its window while the compositor restarts.
+fn give_timer(app: CapSlot) -> Result<u64, Error> {
+    let mut m = Message::with(tag!("timer"), [b().timebase]);
+    m.caps[0] = only(TIMER, rights::SEND);
+    rt::send(app, NO_CAP, &m)
 }
 
 /// The GUI test the boot asked for.
@@ -148,6 +292,12 @@ pub async fn test() {
         input_test().await
     } else if t & boot::TERM_TEST != 0 {
         term_test().await
+    } else if t & boot::WINREVOKE_TEST != 0 {
+        winrevoke_test().await
+    } else if t & boot::WINRESTART_TEST != 0 {
+        winrestart_test().await
+    } else if t & boot::EMBED_TEST != 0 {
+        embed_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -190,6 +340,9 @@ async fn gpu_test() -> Result<(), &'static str> {
 /// A `winapp` the root actor started, and its window.
 struct App {
     domain: CapSlot,
+    /// The app (SEND), and its display's label.
+    actor: CapSlot,
+    label: u64,
     x: i32,
     y: i32,
 }
@@ -198,13 +351,16 @@ struct App {
 /// returns once its first frame is on screen.
 async fn start_app(name: &str, colour: u32, w: u32, h: u32) -> Result<App, &'static str> {
     let (dom, app) = load_program("winapp").await.map_err(|_| "load winapp")?;
+    let (display, label) = display_for(name).await.map_err(|_| "display capability")?;
     let mut m = Message::with(tag!("start"), [colour as u64, w as u64, h as u64]);
-    m.caps = [display_for(name).map_err(|_| "display capability")?, only(MEMORY, rights::SEND)];
+    m.caps = [display, only(MEMORY, rights::SEND)];
     rt::send(app, NO_CAP, &m).map_err(|_| "start winapp")?;
     grant(app, tag!("grant"), 0, [only(dom, rights::MAP | rights::GRANT), only(app, rights::SEND | rights::GRANT)]).map_err(|_| "grant")?;
+    give_timer(app).map_err(|_| "timer")?;
     let r = call(app, &Message::new(tag!("open"))).await.map_err(|_| "winapp could not open its window")?;
+    let actor = only(app, rights::SEND);
     let _ = rt::drop_cap(app);
-    Ok(App { domain: dom, x: r.data[1] as i32, y: r.data[2] as i32 })
+    Ok(App { domain: dom, actor, label, x: r.data[1] as i32, y: r.data[2] as i32 })
 }
 
 /// The root actor's own view of the framebuffer.
@@ -311,9 +467,10 @@ const TERM_BYE: u64 = 1 << 63 | 2;
 async fn start_terminal() -> Result<Terminal, &'static str> {
     let (dom, term) = load_program("term").await.map_err(|_| "load term")?;
     let mut m = Message::new(tag!("start"));
-    m.caps = [display_for("terminal").map_err(|_| "display capability")?, only(MEMORY, rights::SEND)];
+    m.caps = [display_for("terminal").await.map_err(|_| "display capability")?.0, only(MEMORY, rights::SEND)];
     rt::send(term, NO_CAP, &m).map_err(|_| "start term")?;
     grant(term, tag!("grant"), 0, [only(dom, rights::MAP | rights::GRANT), only(term, rights::SEND | rights::GRANT)]).map_err(|_| "grant")?;
+    give_timer(term).map_err(|_| "timer")?;
     let r = call(term, &Message::new(tag!("open"))).await.map_err(|_| "term could not open its window")?;
     let (x, y) = (r.data[1] as i32, r.data[2] as i32);
     // The shell's domain is a child of the terminal's.
@@ -383,4 +540,160 @@ async fn term_test() -> Result<(), &'static str> {
     crate::sessions::sleep_ms(2000).await;
     let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"echo console shell still answers\rexit\r");
     Ok(())
+}
+
+/// A tally of checks, printed as they run under `name`.
+struct Checks {
+    name: &'static str,
+    ok: u32,
+    failed: u32,
+}
+
+impl Checks {
+    fn new(name: &'static str) -> Checks {
+        Checks { name, ok: 0, failed: 0 }
+    }
+
+    fn check(&mut self, good: bool, what: &str) {
+        if good {
+            self.ok += 1;
+        } else {
+            self.failed += 1;
+        }
+        println!("{}: {} {}", self.name, if good { "ok  " } else { "FAIL" }, what);
+    }
+
+    /// Print the result; then, if all passed, end the boot through the
+    /// console shell (which nobody else touched).
+    fn finish(&self) -> Result<(), &'static str> {
+        if self.failed > 0 {
+            println!("{}: {} of {} checks failed", self.name, self.failed, self.ok + self.failed);
+            return Err("checks failed");
+        }
+        println!("{}: all {} checks passed", self.name, self.ok);
+        let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"exit\r");
+        Ok(())
+    }
+}
+
+/// `demo=winrevoke` (step 5): two apps; the root actor revokes the
+/// second one's display.
+async fn winrevoke_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let a = start_app("app A", COLOUR_A, 320, 200).await?;
+    let bb = start_app("app B", COLOUR_B, 320, 200).await?;
+    let (m, fb) = screen().await?;
+    let mut c = Checks::new("winrevoke");
+    c.check(fb.get(bb.x + 10, bb.y + 50) == COLOUR_B, "app B's window is on top before the revocation");
+    c.check(revoke_display(bb.label).await.is_ok(), "the root actor revokes app B's display (caretaker, then label)");
+    let gone = until(3000, || fb.get(bb.x + 10, bb.y + 50) == COLOUR_A).await;
+    c.check(gone, "app B's window is gone and app A shows beneath");
+    let stats = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map_err(|_| "#stats")?;
+    c.check(stats.data[1] == 1, "the compositor has one window left");
+    // B is still running: it answers, but can open no window.
+    let again = rt::exec::call(bb.actor, &Message::new(tag!("open"))).await;
+    c.check(matches!(again, Err(rt::exec::CallError::Refused(_))), "app B still answers, but cannot open a new window");
+    // Not even with a capability minted straight to the compositor.
+    let direct = rt::mint(unsafe { COMP }, 1 << 63 | bb.label, rights::SEND).map_err(|_| "mint")?;
+    let r = rt::exec::call(direct, &rt::display::Request::Window { width: 8, height: 8, stride: 32, frames: 1, surface: NO_CAP, events: NO_CAP }.encode().message).await;
+    let _ = rt::drop_cap(direct);
+    c.check(matches!(r, Err(rt::exec::CallError::Refused(e)) if e == Error::Dead.code() as i64), "the compositor refuses the revoked label itself");
+    c.check(fb.get(a.x + 10, a.y + 50) == COLOUR_A && fb.get(a.x + 30, a.y - TITLE_H + 1) == theme::FRAME_FOCUSED, "app A keeps its window and gets the focus");
+    let _ = rt::drop_cap(m.framebuffer);
+    c.finish()
+}
+
+/// Pixels of colour `c` on the screen, sampled every fourth pixel both
+/// ways.
+fn sampled(fb: &Canvas, c: u32) -> usize {
+    let mut n = 0;
+    for y in (0..fb.height).step_by(4) {
+        for x in (0..fb.width).step_by(4) {
+            n += (fb.get(x, y) == c) as usize;
+        }
+    }
+    n
+}
+
+/// `demo=winrestart` (step 5): two apps; the compositor faults; its
+/// supervisor starts a new one, and the apps open their windows again.
+async fn winrestart_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let a = start_app("app A", COLOUR_A, 320, 200).await?;
+    let bb = start_app("app B", COLOUR_B, 320, 200).await?;
+    let (m, fb) = screen().await?;
+    let mut c = Checks::new("winrestart");
+    // A 320 x 200 window is 4,000 samples, and the one on top covers
+    // most of the other (about 900 samples of it show). The apps may
+    // reopen in either order.
+    let shown = |fb: &Canvas| {
+        let (a, b) = (sampled(fb, COLOUR_A), sampled(fb, COLOUR_B));
+        a > 600 && b > 600 && a + b > 4500
+    };
+    c.check(shown(&fb), "both windows are on screen");
+    // The compositor faults (as a bug in it would make it).
+    let _ = rt::send(unsafe { COMP }, NO_CAP, &Message::new(tag!("crash")));
+    let back = until(5000, || guisup().restarts(COMPOSITOR) == 1 && guisup().actor(COMPOSITOR) != NO_CAP).await;
+    c.check(back, "the supervisor restarts the compositor");
+    let (mut open, mut inputs) = (0, 0);
+    for _ in 0..100 {
+        (open, inputs) = match call(unsafe { COMP }, &Message::new(tag!("stats"))).await {
+            Ok(s) => (s.data[1], s.data[4]),
+            Err(_) => (0, 0),
+        };
+        if open == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(50).await;
+    }
+    c.check(open == 2, "both apps open their windows again on the new compositor");
+    c.check(inputs == b().inputs, "the input drivers are wired to the new compositor");
+    c.check(until(3000, || shown(&fb)).await, "both windows are back on screen, drawn from the apps' own surfaces");
+    c.check(sampled(&fb, theme::LABEL_TEXT) > 10, "their title bars show the labels the root actor registered again");
+    // The revoke capability still works on the new compositor.
+    c.check(revoke_display(bb.label).await.is_ok(), "app B's display can still be revoked");
+    let one = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0);
+    c.check(one == 1 && until(3000, || sampled(&fb, COLOUR_B) == 0).await, "revoking it closes app B's window on the new compositor");
+    let _ = (rt::drop_cap(m.framebuffer), a.domain);
+    c.finish()
+}
+
+/// `plugin`'s colour and `winapp`'s placeholder for a plugin that went.
+const PLUGIN_GREEN: u32 = rgb(60, 200, 90);
+const PLACEHOLDER: u32 = rgb(96, 96, 96);
+
+/// `demo=embed` (step 5): an app embeds a plugin from another domain;
+/// the plugin's domain is killed.
+async fn embed_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let host = start_app("host", COLOUR_A, 320, 200).await?;
+    let (pdom, plugin) = load_program("plugin").await.map_err(|_| "load plugin")?;
+    let (r, actor) = (Rect::new(40, 60, 160, 100), host.actor);
+    grant(actor, tag!("spawn"), 0, [only(SPAWN, rights::SEND), NO_CAP]).map_err(|_| "spawn")?;
+    let mut m = Message::with(tag!("plug"), [r.x as u64, r.y as u64, r.w as u64, r.h as u64]);
+    m.caps = [only(plugin, rights::SEND), only(plugin, rights::SEND)];
+    rt::send(actor, NO_CAP, &m).map_err(|_| "plug")?;
+    let _ = rt::drop_cap(plugin);
+    let (m, fb) = screen().await?;
+    let (x, y) = (host.x + r.x, host.y + r.y);
+    let mut c = Checks::new("embed");
+    let shown = until(3000, || fb.get(x + 80, y + 60) == PLUGIN_GREEN).await;
+    c.check(shown, "the plugin's pixels show in its rectangle of the app's window");
+    c.check(fb.get(x, y + 50) == PLUGIN_GREEN && fb.get(x + r.w - 1, y + r.h - 1) == PLUGIN_GREEN, "they fill the rectangle to its edges");
+    c.check(fb.get(x - 1, y + 50) == COLOUR_A && fb.get(x + r.w, y + 50) == COLOUR_A && fb.get(x + 50, y + r.h) == COLOUR_A, "and nothing outside it");
+    // The plugin's domain dies (a crash, or its banker killing it).
+    let _ = Spawn(SPAWN).kill(pdom).await;
+    let placeholder = until(3000, || fb.get(x + 80, y + 60) == PLACEHOLDER).await;
+    c.check(placeholder, "the app hears #down and draws a placeholder in the rectangle");
+    c.check(fb.get(host.x + 10, host.y + 180) == COLOUR_A && fb.get(host.x + 300, host.y + 100) == COLOUR_A, "the rest of the app's window is untouched");
+    let stats = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map_err(|_| "#stats")?;
+    c.check(stats.data[1] == 1, "the app's window stays open");
+    let _ = rt::drop_cap(m.framebuffer);
+    c.finish()
 }

@@ -104,6 +104,9 @@ struct Win {
     dropped: u64,
     title: [u8; TITLE_MAX],
     title_len: usize,
+    /// The continuation of the app's `#watch`, dropped when the window
+    /// closes for any reason, so the app hears `#broken`.
+    watch: CapSlot,
 }
 
 const NO_WIN: Win = Win {
@@ -127,6 +130,7 @@ const NO_WIN: Win = Win {
     dropped: 0,
     title: [0; TITLE_MAX],
     title_len: 0,
+    watch: NO_CAP,
 };
 
 struct Comp {
@@ -142,6 +146,13 @@ struct Comp {
     nz: usize,
     labels: [[u8; LABEL_MAX]; MAX_LABELS],
     label_len: [usize; MAX_LABELS],
+    /// Labels the root actor revoked (step 5): their windows closed and
+    /// they open no more.
+    revoked: u32,
+    /// Each window slot's generation, bumped when its window closes: a
+    /// window actor's state carries the generation it was made for, so an
+    /// actor whose window is gone cannot reach the slot's next window.
+    gens: [u32; MAX_WINDOWS],
     /// Screen area to redraw, and the composition under way.
     damage: Rect,
     composing: bool,
@@ -180,6 +191,8 @@ static mut C: Comp = Comp {
     nz: 0,
     labels: [[0; LABEL_MAX]; MAX_LABELS],
     label_len: [0; MAX_LABELS],
+    revoked: 0,
+    gens: [0; MAX_WINDOWS],
     damage: Rect::EMPTY,
     composing: false,
     kicked: false,
@@ -391,12 +404,13 @@ impl Comp {
         if w.state != State::Live {
             return;
         }
-        for k in [w.surface, w.events, w.present] {
+        for k in [w.surface, w.events, w.present, w.watch] {
             if k != NO_CAP {
                 let _ = rt::drop_cap(k);
             }
         }
         self.wins[i] = NO_WIN;
+        self.gens[i] = self.gens[i].wrapping_add(1);
         if self.drag.is_some_and(|d| d.0 == i) {
             self.drag = None;
         }
@@ -537,6 +551,9 @@ impl Comp {
 fn open(d: &Delivery, width: u64, height: u64, stride: u64, frames: u64) {
     let c = c();
     let reply = d.reply;
+    if c.revoked & 1 << (d.badge & 0x1f) != 0 {
+        return error(reply, Error::Dead);
+    }
     let s = c.screen();
     let bytes = stride.saturating_mul(height).saturating_mul(frames);
     let fits = (1..=s.w as u64).contains(&width) && (1..=s.h as u64).contains(&height) && (1..=4).contains(&frames) && stride >= width * 4 && stride % 4 == 0;
@@ -566,7 +583,8 @@ fn open(d: &Delivery, width: u64, height: u64, stride: u64, frames: u64) {
     let task = async move {
         let c = crate::c();
         let opened = async {
-            let actor = Spawn(c.spawn).actor(c.domain, window_main as *const () as u64, i as u64).await?;
+            let state = i as u64 | (c.gens[i] as u64) << 8;
+            let actor = Spawn(c.spawn).actor(c.domain, window_main as *const () as u64, state).await?;
             let cap = rt::mint(actor, WINDOW | i as u64, rights::SEND);
             let _ = rt::drop_cap(actor);
             cap
@@ -645,10 +663,30 @@ fn core(_state: usize, d: &'static Delivery) {
             }
             return;
         }
+        // Step 5: take every window of a label away, and refuse it new
+        // ones. Only through the root actor's unbadged capability.
+        t if t == tag!("revoke") && d.badge == 0 => {
+            let label = d.data[0] as usize;
+            if label < MAX_LABELS {
+                c.revoked |= 1 << label;
+                for i in 0..MAX_WINDOWS {
+                    if c.wins[i].state != State::Free && c.wins[i].label == label {
+                        c.close(i);
+                    }
+                }
+            }
+            if d.is_request() {
+                let _ = rt::respond(d.reply, Response::Ok);
+            }
+            return;
+        }
+        // Step 5's restart test: fault as a bug would.
+        t if t == tag!("crash") && d.badge == 0 => rt::crash(),
         t if t == tag!("stats") && d.badge == 0 => {
             let open = c.wins.iter().filter(|w| w.state == State::Live).count() as u64;
             let dropped = c.wins.iter().map(|w| w.dropped).sum();
-            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped]));
+            let inputs = c.inputs.iter().filter(|&&k| k != NO_CAP).count() as u64;
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped, inputs]));
             return;
         }
         t if t == tag!("input") && d.badge == 0 => {
@@ -682,23 +720,28 @@ fn core(_state: usize, d: &'static Delivery) {
     }
 }
 
-/// A window actor's entry: the state is the window's number.
+/// A window actor's entry: the state is the window's number and the
+/// slot's generation when it was made.
 #[no_mangle]
 pub extern "C" fn window_main(state: usize, d: &'static Delivery) -> ! {
     let c = c();
+    let (i, gen) = (state & 0xff, (state >> 8) as u32);
+    let mine = c.gens[i] == gen;
     if rt::unreferenced(d) {
-        c.close(state);
+        if mine {
+            c.close(i);
+        }
         rt::exit()
     }
-    window(state, d);
+    window(i, mine, d);
     rt::done()
 }
 
-fn window(i: usize, d: &'static Delivery) {
+fn window(i: usize, mine: bool, d: &'static Delivery) {
     let c = c();
     let payload = unsafe { d.payload() };
     let Ok(Some(r)) = rt::display::decode_request(d, payload) else { return };
-    if c.wins[i].state != State::Live {
+    if !mine || c.wins[i].state != State::Live {
         return error(r.reply, Error::Dead);
     }
     let w = c.wins[i];
@@ -740,6 +783,16 @@ fn window(i: usize, d: &'static Delivery) {
             c.wins[i].credit = (w.credit + n).min(EVENT_CREDIT);
             if let Some((x, y, b)) = c.wins[i].pointer.take() {
                 c.pointer_event(i, x, y, b);
+            }
+        }
+        Request::Watch => {
+            // Kept until the window closes: then dropped, and the app
+            // hears `#broken`.
+            if w.watch != NO_CAP {
+                return error(r.reply, Error::Full);
+            }
+            if let Ok(k) = rt::keep(r.reply) {
+                c.wins[i].watch = k;
             }
         }
         Request::Window { .. } => error(r.reply, Error::BadCap),
