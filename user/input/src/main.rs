@@ -355,7 +355,13 @@ fn input(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("sink") => {
             if let Ok(k) = rt::keep(d.caps[0]) {
+                // A new compositor (step 5): the old one's credit died
+                // with it.
+                if s.sink != NO_CAP {
+                    let _ = rt::drop_cap(s.sink);
+                }
                 s.sink = k;
+                s.credit = CREDIT;
                 s.drain();
             }
         }

@@ -170,6 +170,24 @@ the window closes for any reason and then drops it, so the app hears
 try `rt::display::reopen`; for a revoked display that fails with `Dead`
 at once.
 
+### Restarting the compositor
+
+The compositor runs under a supervisor of its own in the root actor
+(`gui::guisup`, at most three restarts in ten seconds). Starting one
+(`start_comp_child`) also connects everything the last one had: it
+registers every label again by name, keeps revoked labels revoked, gives
+each input driver a new `#sink` (which resets its credit) and the
+compositor `#input(k)`, and points every display caretaker at the new
+compositor with its label's badge (`#retarget`).
+
+Apps notice through their `#watch`: the old compositor's domain, window
+actors included, is gone, so the continuation breaks. They call
+`rt::display::reopen`, which shares their surface again and asks their
+unchanged display capability for a window, retrying every 50 ms (the
+caretaker answers `#error(Dead)` until it is retargeted). The surface is
+theirs, so the new window shows the app's last frame. The compositor
+takes `#crash` from the root actor's capability, for the test.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
@@ -208,3 +226,8 @@ show the cursor plane.
   `#stats`) that its window is gone, that it still runs but cannot open
   another, that the compositor refuses its label outright, and that the
   first app keeps its window and the focus.
+* `demo=winrestart`: two `winapp`s; the root actor makes the compositor
+  fault and checks that the supervisor restarts it, that both apps open
+  their windows again and are on screen with their labels, that the
+  input drivers are wired to the new compositor, and that revoking a
+  display still works afterwards.

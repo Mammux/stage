@@ -680,10 +680,13 @@ fn core(_state: usize, d: &'static Delivery) {
             }
             return;
         }
+        // Step 5's restart test: fault as a bug would.
+        t if t == tag!("crash") && d.badge == 0 => rt::crash(),
         t if t == tag!("stats") && d.badge == 0 => {
             let open = c.wins.iter().filter(|w| w.state == State::Live).count() as u64;
             let dropped = c.wins.iter().map(|w| w.dropped).sum();
-            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped]));
+            let inputs = c.inputs.iter().filter(|&&k| k != NO_CAP).count() as u64;
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped, inputs]));
             return;
         }
         t if t == tag!("input") && d.badge == 0 => {

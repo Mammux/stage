@@ -1117,6 +1117,9 @@ pub fn handle(d: &'static Delivery) {
         }
         Event::None => {}
     }
+    if crate::gui::handle_sup(d) {
+        return;
+    }
     match netsup().handle(d) {
         Event::Restart(i, why) => {
             println!("root: {} went down ({}), restarting it", netsup().label(i), down::name(why));

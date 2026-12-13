@@ -1242,6 +1242,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=windows", secs: 120, input: just_exit, expect: "windows: all", ready: "stage> ", check: None, net: Some(("", "windows: on screen", gui::windows_check)) },
     Test { args: "demo=input", secs: 120, input: just_exit, expect: "winapp: typed hi|winapp: click at 100,100", ready: "stage> ", check: None, net: Some(("", "input: ready", gui::input_check)) },
     Test { args: "demo=winrevoke", secs: 120, input: enter, expect: "winrevoke: all|winapp: no window any more", ready: "stage> ", check: None, net: None },
+    Test { args: "demo=winrestart", secs: 120, input: enter, expect: "winrestart: all|compositor is back|winapp: window reopened", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
