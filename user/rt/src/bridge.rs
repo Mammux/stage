@@ -131,9 +131,15 @@ impl Bridge {
     pub async fn stats(target: CapSlot) -> Result<Stats, Error> {
         let d = call(target, &Request::Stats.encode().message).await?;
         match Response::decode(&d, &[]) {
-            Ok(Response::Stats { exports, imports, asked, owed, frames }) => {
-                Ok(Stats { exports, imports, asked, owed, frames_in: frames >> 32, frames_out: frames & 0xffff_ffff })
-            }
+            Ok(Response::Stats { exports, imports, questions, frames, refused }) => Ok(Stats {
+                exports,
+                imports,
+                asked: questions >> 32,
+                owed: questions & 0xffff_ffff,
+                frames_in: frames >> 32,
+                frames_out: frames & 0xffff_ffff,
+                refused,
+            }),
             _ => Err(Error::Dead),
         }
     }
@@ -148,4 +154,7 @@ pub struct Stats {
     pub owed: u64,
     pub frames_in: u64,
     pub frames_out: u64,
+    /// Requests refused because the link had no room (`#error(Full)`, or
+    /// dropped if they had no continuation).
+    pub refused: u64,
 }

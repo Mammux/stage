@@ -6,6 +6,10 @@
 
 pub use crate::{Code, DecodeError, Incoming, Outbound};
 
+/// Badge of the creator's control capability to the bridge (bit 63, so
+/// it can never pass for a reply badge).
+pub const CONTROL: u64 = 1 << 63 | 1 << 48;
+
 /// `Start`'s `mode`: wait for the peer on a TCP port.
 pub const LISTEN: u64 = 1;
 /// `Start`'s `mode`: open the TCP connection to the peer.
@@ -47,10 +51,10 @@ crate::messages! {
         /// A proxy for the peer's registry: a name server (`names`
         /// protocol) that finds only what the peer publishes.
         Peer("peer") { cap registry @ 0 },
-        /// Live exports and imports, questions waiting for the peer's
-        /// answer (`asked`) and the peer's waiting for ours (`owed`), and
-        /// frames received << 32 | sent.
-        Stats("linkstats") { word exports @ 0, word imports @ 1, word asked @ 2, word owed @ 3, word frames @ 4 },
+        /// Live exports and imports; questions waiting for the peer's
+        /// answer << 32 | the peer's waiting for ours; frames received
+        /// << 32 | sent; requests refused because the link had no room.
+        Stats("linkstats") { word exports @ 0, word imports @ 1, word questions @ 2, word frames @ 3, word refused @ 4 },
         Error("error") { code code @ 0 },
     }
 }
@@ -80,7 +84,7 @@ mod tests {
         assert_eq!((m.tag, m.data[..3].to_vec(), m.caps), (tag!("start"), [10, 2, 0x0a00_0202 << 16 | 4433].to_vec(), [CapSlot(3), CapSlot(4)]));
         m = ProxyRequest::Take { fwd: 5, ctl: 6 }.encode().message;
         assert_eq!((m.tag, m.data[0], m.data[1]), (tag!("take"), 5, 6));
-        let page = delivery(tag!("linkstats"), kind::REPLY, [1, 2, 3, 4, 5 << 32 | 6], &[]);
-        assert_eq!(Response::decode(page.delivery(), &[]), Ok(Response::Stats { exports: 1, imports: 2, asked: 3, owed: 4, frames: 5 << 32 | 6 }));
+        let page = delivery(tag!("linkstats"), kind::REPLY, [1, 2, 3 << 32 | 4, 5 << 32 | 6, 7], &[]);
+        assert_eq!(Response::decode(page.delivery(), &[]), Ok(Response::Stats { exports: 1, imports: 2, questions: 3 << 32 | 4, frames: 5 << 32 | 6, refused: 7 }));
     }
 }

@@ -45,15 +45,14 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{ProxyRequest, Request, Response, CONNECT, LISTEN};
+use rt::protocols::bridge::{ProxyRequest, Request, Response, CONNECT, CONTROL, LISTEN};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use rt::protocols::names;
 use rt::protocols::Code;
 
-/// Badges of the capabilities to the bridge. Bit 63, so none can pass
-/// for a reply badge.
-const CONTROL: u64 = 1 << 63 | 1 << 48;
+// Badges of the capabilities to the bridge. Bit 63, so none can pass
+// for a reply badge. The creator's is `CONTROL`.
 /// The TCP connection's events (`#route` holder and `#connect`).
 const EVENTS: u64 = 1 << 63 | 2 << 48;
 /// The listener, until a connection arrives.
@@ -164,6 +163,7 @@ struct Bridge {
     // Counters.
     frames_in: u64,
     frames_out: u64,
+    refused: u64,
 }
 
 static mut B: Bridge = Bridge {
@@ -207,6 +207,7 @@ static mut B: Bridge = Bridge {
     tick: 0,
     frames_in: 0,
     frames_out: 0,
+    refused: 0,
 };
 
 /// Bytes from the peer not yet read as frames. Apart from `B`, so a
@@ -577,9 +578,9 @@ fn stats() -> Message {
     let r = Response::Stats {
         exports: s.exports.iter().filter(|c| **c != NO_CAP).count() as u64,
         imports: s.imports.iter().filter(|i| i.used).count() as u64,
-        asked: s.questions.iter().filter(|c| **c != NO_CAP).count() as u64,
-        owed: s.answers.iter().filter(|(x, _)| *x != 0).count() as u64,
+        questions: (s.questions.iter().filter(|c| **c != NO_CAP).count() as u64) << 32 | s.answers.iter().filter(|(x, _)| *x != 0).count() as u64,
         frames: s.frames_in << 32 | (s.frames_out & 0xffff_ffff),
+        refused: s.refused,
     };
     r.encode().message
 }
@@ -745,12 +746,14 @@ fn outgoing(k: usize, d: &Delivery) {
         return refuse(d.reply, Error::Dead);
     }
     if tx_free() < reserve() + FRAME_MAX {
+        s.refused += 1;
         return refuse(d.reply, Error::Full);
     }
     let mut question = 0;
     let mut kept = NO_CAP;
     if d.reply != NO_CAP {
         let Some(q) = s.questions.iter().position(|c| *c == NO_CAP) else {
+            s.refused += 1;
             return refuse(d.reply, Error::Full);
         };
         let Ok(k) = rt::keep(d.reply) else { return };

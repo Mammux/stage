@@ -15,6 +15,7 @@ mod revoke;
 mod run;
 mod entropy;
 mod keys;
+mod link;
 mod sessions;
 mod supervise;
 mod unref;
