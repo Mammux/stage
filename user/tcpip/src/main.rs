@@ -42,6 +42,14 @@
 //!   send again. `#write` fails with `Full` if the connection already has
 //!   16 KiB waiting; a client that writes only what it has been sent and
 //!   returns credit on `#sent`, as the echo service does, never sees that.
+//! - `#connect(ip, port)` with caps [holder] and a continuation: an
+//!   active open (networked messages, step 1), from shard 0 only, since
+//!   the driver steers every port but 80 there. The connection's events
+//!   go to `holder` as for a routed connection (`#route` below), with
+//!   route credit. The continuation gets `#ok(conn, ip, port, badge)`
+//!   with the connection capability once the handshake is done, or
+//!   `#error(Dead)` after a reset or five unanswered SYNs (31 s), or
+//!   `#error(Full)` at once when 8 opens already wait.
 //! - `#bind(port)` with caps [listener]: UDP datagrams to `port` arrive as
 //!   `#datagram(ip, src_port, dst_port)` with the data as payload.
 //!   `#sendto(ip, dst_port, src_port)` with a payload sends one.
@@ -711,6 +719,13 @@ fn handle(_state: usize, d: &Delivery) {
                 println!("tcpip: tcp port {} has a listener", d.data[0]);
             }
             answer(d.reply, r);
+        }
+        t if t == tag!("connect") => {
+            // Active open (networked messages, step 1). On success the
+            // stack keeps the continuation and answers after the handshake.
+            if let Err(e) = s.tcp_connect(d.data[0] as u32, d.data[1] as u16, d.caps[0], d.reply) {
+                answer(d.reply, Err(e));
+            }
         }
         t if t == tag!("bind") => {
             let r = keep_listener(&mut s.udp_bind, d.data[0] as u16, d.caps[0]);
