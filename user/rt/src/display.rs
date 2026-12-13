@@ -13,7 +13,7 @@ pub use protocols::display::*;
 use abi::{rights, CapSlot, Error, NO_CAP};
 
 use crate::domain::Memory;
-use crate::exec::{ask, ask_buf, Reply};
+use crate::exec::{ask, ask_buf, Asked, Reply};
 use crate::gfx::{Canvas, Rect};
 
 fn answer(r: &Reply) -> Result<Response, Error> {
@@ -52,6 +52,14 @@ impl Surface {
         let (buf, addr) = m.alloc_buf(domain, pages).await?;
         let (buf, shared) = m.share(buf, 0).await?;
         Ok((Surface { buf, addr, width, height, stride, frames }, shared))
+    }
+
+    /// A new read-only capability to the surface, for a window opened
+    /// after the last one closed (the old one went to the compositor).
+    pub async fn share(&mut self, memory: CapSlot) -> Result<CapSlot, Error> {
+        let (buf, shared) = Memory(memory).share(self.buf, 0).await?;
+        self.buf = buf;
+        Ok(shared)
     }
 
     /// The canvas of frame `k`.
@@ -121,6 +129,13 @@ impl Window {
         crate::send(self.cap, NO_CAP, &Request::Ack { n }.encode().message).map(drop)
     }
 
+    /// An ask that is never answered while the window is open: it
+    /// completes (with `#broken`) once the window has closed for any
+    /// reason, such as its label being revoked or the compositor dying.
+    pub fn watch(&self) -> Result<Asked, Error> {
+        ask(self.cap, &Request::Watch.encode().message)
+    }
+
     /// Close the window: drop the capability.
     pub fn close(self) {
         let _ = crate::drop_cap(self.cap);
@@ -162,4 +177,37 @@ pub fn ascii(code: u64, shift: bool) -> Option<u8> {
         Some(&0) | None => None,
         Some(&c) => Some(c),
     }
+}
+
+/// Open a window for `s` again after its last one closed (step 5): share
+/// the surface anew and ask `display`. While the display answers
+/// `#error(Dead)` (a compositor restarting behind the app's caretaker),
+/// wait `pause` ticks of `timer` and try again, at most `tries` times. A
+/// display capability that is dead itself (its caretaker revoked) fails
+/// with `Dead` at once. `me` and `badge` make the event capability.
+pub async fn reopen(display: Display, s: &mut Surface, memory: CapSlot, me: CapSlot, badge: u64, timer: CapSlot, pause: u64, tries: u32) -> Result<Window, Error> {
+    let mut last = Error::Dead;
+    for _ in 0..tries {
+        let shared = s.share(memory).await?;
+        let events = events_cap(me, badge)?;
+        let m = Request::Window { width: s.width as u64, height: s.height as u64, stride: s.stride as u64, frames: s.frames as u64, surface: shared, events }.encode().message;
+        let asked = match ask(display.0, &m) {
+            Ok(a) => a,
+            Err(e) => {
+                // Not sent: the capabilities are still ours.
+                let _ = (crate::drop_cap(shared), crate::drop_cap(events));
+                return Err(e);
+            }
+        };
+        match answer(&asked.await) {
+            Ok(Response::Window { id, x, y, window }) => return Ok(Window { cap: crate::keep(window)?, id, x: x as i32, y: y as i32 }),
+            Ok(_) => return Err(Error::BadCap),
+            Err(e) => last = e,
+        }
+        if timer == NO_CAP {
+            break;
+        }
+        crate::exec::sleep(timer, pause).await;
+    }
+    Err(last)
 }

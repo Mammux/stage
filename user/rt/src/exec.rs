@@ -447,3 +447,12 @@ impl<A: Future, B: Future> Future for Join<A, B> {
         }
     }
 }
+
+/// Wait `ticks` timer ticks: `#after` to `timer` (a capability to the
+/// kernel's timer actor). Returns at once if the timer cannot be asked.
+pub async fn sleep(timer: CapSlot, ticks: u64) {
+    let m = Message::with(abi::tag!("after"), [ticks, abi::tag!("woke"), 0, 0]);
+    if let Ok(a) = ask(timer, &m) {
+        a.await;
+    }
+}

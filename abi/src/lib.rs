@@ -202,6 +202,14 @@ pub mod boot {
     pub const INPUT_TEST: u64 = 1 << 12;
     /// `demo=term`: the shell in a terminal window (step 4).
     pub const TERM_TEST: u64 = 1 << 13;
+    /// `demo=winrevoke`: an app's display revoked (step 5).
+    pub const WINREVOKE_TEST: u64 = 1 << 14;
+    /// `demo=winrestart`: the compositor restarted under apps (step 5).
+    pub const WINRESTART_TEST: u64 = 1 << 15;
+    /// `demo=embed`: a plugin's sub-surface in another app (step 5).
+    pub const EMBED_TEST: u64 = 1 << 16;
+    /// Every GUI test bit.
+    pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST;
 }
 
 /// Why a monitored actor went down (`#down(reason)`, badge of the monitor).

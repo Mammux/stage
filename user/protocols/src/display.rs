@@ -41,6 +41,10 @@ crate::messages! {
         Title("title") { payload text },
         /// To a window: `n` more events may be sent.
         Ack("ack") { word n @ 0 },
+        /// To a window: never answered while the window is open. When it
+        /// closes for any reason (its label revoked, the compositor gone),
+        /// the continuation is dropped and the app hears `#broken`.
+        Watch("watch") {},
     }
 }
 

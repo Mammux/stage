@@ -144,6 +144,32 @@ gets a capability to the shell with `#shell`.
 
 `cargo xtask run --gui` opens one terminal at boot.
 
+## Capability features (step 5)
+
+### Display capabilities behind caretakers; revoking a display
+
+The display capability the root actor gives a program is the forward
+capability of a caretaker (`rt::caretaker`) in the root domain, in front
+of a compositor capability badged with the program's label
+(`gui::display_for`). The root actor keeps the revoke capability and the
+label's name.
+
+`gui::revoke_display(label)` takes the display away from a running app:
+it revokes the caretaker (the app can no longer reach the compositor)
+and sends the compositor `#revoke(label)` through its unbadged
+capability. The compositor closes every window of that label and refuses
+the label from then on, even through a capability minted directly to it.
+
+Two details make that safe. A window slot has a generation, bumped when
+its window closes, and each window actor carries the generation it was
+made for: an app still holding a closed window's capability gets
+`#error(Dead)` and can never reach the slot's next window. And an app
+can `#watch` its window: the compositor keeps that continuation until
+the window closes for any reason and then drops it, so the app hears
+`#broken` (`Window::watch`). `winapp` and `term` watch their windows and
+try `rt::display::reopen`; for a revoked display that fails with `Dead`
+at once.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
@@ -177,3 +203,8 @@ show the cursor plane.
   matching every 8 × 16 cell against the guest's font
   (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor
   then checks the grid through `#screen` and ends the boot.
+* `demo=winrevoke`: two `winapp`s; the root actor revokes the second
+  one's display and checks (in the framebuffer and the compositor's
+  `#stats`) that its window is gone, that it still runs but cannot open
+  another, that the compositor refuses its label outright, and that the
+  first app keeps its window and the focus.

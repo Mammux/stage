@@ -1086,7 +1086,7 @@ pub fn handle(d: &'static Delivery) {
         b.telnet_off = d.data[2] & 64 != 0;
         b.gpu = d.data[2] & rt::abi::boot::GPU != 0;
         b.inputs = (d.data[2] >> rt::abi::boot::INPUT_SHIFT) & 3;
-        b.gui_test = d.data[2] & (rt::abi::boot::GPU_TEST | rt::abi::boot::WINDOWS_TEST | rt::abi::boot::INPUT_TEST | rt::abi::boot::TERM_TEST);
+        b.gui_test = d.data[2] & rt::abi::boot::GUI_TESTS;
         b.harts = d.data[3].max(1);
         b.link = d.data[4];
         println!(

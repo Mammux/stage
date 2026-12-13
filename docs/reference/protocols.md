@@ -51,7 +51,7 @@ services already used, so typed and raw clients interoperate.
 | `grant` | `#grant` with two named capabilities | `rt::names` |
 | `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |
 | `input` | input driver to compositor: `key`, `pointer`; `ack` back | none (driver and compositor only) |
-| `display` | compositor: `window`; windows `present`, `move`, `raise`, `title`, `ack`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
+| `display` | compositor: `window`; windows `present`, `move`, `raise`, `title`, `ack`, `watch`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
 | `bridge` | a link bridge's control capability: `start`, `grant`, `names`, `publish`, `init`, `peer`, `linkstats`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `peer`, `stats`) |
 | `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), pinned by host tests | used by `user/bridge` |
 

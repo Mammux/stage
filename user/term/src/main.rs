@@ -22,11 +22,15 @@
 //! presented. `#screen` from the starter (badge 0) answers the grid as
 //! text, one line per row, with `data[0]` set once the shell has exited:
 //! `demo=term` checks what the shell wrote with it.
+//!
+//! Step 5: with `#timer(timebase)` and caps [timer], the terminal watches
+//! its window and opens it again on the same surface when it closes
+//! without the user asking (a compositor restart), as `winapp` does.
 #![no_std]
 #![no_main]
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::display::{ascii, events_cap, Display, Event, Surface, Window, SHIFT};
+use rt::display::{ascii, events_cap, reopen, Display, Event, Surface, Window, SHIFT};
 use rt::exec::Executor;
 use rt::gfx::{rgb, Rect, CHAR_H, CHAR_W};
 
@@ -72,6 +76,9 @@ struct Term {
     focused: bool,
     exited: bool,
     events: u64,
+    timer: CapSlot,
+    timebase: u64,
+    closing: bool,
 }
 
 const ALL: u32 = (1 << ROWS) - 1;
@@ -95,6 +102,9 @@ static mut T: Term = Term {
     focused: false,
     exited: false,
     events: 0,
+    timer: NO_CAP,
+    timebase: 0,
+    closing: false,
 };
 static mut EXEC: Executor<4, 48> = Executor::new();
 
@@ -241,6 +251,40 @@ async fn paint() {
     t().painting = false;
 }
 
+/// Wait for the window to close; unless the user closed it, open it
+/// again and redraw every row.
+async fn watch() {
+    loop {
+        let Some(w) = t().window else { return };
+        let Ok(asked) = w.watch() else { return };
+        asked.await;
+        let t = t();
+        if let Some(w) = t.window.take() {
+            w.close();
+        }
+        let Some(mut s) = t.surface else { return };
+        if t.closing {
+            return;
+        }
+        let pause = t.timebase / 20;
+        match reopen(Display(t.display), &mut s, t.memory, t.me, EVENTS, t.timer, pause, 100).await {
+            Ok(w) => {
+                let t = crate::t();
+                t.surface = Some(s);
+                t.window = Some(w);
+                t.stale = [ALL, ALL];
+                rt::println!("term: window reopened at {},{}", w.x, w.y);
+                changed();
+                let _ = w.title("shell").await;
+            }
+            Err(e) => {
+                rt::println!("term: no window any more ({:?})", e);
+                return;
+            }
+        }
+    }
+}
+
 fn changed() {
     let t = t();
     t.dirty = true;
@@ -275,6 +319,7 @@ fn event(e: Event) {
         }
         Event::Close => {
             if t.exited {
+                t.closing = true;
                 if let Some(w) = t.window.take() {
                     w.close();
                 }
@@ -337,6 +382,10 @@ fn term(_state: usize, d: &'static Delivery) {
             t.domain = rt::keep(d.caps[0]).expect("domain cap");
             t.me = rt::keep(d.caps[1]).expect("own cap");
         }
+        (0, x) if x == tag!("timer") => {
+            t.timer = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+            t.timebase = d.data[0];
+        }
         (0, x) if x == tag!("shell") => {
             t.shell = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
         }
@@ -352,6 +401,9 @@ fn term(_state: usize, d: &'static Delivery) {
                 // Text that arrived while the window was opening.
                 if crate::t().dirty {
                     changed();
+                }
+                if crate::t().window.is_some() && crate::t().timer != NO_CAP {
+                    let _ = exec().spawn(watch());
                 }
             };
             if exec().spawn(task).is_err() {

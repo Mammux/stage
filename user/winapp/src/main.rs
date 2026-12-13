@@ -13,11 +13,18 @@
 //! click at x,y`), and `#close` (the close box) closes the window. It
 //! redraws the whole surface into the frame not on screen, presents it,
 //! and returns event credit every eight events.
+//!
+//! Step 5: with `#timer(timebase)` and caps [timer], the app watches its
+//! window (`Window::watch`). When the window closes without the app
+//! asking, it opens it again on the same surface (`rt::display::reopen`),
+//! retrying for up to five seconds while the compositor restarts, and
+//! prints `winapp: window reopened`, or `winapp: no window any more`
+//! when its display capability was revoked.
 #![no_std]
 #![no_main]
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::display::{ascii, events_cap, Display, Event, Surface, Window, SHIFT};
+use rt::display::{ascii, events_cap, reopen, Display, Event, Surface, Window, SHIFT};
 use rt::exec::Executor;
 use rt::gfx::Rect;
 use rt::protocols::input::BUTTON_LEFT;
@@ -46,6 +53,10 @@ struct App {
     mark: Option<(i32, i32)>,
     left: bool,
     events: u64,
+    timer: CapSlot,
+    timebase: u64,
+    /// The user closed the window: do not open it again.
+    closing: bool,
 }
 
 static mut A: App = App {
@@ -66,6 +77,9 @@ static mut A: App = App {
     mark: None,
     left: false,
     events: 0,
+    timer: NO_CAP,
+    timebase: 0,
+    closing: false,
 };
 static mut EXEC: Executor<4, 48> = Executor::new();
 
@@ -124,6 +138,40 @@ async fn paint() {
     a().painting = false;
 }
 
+/// Wait for the window to close; unless the app closed it, open it
+/// again and repaint.
+async fn watch() {
+    loop {
+        let Some(w) = a().window else { return };
+        let Ok(asked) = w.watch() else { return };
+        asked.await;
+        let a = a();
+        if let Some(w) = a.window.take() {
+            w.close();
+        }
+        let Some(mut s) = a.surface else { return };
+        if a.closing {
+            return;
+        }
+        let pause = a.timebase / 20;
+        match reopen(Display(a.display), &mut s, a.memory, a.me, EVENTS, a.timer, pause, 100).await {
+            Ok(w) => {
+                let a = crate::a();
+                a.surface = Some(s);
+                a.window = Some(w);
+                rt::println!("winapp: window reopened at {},{}", w.x, w.y);
+                changed();
+                let _ = w.title("hello").await;
+            }
+            Err(e) => {
+                // Dead at once: the display capability was revoked.
+                rt::println!("winapp: no window any more ({:?})", e);
+                return;
+            }
+        }
+    }
+}
+
 fn changed() {
     let a = a();
     a.dirty = true;
@@ -165,6 +213,7 @@ fn event(e: Event) {
             a.left = left;
         }
         Event::Close => {
+            a.closing = true;
             if let Some(w) = a.window.take() {
                 rt::println!("winapp: closing");
                 w.close();
@@ -198,14 +247,23 @@ fn app(_state: usize, d: &'static Delivery) {
             a.me = rt::keep(d.caps[1]).expect("own cap");
             return;
         }
+        t if t == tag!("timer") => {
+            a.timer = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+            a.timebase = d.data[0];
+            return;
+        }
         t if t == tag!("open") && d.is_request() => {
             let Ok(k) = rt::keep(d.reply) else { return };
             let task = async move {
-                let m = match open().await {
+                let opened = open().await;
+                let m = match opened {
                     Ok(w) => Message::with(tag!("opened"), [w.id, w.x as u64, w.y as u64]),
                     Err(e) => Message::with(tag!("error"), [e.code() as u64]),
                 };
                 let _ = rt::send(k, NO_CAP, &m);
+                if opened.is_ok() && crate::a().timer != NO_CAP {
+                    let _ = exec().spawn(watch());
+                }
             };
             if exec().spawn(task).is_err() {
                 let _ = rt::send(k, NO_CAP, &Message::with(tag!("error"), [Error::Full.code() as u64]));
