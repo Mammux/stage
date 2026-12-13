@@ -331,3 +331,52 @@ pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     }
     r.finish()
 }
+
+/// The guest's font (`user/rt/src/font.rs`), to read text off the screen.
+#[path = "../../user/rt/src/font.rs"]
+#[allow(dead_code)]
+mod font;
+
+/// Text drawn in `fg` in a grid of 8 × 16 cells from `x, y`, one line per
+/// row with trailing spaces cut; `?` for a cell that is no glyph (such as
+/// the cursor).
+pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: u32) -> String {
+    let mut s = String::new();
+    for r in 0..rows {
+        let mut line = String::new();
+        for c in 0..cols {
+            let (cx, cy) = (x + 8 * c, y + 16 * r);
+            let lit = |col: usize, row: usize| cx + col < img.width && cy + row < img.height && img.at(cx + col, cy + row) == fg;
+            let ch = font::GLYPHS.iter().position(|g| (0..16).all(|row| (0..8).all(|col| lit(col, row) == (g[row / 2] >> col & 1 != 0))));
+            line.push(ch.map_or('?', |i| (0x20 + i as u8) as char));
+        }
+        s.push_str(line.trim_end());
+        s.push('\n');
+    }
+    s
+}
+
+/// `demo=term` (step 4): type `ls`, `run hello` and `exit` into the
+/// terminal window (the first window, surface at 64,64; text from 68,68,
+/// 80 × 24 cells) and read each answer back off the screen.
+pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut r = Report::new("term");
+    if let Err(e) = term_steps(port, &mut r) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
+    const FG: u32 = 0xdcdcdc;
+    let text = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    let mut q = Qmp::connect(port)?;
+    let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
+    r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
+    for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0"), ("exit\n", "[shell exited]")] {
+        q.type_text(typed)?;
+        let img = q.wait_screen(20, |i| text(i).contains(want))?;
+        r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
+    }
+    Ok(())
+}

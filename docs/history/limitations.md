@@ -53,6 +53,15 @@ leaves something out.
   largest free run, no directories (names may contain `/`), no appending
   in place, and one disk only.
 
+## GUI
+
+* One damage rectangle per present, one display (scanout 0), no window
+  resizing, no alpha between windows, and no keyboard layouts besides US
+  ASCII.
+* An app without event credit loses key events (they are counted).
+* The terminal knows no escape sequences (they are skipped) and has no
+  scrollback.
+
 ## Network
 
 * No active open (`connect`), IP fragments or options, DHCP, or answering

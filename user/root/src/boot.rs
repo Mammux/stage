@@ -1000,7 +1000,8 @@ async fn boot_task() {
     if b().keys_test {
         crate::keys::test().await;
     }
-    if b().gui_test != 0 {
+    if b().gpu {
+        // A GUI demo's test, or the terminal when the screen is shown.
         crate::gui::test().await;
     }
 }

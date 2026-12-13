@@ -80,6 +80,7 @@ gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
 input/        virtio-input driver (keyboard or tablet), events with credit
 compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
+term/         a terminal window running a shell
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

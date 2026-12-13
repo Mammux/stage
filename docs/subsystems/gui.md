@@ -116,6 +116,34 @@ US-keyboard characters. `winapp` is the demos' app: a window of one
 colour with its name, a line of the text typed into it and a mark where
 it was last clicked.
 
+## The terminal (`user/term`)
+
+A window of 80 × 24 character cells running a shell. The root actor
+starts it like `winapp`, then loads a shell into a domain under the
+terminal's (killing the terminal's domain ends its shell too) and wires
+it with the `user` profile of a remote session
+(`sessions::user_shell`): its `console`, `tty` and `report`
+capabilities lead to the terminal, badged `TTY` and `BYE`. The terminal
+gets a capability to the shell with `#shell`.
+
+* **Output.** `#write` text from the shell, and from programs it runs
+  (they get the `tty`), goes into the grid: printable ASCII, carriage
+  return, newline (which also returns to the first column), backspace
+  and tab; escape sequences are skipped. The grid scrolls at the bottom.
+  `#flush` is answered at once.
+* **Drawing.** The surface has two frames, and each keeps a mask of the
+  rows changed since it was last drawn, so a present redraws only those
+  rows (all of them after a scroll). The cursor is a block, outlined
+  while the window has no focus.
+* **Input.** Keys become characters (`rt::display::ascii`), sent to the
+  shell as `#bytes`. The close box types `exit`; when the shell reports
+  `#done`, the terminal shows `[shell exited]`, and the close box then
+  closes the window.
+* **`#screen`** (unbadged, from its starter) answers the grid as text,
+  one line per row, with `data[0]` set once the shell has exited.
+
+`cargo xtask run --gui` opens one terminal at boot.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
@@ -144,3 +172,8 @@ show the cursor plane.
   Enter and drags it by the title bar through QMP, then checks that it
   moved, that the mark and the text are drawn and that the app printed
   what it received.
+* `demo=term`: one terminal. The host types `ls`, `run hello` and `exit`
+  into it through QMP and reads each answer back off the screendump,
+  matching every 8 × 16 cell against the guest's font
+  (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor
+  then checks the grid through `#screen` and ends the boot.

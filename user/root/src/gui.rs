@@ -29,6 +29,15 @@
 //! and Enter, and drags the window by its title bar, all through QMP, and
 //! checks the screen; the app's `winapp: typed hi` and `winapp: click at`
 //! lines show the events arrived.
+//!
+//! The terminal (step 4): a `term` window running a shell with the
+//! `user` profile, in a domain under the terminal's (killing the
+//! terminal's domain ends its shell too). Started at boot when the screen
+//! is shown (`gui=on`), and by `demo=term`: the root actor prints `term:
+//! ready`, the host types `ls`, `run hello` and `exit` into the window
+//! through QMP and reads the text back off a screendump, and the root
+//! actor checks the terminal's grid (`#screen`) once the shell has
+//! exited.
 
 use rt::abi::{boot, rights, tag, CapSlot, Error, Message, NO_CAP};
 use rt::display::{theme, BORDER, TITLE_H};
@@ -37,7 +46,7 @@ use rt::gfx::{rgb, Canvas, Rect};
 use rt::gpu::{Gpu, Mode};
 use rt::println;
 
-use crate::boot::{b, call, grant, load_program, load_program_on, only, DMA, MEMORY, SPAWN};
+use crate::boot::{b, call, grant, load_program, load_program_on, load_under, only, DMA, MEMORY, SPAWN};
 
 const REPORT: CapSlot = CapSlot(1);
 /// Where the GPU driver sees its registers.
@@ -137,8 +146,16 @@ pub async fn test() {
         windows_test().await
     } else if t & boot::INPUT_TEST != 0 {
         input_test().await
+    } else if t & boot::TERM_TEST != 0 {
+        term_test().await
     } else {
-        Ok(())
+        // The screen is shown: open a terminal on it.
+        if unsafe { COMP } != NO_CAP {
+            if let Err(what) = start_terminal().await {
+                println!("gui: no terminal: {}", what);
+            }
+        }
+        return;
     };
     if let Err(what) = ok {
         println!("gui: test failed: {}", what);
@@ -275,5 +292,95 @@ async fn input_test() -> Result<(), &'static str> {
     }
     let a = start_app("app A", COLOUR_A, 320, 200).await?;
     println!("input: ready, window at {},{}", a.x, a.y);
+    Ok(())
+}
+
+/// A terminal window: its actor (unbadged, for `#screen`) and where its
+/// surface is on screen.
+struct Terminal {
+    actor: CapSlot,
+    x: i32,
+    y: i32,
+}
+
+/// The terminal's badges for its shell (`term::TTY`, `term::BYE`).
+const TERM_TTY: u64 = 1 << 63 | 1;
+const TERM_BYE: u64 = 1 << 63 | 2;
+
+/// Start a `term` window and a shell under it.
+async fn start_terminal() -> Result<Terminal, &'static str> {
+    let (dom, term) = load_program("term").await.map_err(|_| "load term")?;
+    let mut m = Message::new(tag!("start"));
+    m.caps = [display_for("terminal").map_err(|_| "display capability")?, only(MEMORY, rights::SEND)];
+    rt::send(term, NO_CAP, &m).map_err(|_| "start term")?;
+    grant(term, tag!("grant"), 0, [only(dom, rights::MAP | rights::GRANT), only(term, rights::SEND | rights::GRANT)]).map_err(|_| "grant")?;
+    let r = call(term, &Message::new(tag!("open"))).await.map_err(|_| "term could not open its window")?;
+    let (x, y) = (r.data[1] as i32, r.data[2] as i32);
+    // The shell's domain is a child of the terminal's.
+    let (sdom, shell) = load_under("shell", dom).await.map_err(|_| "load the shell")?;
+    let mint = |badge: u64, r: u8| rt::mint(term, badge, r).unwrap_or(NO_CAP);
+    let tty = [mint(TERM_TTY, rights::SEND), mint(TERM_TTY, rights::SEND | rights::GRANT), mint(TERM_BYE, rights::SEND)];
+    grant(term, tag!("shell"), 0, [only(shell, rights::SEND), NO_CAP]).map_err(|_| "grant the shell")?;
+    crate::sessions::user_shell(shell, sdom, tty)?;
+    for c in [dom, sdom, shell] {
+        let _ = rt::drop_cap(c);
+    }
+    Ok(Terminal { actor: term, x, y })
+}
+
+/// The terminal's grid as text, and whether its shell has exited.
+async fn screen_text(term: CapSlot, out: &mut [u8; 2048]) -> Option<(usize, bool)> {
+    let r = call(term, &Message::new(tag!("screen"))).await.ok()?;
+    // SAFETY: copied out before the next ask.
+    let p = unsafe { r.payload() };
+    let n = p.len().min(out.len());
+    out[..n].copy_from_slice(&p[..n]);
+    Some((n, r.data[0] != 0))
+}
+
+async fn term_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let t = start_terminal().await?;
+    println!("term: ready, window at {},{}", t.x, t.y);
+    // A static buffer keeps the task small enough for root's executor.
+    static mut TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    let mut seen = (0, false);
+    for _ in 0..300 {
+        seen = screen_text(t.actor, text).await.ok_or("#screen")?;
+        if seen.1 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    let s = core::str::from_utf8(&text[..seen.0]).unwrap_or("");
+    let mut ok = 0;
+    let mut failed = 0;
+    let mut check = |good: bool, what: &str| {
+        if good {
+            ok += 1;
+        } else {
+            failed += 1;
+        }
+        println!("term: {} {}", if good { "ok  " } else { "FAIL" }, what);
+    };
+    check(seen.1, "the shell exited (exit typed into the window)");
+    check(s.contains("Type help."), "the shell greets the terminal");
+    check(s.contains("stage> ls"), "the typed command is echoed");
+    check(s.contains("file(s)"), "ls lists the disk in the window");
+    check(s.contains("first primes") && s.contains("exited with code 0"), "run hello writes to the terminal and exits");
+    check(s.contains("[shell exited]"), "the terminal shows that its shell exited");
+    if failed > 0 {
+        println!("term: the window held:\n{}", s);
+        println!("term: {} of {} checks failed", failed, ok + failed);
+        return Err("term");
+    }
+    println!("term: all {} checks passed", ok);
+    // Leave the host time for its last screendump, then end the boot: the
+    // console shell was never touched, so it answers and exits.
+    crate::sessions::sleep_ms(2000).await;
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"echo console shell still answers\rexit\r");
     Ok(())
 }

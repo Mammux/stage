@@ -59,7 +59,8 @@ in remotely ([remote-shells.md](remote-shells.md)).
 
 `cargo xtask run --gui` boots the interactive system with a virtio GPU,
 keyboard and tablet and shows the screen in QEMU's window (the console
-stays in the terminal). `STAGE_DISPLAY` picks QEMU's display instead of
+stays in the terminal). A terminal window on the screen runs a second
+shell, with the `user` profile of a remote session; click in it to type. `STAGE_DISPLAY` picks QEMU's display instead of
 its default, for example `STAGE_DISPLAY=vnc=:0` in a container, then
 connect a VNC viewer to port 5900. See
 [subsystems/gui.md](../subsystems/gui.md).

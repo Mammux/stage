@@ -86,6 +86,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "gpu" => shell_demo(cx, done, tb, abi::boot::GPU_TEST),
         "windows" => shell_demo(cx, done, tb, abi::boot::WINDOWS_TEST),
         "input" => shell_demo(cx, done, tb, abi::boot::INPUT_TEST),
+        "term" => shell_demo(cx, done, tb, abi::boot::TERM_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),

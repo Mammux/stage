@@ -688,6 +688,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-term"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-winapp"
 version = "0.1.0"
 dependencies = [

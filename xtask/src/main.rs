@@ -229,6 +229,11 @@ fn no_input() -> Vec<u8> {
     Vec::new()
 }
 
+/// An empty line, for a demo whose guest ends the console shell itself.
+fn enter() -> Vec<u8> {
+    b"\r".to_vec()
+}
+
 fn just_exit() -> Vec<u8> {
     b"exit\r".to_vec()
 }
@@ -1139,6 +1144,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=gpu", secs: 120, input: just_exit, expect: "gpu: test pattern on screen", ready: "stage> ", check: None, net: Some(("", "gpu: test pattern on screen", gui::gpu_check)) },
     Test { args: "demo=windows", secs: 120, input: just_exit, expect: "windows: all", ready: "stage> ", check: None, net: Some(("", "windows: on screen", gui::windows_check)) },
     Test { args: "demo=input", secs: 120, input: just_exit, expect: "winapp: typed hi|winapp: click at 100,100", ready: "stage> ", check: None, net: Some(("", "input: ready", gui::input_check)) },
+    Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
