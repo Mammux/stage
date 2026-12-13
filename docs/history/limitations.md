@@ -63,6 +63,8 @@ leaves something out.
   scrollback.
 * After a compositor restart, windows reopen where the new compositor
   places them, not where they were, and the focus starts empty.
+* The display mode is read once at boot: resizing QEMU's window later
+  does not resize the screen or the terminal.
 * An embedded plugin gets no input events, and an app embeds at most one.
 
 ## Network

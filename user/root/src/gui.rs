@@ -466,7 +466,13 @@ const TERM_BYE: u64 = 1 << 63 | 2;
 /// Start a `term` window and a shell under it.
 async fn start_terminal() -> Result<Terminal, &'static str> {
     let (dom, term) = load_program("term").await.map_err(|_| "load term")?;
-    let mut m = Message::new(tag!("start"));
+    // As many cells as fit the screen, up to 80 x 24: QEMU's window can
+    // make the mode smaller than asked for (640 x 480 with GTK).
+    let mode = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
+    let _ = rt::drop_cap(mode.framebuffer);
+    let cols = (mode.width as i32 - 2 * BORDER - 24) / 8;
+    let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / 16;
+    let mut m = Message::with(tag!("start"), [cols.max(1) as u64, rows.max(1) as u64]);
     m.caps = [display_for("terminal").await.map_err(|_| "display capability")?.0, only(MEMORY, rights::SEND)];
     rt::send(term, NO_CAP, &m).map_err(|_| "start term")?;
     grant(term, tag!("grant"), 0, [only(dom, rights::MAP | rights::GRANT), only(term, rights::SEND | rights::GRANT)]).map_err(|_| "grant")?;
