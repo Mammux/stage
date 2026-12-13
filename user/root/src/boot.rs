@@ -42,7 +42,7 @@
 use rt::abi::layout::ARCHIVE_BASE;
 use rt::abi::fs::WRITE;
 use rt::abi::{down, prot, rights, tag, ArchiveEntry, ArchiveHeader, CapSlot, Delivery, Error, Message, ARCHIVE_MAGIC, NO_CAP, PAYLOAD_MAX};
-use protocols::domain::{DomainOpts, Memory, MemoryRequest, Spawn, SpawnRequest};
+use rt::domain::{DomainOpts, Memory, MemoryRequest, Spawn, SpawnRequest};
 use rt::exec::{Executor, Reply};
 use rt::nameserver::{NameServer, Names};
 use rt::println;

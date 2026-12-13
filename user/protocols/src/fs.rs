@@ -8,9 +8,6 @@ use abi::{BrokenReason, Delivery, Error};
 
 pub use crate::{Code, DecodeError, Outbound};
 
-#[cfg(feature = "rt")]
-pub use crate::fs_client::{File, Fs, Listing, Writer};
-
 crate::messages! {
     /// Requests understood by the file-system service. `create` and
     /// `remove` need a capability with `abi::fs::WRITE` (or root's own).
@@ -156,6 +153,14 @@ impl FsError {
 impl core::fmt::Display for FsError {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// `Unavailable(Dead)` and friends print as the kernel error, so `ls` after
+/// `revoke` still says `ls: Dead`.
+impl From<abi::Error> for FsError {
+    fn from(e: abi::Error) -> Self {
+        FsError::Unavailable(e)
     }
 }
 

@@ -11,3 +11,4 @@ bench = false
 
 [dependencies]
 abi = { package = "stage-abi", path = "../../abi" }
+protocols = { package = "stage-protocols", path = "../protocols" }

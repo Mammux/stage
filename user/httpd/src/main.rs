@@ -33,8 +33,8 @@ use core::fmt::Write as _;
 use core::sync::atomic::Ordering::Relaxed;
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use protocols::domain::Memory;
-use protocols::fs::{Fs, FsError};
+use rt::domain::Memory;
+use rt::fs::{Fs, FsError};
 use rt::exec::{Executor, Reply};
 use rt::println;
 use sockring::{cq, sq, Armed, Consumer, Entry, Producer, Ring, CHUNK, RX_CHUNKS, SQ_LEN, TX_CHUNKS};

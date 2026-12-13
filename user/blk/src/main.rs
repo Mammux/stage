@@ -30,8 +30,8 @@
 #![no_std]
 #![no_main]
 
-use protocols::blk::{self, Request, Response};
-use protocols::Code;
+use rt::protocols::blk::{self, Request, Response};
+use rt::protocols::Code;
 use rt::abi::{prot, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 
 // virtio-mmio registers.
@@ -259,7 +259,7 @@ impl Blk {
 }
 
 fn respond(reply: CapSlot, r: Response) {
-    let _ = protocols::respond(reply, r);
+    let _ = rt::respond(reply, r);
 }
 
 fn reply_error(reply: CapSlot, e: Error) {

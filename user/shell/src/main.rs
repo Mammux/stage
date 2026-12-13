@@ -46,8 +46,8 @@
 
 use core::fmt::Write;
 
-use protocols::domain::{Memory, Spawn};
-use protocols::fs::Fs;
+use rt::domain::{Memory, Spawn};
+use rt::fs::Fs;
 use rt::abi::{down, kind, tag, BrokenReason, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, call, join, CallError, Executor};
 use rt::names::Names;
@@ -434,7 +434,7 @@ async fn run_program(name: [u8; 128], len: usize) {
     m.caps = [cap(tag!("tty")), cap(tag!("domain"))];
     let Ok(a) = ask_buf(cap(tag!("root")), &m, &name[..len]) else { return };
     let d = a.await;
-    if let Ok(protocols::program::Response::Exited { code }) = protocols::program::Response::decode(&d, &[]) {
+    if let Ok(rt::program::Response::Exited { code }) = rt::program::Response::decode(&d, &[]) {
         return say!("run: the program exited with code {}", code);
     }
     match d.tag {

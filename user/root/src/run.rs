@@ -8,7 +8,7 @@
 //!    its load buffer (the block driver answers each read here);
 //! 2. loads the ELF into a fresh domain like the boot loader does
 //!    ([`crate::boot::load_elf`]);
-//! 3. sends the program `#start` ([`protocols::program`]) with the console
+//! 3. sends the program `#start` ([`rt::program`]) with the console
 //!    driver in caps[0], the timebase, the arguments, and the shell's
 //!    continuation as its continuation, so the program answers the shell
 //!    itself (`#exited`, or `#broken` if it dies first).
@@ -23,8 +23,8 @@
 //! `#revoke` (and `#crash`, in `boot.rs`) answer `#failed("not
 //! permitted")` unless they come through an admin client badge.
 
-use protocols::fs::{Fs, FsError};
-use protocols::program::{Args, Request as Program};
+use rt::fs::{Fs, FsError};
+use rt::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::println;
 

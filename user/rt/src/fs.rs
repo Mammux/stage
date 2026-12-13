@@ -1,14 +1,14 @@
-//! The typed file-system client (feature `rt`): async methods on a
+//! The typed file-system client: async methods on a
 //! capability, returning owned results. Bytes are copied out of the
 //! receive page before a method returns, so nothing borrowed from it
 //! survives an `.await`.
 
-use abi::disk::valid_name;
-use abi::{CapSlot, Error, NO_CAP};
-use rt::exec::{ask_buf, Reply};
+pub use protocols::fs::*;
 
-use crate::fs::{FsError, Op, Request, Response, WriterRequest};
-use crate::{DecodeError, Outbound};
+use abi::disk::valid_name;
+use abi::{CapSlot, NO_CAP};
+use crate::exec::{ask_buf, Reply};
+
 
 /// A file-system capability: the service itself, or a caretaker in front
 /// of it. Copying an `Fs` copies the slot number, not the capability.
@@ -100,7 +100,7 @@ impl Fs {
             _ => None,
         })?;
         // The handle is in the receive window: keep it now.
-        let cap = rt::keep(handle).map_err(FsError::Unavailable)?;
+        let cap = crate::keep(handle).map_err(FsError::Unavailable)?;
         Ok(Writer { cap, room, written: 0 })
     }
 
@@ -141,7 +141,7 @@ impl Writer {
     pub async fn commit(mut self) -> Result<u64, FsError> {
         let cap = core::mem::replace(&mut self.cap, NO_CAP);
         let asked = ask_buf(cap, &WriterRequest::Commit.encode().message, &[]);
-        let _ = rt::drop_cap(cap);
+        let _ = crate::drop_cap(cap);
         let d = asked.map_err(FsError::Unavailable)?.await;
         answer(Op::Commit, &d, |r| match r {
             Response::Ok { value } => Some(value),
@@ -156,16 +156,8 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         if self.cap != NO_CAP {
-            let _ = rt::send(self.cap, NO_CAP, &WriterRequest::Abort.encode().message);
-            let _ = rt::drop_cap(self.cap);
+            let _ = crate::send(self.cap, NO_CAP, &WriterRequest::Abort.encode().message);
+            let _ = crate::drop_cap(self.cap);
         }
-    }
-}
-
-/// `Unavailable(Dead)` and friends print as the kernel error, so `ls` after
-/// `revoke` still says `ls: Dead`.
-impl From<Error> for FsError {
-    fn from(e: Error) -> Self {
-        FsError::Unavailable(e)
     }
 }

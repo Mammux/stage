@@ -9,9 +9,6 @@ use abi::Delivery;
 
 pub use crate::{DecodeError, Incoming, Outbound};
 
-#[cfg(feature = "rt")]
-pub use crate::program_client::{Args, Started};
-
 /// The longest argument string a program gets.
 pub const ARGS_MAX: usize = 112;
 

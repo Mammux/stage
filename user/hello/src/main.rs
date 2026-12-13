@@ -8,7 +8,7 @@
 
 use core::fmt::Write;
 
-use protocols::program::Started;
+use rt::program::Started;
 use rt::abi::Delivery;
 
 fn hello(_state: usize, d: &Delivery) {

@@ -10,9 +10,6 @@
 
 pub use crate::{Code, DecodeError, Outbound};
 
-#[cfg(feature = "rt")]
-pub use crate::domain_client::{DomainOpts, Memory, Spawn, Stats};
-
 crate::messages! {
     /// Requests to the spawn actor.
     pub request enum SpawnRequest {

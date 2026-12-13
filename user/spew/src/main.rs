@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 
-use protocols::program::Started;
+use rt::program::Started;
 use rt::abi::{Delivery, PAYLOAD_MAX};
 use rt::exec::Executor;
 

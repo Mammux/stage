@@ -1,11 +1,12 @@
-//! The program side of `#start` / `#exited` (feature `rt`).
+//! The program side of `#start` / `#exited`.
+
+pub use protocols::program::*;
 
 use core::fmt;
 
 use abi::{CapSlot, Delivery, Error};
 
 use crate::console::Console;
-use crate::program::{decode_start, Request, Response, ARGS_MAX};
 
 /// A program's `#start`: its console, the continuation to answer, the
 /// timebase and a copy of its arguments, so it can be kept past the
@@ -64,8 +65,8 @@ impl Started {
 
     /// Keep the console and the continuation past this delivery.
     pub fn keep(self) -> Result<Started, Error> {
-        let console = Console(rt::keep(self.console.0)?);
-        let reply = rt::keep(self.reply)?;
+        let console = Console(crate::keep(self.console.0)?);
+        let reply = crate::keep(self.reply)?;
         Ok(Started { console, reply, ..self })
     }
 

@@ -32,7 +32,7 @@
 //!   as the shell takes the bytes. When the shell exits we send
 //!   `exit-status`, EOF and CLOSE.
 
-use protocols::fs::Fs;
+use rt::fs::Fs;
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::println;
