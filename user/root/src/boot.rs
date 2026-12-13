@@ -105,7 +105,7 @@ pub struct Boot {
     /// Keys the driver's flow steering. It outlives the driver, so a
     /// restarted driver sends every connection to the same shard as before.
     steer_key: u64,
-    harts: u64,
+    pub(crate) harts: u64,
     /// A shell's `#crash`: the supervisor (0 = blk and fs, 1 = network),
     /// the child and the shell's continuation.
     crash: Option<(usize, usize, CapSlot)>,

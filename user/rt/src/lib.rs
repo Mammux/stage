@@ -13,8 +13,10 @@ pub use protocols;
 
 pub mod caretaker;
 pub mod console;
+pub mod display;
 pub mod domain;
 pub mod exec;
+pub mod font;
 pub mod fs;
 pub mod gfx;
 pub mod gpu;

@@ -39,13 +39,59 @@ actor like the other drivers (`#start`, `#grant`, `#init`).
 * **Tasks.** `#init`, `#mode` and `#flush` each run as an `rt::exec`
   task; a task waiting for the device waits for notification bit 0.
 
+## The compositor (`user/compositor`)
+
+Windows are capabilities. The compositor is one domain whose actors are
+pinned to hart 0, so they never run at the same time and share the scene
+(windows, stacking order, damage) without locks.
+
+* **The core** is the compositor's first actor and also the display
+  actor. The root actor registers a label (`#label(id)`, the name as
+  payload, accepted only through its unbadged capability) and gives each
+  program it starts a SEND capability to the core badged `1 << 63 | id`
+  (`gui::display_for`).
+* **`#window`** brings the app's read-only surface buffer and its event
+  capability. The core checks that the buffer holds the frames, spawns a
+  window actor (state = the window's number), mints a SEND-only
+  capability to it badged with the number, drops its own, and answers
+  `#window(id, x, y)`. Windows open down and to the right of the last.
+* **A window actor** takes `#present`, `#move`, `#raise`, `#title` and
+  `#ack`. When the app drops its window capability or its domain dies,
+  the window actor gets `#unreferenced`: it drops the surface, the event
+  capability and any unanswered present, damages the window's area and
+  ends. No close protocol is needed.
+* **Composition.** Requests add screen rectangles to the damage (one
+  bounding rectangle) and send the core one `#compose`. The core latches
+  the frame each pending `#present` named, redraws the damage back to
+  front 96 rows per handler run (`#band` to itself), asks the GPU driver
+  to `#flush` it, and then answers the presents it latched: the answer
+  is the frame callback. Presents that arrive meanwhile wait for the
+  next composition. The core never waits for an app; it draws each
+  window's last presented frame.
+* **Decorations.** Every window gets a 2-pixel border and a 20-pixel
+  title bar, focused or not, with a close box. The title is the label,
+  in its own colour, then the app's `#title`: an app cannot make its
+  window look like another app's.
+
+The colours are in `rt::display::theme`, which the tests compare pixels
+with.
+
+## Apps (`rt::display`, `user/winapp`)
+
+`Surface::new` allocates a buffer of one or more frames in the app's
+domain and shares it read-only; `Display::window` opens a window;
+`Window::present(frame, damage)` returns once the frame is on screen,
+when the other frame may be drawn. `winapp` is the demos' app: a window
+of one colour with its name.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
 (`0x00RRGGBB`). It fills, outlines and shades rectangles, draws lines,
-blits from another canvas and makes sub-canvases (`view`). Every call
-clips and returns the rectangle it changed, which is what a client
-flushes or presents.
+blits from another canvas, makes sub-canvases (`view`) and draws text
+from an 8 × 8 public-domain bitmap font with its rows doubled into 8 × 16
+cells (`rt::font`). Every call clips and returns the rectangle it
+changed, which is what a client flushes or presents.
 
 ## Testing
 
@@ -57,4 +103,8 @@ show the cursor plane.
 
 * `demo=gpu`: the root actor draws four coloured quadrants and a black
   square into the framebuffer and flushes it; the host checks five
-  pixels.
+  pixels. This boot starts no compositor.
+* `demo=windows`: two `winapp`s open overlapping windows. The root actor
+  reads the framebuffer (its own `#mode` share) and checks colours,
+  stacking, focus, labels and border; it kills the second app's domain
+  and waits for its window to go. The host checks the final screen.

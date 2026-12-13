@@ -504,6 +504,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-compositor"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-console"
 version = "0.1.0"
 dependencies = [
@@ -668,6 +675,13 @@ dependencies = [
 
 [[package]]
 name = "stage-telnetd"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-winapp"
 version = "0.1.0"
 dependencies = [
  "stage-rt",

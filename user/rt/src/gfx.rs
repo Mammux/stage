@@ -219,3 +219,43 @@ impl Canvas {
         Canvas { base: if r.is_empty() { self.base } else { self.row(r.y).wrapping_add(r.x as usize) }, width: r.w.max(0), height: r.h.max(0), stride: self.stride }
     }
 }
+
+/// Text cells are 8 pixels wide and 16 high ([`crate::font`]).
+pub const CHAR_W: i32 = 8;
+pub const CHAR_H: i32 = 16;
+
+impl Canvas {
+    /// Character `ch` with its cell's top left at `x, y`, in `fg` over
+    /// `bg` (`None` leaves the background). Bytes outside printable ASCII
+    /// show as `?`.
+    pub fn glyph(&mut self, x: i32, y: i32, ch: u8, fg: u32, bg: Option<u32>) -> Rect {
+        let cell = Rect::new(x, y, CHAR_W, CHAR_H);
+        if cell.intersect(&self.bounds()).is_empty() {
+            return Rect::EMPTY;
+        }
+        let ch = if (0x20..0x7f).contains(&ch) { ch } else { b'?' };
+        let g = &crate::font::GLYPHS[(ch - 0x20) as usize];
+        for (r, bits) in g.iter().enumerate() {
+            for dy in 0..2 {
+                let py = y + 2 * r as i32 + dy;
+                for col in 0..8 {
+                    if bits >> col & 1 != 0 {
+                        self.put(x + col, py, fg);
+                    } else if let Some(b) = bg {
+                        self.put(x + col, py, b);
+                    }
+                }
+            }
+        }
+        cell.intersect(&self.bounds())
+    }
+
+    /// A line of text from `x, y`; the damage.
+    pub fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect {
+        let mut d = Rect::EMPTY;
+        for (i, &ch) in s.iter().enumerate() {
+            d = d.union(&self.glyph(x + i as i32 * CHAR_W, y, ch, fg, bg));
+        }
+        d
+    }
+}

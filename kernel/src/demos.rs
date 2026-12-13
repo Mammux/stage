@@ -84,6 +84,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "keys" => shell_demo(cx, done, tb, 32),
         // The GUI design's demos: the normal boot with a GPU, and a test.
         "gpu" => shell_demo(cx, done, tb, abi::boot::GPU_TEST),
+        "windows" => shell_demo(cx, done, tb, abi::boot::WINDOWS_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),

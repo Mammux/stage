@@ -15,6 +15,7 @@ mod macros;
 pub mod blk;
 pub mod caretaker;
 pub mod console;
+pub mod display;
 pub mod domain;
 pub mod fs;
 pub mod grant;

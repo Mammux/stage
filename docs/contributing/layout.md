@@ -57,11 +57,12 @@ www/          files the web server serves (copied onto the disk)
 ```
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
-              nameserver.rs, proxy.rs, gfx.rs (drawing), and the typed clients
-              fs.rs, console.rs, program.rs, domain.rs, gpu.rs
+              nameserver.rs, proxy.rs, gfx.rs (drawing) and font.rs, and the
+              typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
+              display.rs
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
-              grant and gpu tables
+              grant, gpu and display tables
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs),
@@ -76,6 +77,8 @@ echod/        echo service on TCP and UDP port 7
 httpd/        the web server on port 80
 rng/          virtio-rng driver
 gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
+compositor/   the compositor: display actor, window actors, composition
+winapp/       a small windowed app for the GUI demos
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

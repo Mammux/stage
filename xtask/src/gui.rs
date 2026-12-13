@@ -225,3 +225,24 @@ pub fn gpu_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     }
     r.finish()
 }
+
+/// `demo=windows` (step 2): after app B's domain is killed, app A's
+/// window alone, focused, on the desktop. Where the compositor opens
+/// windows is fixed: A's surface at 64,64 and B's at 112,104, both
+/// 320 × 200.
+pub fn windows_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    const A: u32 = 0x2878dc;
+    const DESKTOP: u32 = 0x242830;
+    const FOCUSED: u32 = 0x406eaa;
+    let mut r = Report::new("windows");
+    match Qmp::connect(port).and_then(|mut q| q.wait_screen(10, |i| i.at(122, 154) == A)) {
+        Ok(img) => {
+            r.check(&format!("app A's window shows at 74,114 (got {:06x})", img.at(74, 114)), img.at(74, 114) == A);
+            r.check(&format!("where app B's window was, app A shows (got {:06x})", img.at(122, 154)), img.at(122, 154) == A);
+            r.check(&format!("app A's title bar is focused (got {:06x})", img.at(94, 45)), img.at(94, 45) == FOCUSED);
+            r.check(&format!("the desktop shows outside (got {:06x})", img.at(1000, 700)), img.at(1000, 700) == DESKTOP);
+        }
+        Err(e) => r.check(&format!("screendump: {e}"), false),
+    }
+    r.finish()
+}
