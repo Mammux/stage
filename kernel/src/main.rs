@@ -149,7 +149,9 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let timer_actor = actor::spawn(timer::behaviour());
     let demo = info.arg("demo").unwrap_or("all");
     demos::TELNET_OFF.store(info.arg("telnet") == Some("off"), core::sync::atomic::Ordering::Relaxed);
-    demos::LINK.store(demos::link_arg(info.arg("link")), core::sync::atomic::Ordering::Relaxed);
+    let link = demos::link_arg(info.arg("link"));
+    let link = if link != 0 && demo == "link" { link | demos::LINK_CHECKS } else { link };
+    demos::LINK.store(link, core::sync::atomic::Ordering::Relaxed);
     // demo=shell runs the console driver in user mode instead.
     let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed");
     let mut console = None;

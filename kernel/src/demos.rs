@@ -436,8 +436,13 @@ pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// root starts a bridge that waits for a peer on TCP port 4433, or
 /// connects to the host's PORT (10.0.2.2), which the peer's QEMU forwards
 /// to its port 4433. Passed on as `#boot`'s data word 4: 1 for listen,
-/// 2 | PORT << 8 for connect, 0 for neither.
+/// 2 | PORT << 8 for connect, 0 for neither, with [`LINK_CHECKS`] added
+/// for `demo=link`.
 pub static LINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// In `#boot`'s link word: run `demo=link`'s checks (connecting end)
+/// instead of only offering the peer's file system to the shell.
+pub const LINK_CHECKS: u64 = 4;
 
 pub fn link_arg(arg: Option<&str>) -> u64 {
     match arg {
