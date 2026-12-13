@@ -40,7 +40,8 @@
 
 use core::future::Future;
 
-use abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use abi::{CapSlot, Delivery, Error, NO_CAP, REPLY_NEW};
+use protocols::domain::{SpawnReply, SpawnRequest};
 
 use crate::{drop_cap, mint, send};
 
@@ -150,9 +151,7 @@ impl<const N: usize> Supervisor<N> {
         }
         let old = self.kids[i].child.replace(c);
         let watched = mint(c.actor, 0, abi::rights::SEND)?;
-        let mut m = Message::new(tag!("monitor"));
-        m.caps[0] = watched;
-        self.kids[i].watch = send(self.spawn, REPLY_NEW, &m)?;
+        self.kids[i].watch = send(self.spawn, REPLY_NEW, &SpawnRequest::Monitor { actor: watched }.encode().message)?;
         if c.publish != NO_CAP {
             if self.names != NO_CAP {
                 crate::nameserver::register(self.names, self.kids[i].label, c.publish, NO_CAP)?;
@@ -170,14 +169,13 @@ impl<const N: usize> Supervisor<N> {
     /// Look at a delivery: a child's `#down` asks for a restart, or ends
     /// supervision once the limit is reached.
     pub fn handle(&mut self, d: &Delivery) -> Event {
-        if d.kind != kind::REPLY || d.tag != tag!("down") {
+        let Ok(SpawnReply::Down { reason }) = SpawnReply::decode(d, &[]) else {
             return Event::None;
-        }
+        };
         let Some(i) = self.kids.iter().position(|k| k.child.is_some() && k.watch != 0 && k.watch == d.badge) else {
             return Event::None;
         };
         self.kids[i].watch = 0;
-        let reason = d.data[0];
         if self.gave_up {
             return Event::None;
         }
@@ -223,9 +221,7 @@ impl<const N: usize> Supervisor<N> {
 /// and let go of our capabilities.
 fn retire(spawn: CapSlot, c: Child) {
     if c.domain != NO_CAP {
-        let mut m = Message::new(tag!("kill"));
-        m.caps[0] = c.domain;
-        let _ = send(spawn, NO_CAP, &m);
+        let _ = send(spawn, NO_CAP, &SpawnRequest::Kill { domain: c.domain }.encode().message);
         let _ = drop_cap(c.domain);
     }
     let _ = drop_cap(c.actor);
@@ -234,9 +230,7 @@ fn retire(spawn: CapSlot, c: Child) {
 /// End a running child: with its domain if it has one, else its actor.
 fn stop(spawn: CapSlot, c: Child) {
     if c.domain == NO_CAP {
-        let mut m = Message::new(tag!("stop"));
-        m.caps[0] = c.actor;
-        let _ = send(spawn, NO_CAP, &m);
+        let _ = send(spawn, NO_CAP, &SpawnRequest::Stop { actor: c.actor }.encode().message);
     }
     if c.publish != NO_CAP {
         let _ = drop_cap(c.publish);

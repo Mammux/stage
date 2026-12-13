@@ -13,10 +13,14 @@
 mod macros;
 
 pub mod blk;
+pub mod caretaker;
 pub mod console;
 pub mod domain;
 pub mod fs;
+pub mod grant;
+pub mod names;
 pub mod program;
+pub mod proxy;
 
 
 use abi::{CapSlot, Delivery, Error, Message};
