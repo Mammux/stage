@@ -1,0 +1,89 @@
+# Boot and the root actor
+
+For contributors working on `kernel/src/main.rs`, `kernel/build.rs` and
+`user/root`. How a user-mode system comes up, who holds which capability,
+and how services are restarted. `user/root/src/boot.rs` has the details
+in its module comment.
+
+## From reset to `#boot`
+
+1. OpenSBI starts the boot hart at `_start` (`boot.S`), which clears BSS,
+   builds the boot page table and jumps to the high half (see
+   [memory.md](memory.md)). The other harts are started through SBI HSM.
+2. `kmain` reads the device tree into `BootInfo` (`dtb.rs`), including the
+   command line (`demo=`, `slice=`, `trace=`, `telnet=`).
+3. The kernel probes the virtio-mmio slots for a block device (ID 2), a
+   network card (ID 1) and an entropy device (ID 4), and makes an IRQ line
+   actor for each.
+4. For `demo=shell` and the network and SSH demos, the kernel loads the
+   root actor's flat image (built by `kernel/build.rs`), maps the initial
+   archive read-only at `ARCHIVE_BASE`, maps the SSH host key's seed on a
+   secrets page (`SECRETS_BASE`), gives the root actor its boot
+   capabilities and sends `#boot(archive_len, timebase_hz, devices,
+   harts)`. The kernel console actor is not started in this mode.
+
+The root actor's boot capabilities are the timer, spawn and memory actors,
+the tracer, the UART's register range and line, and for each device found
+its registers and line, plus a DMA capability (`#phys`) when there is a
+DMA-capable device.
+
+## The root actor
+
+On `#boot` the root actor runs one `rt::exec` task that does the whole
+boot, one `ask` after another:
+
+* **Loading programs.** For each program it finds the ELF in the initial
+  archive, asks the spawn actor for a domain, asks the memory actor to
+  `#alloc` the pages of every loadable segment and `#load` the file bytes
+  into them, waits for `#sync`, and asks for an actor at the ELF entry
+  (`load_program`, the user-space ELF loader). The root actor's own image
+  is one RWX region; programs it loads get per-segment permissions.
+* **Console and names.** It maps the UART into the console driver's
+  domain and starts a name server (`rt::nameserver`).
+* **Disk.** The block driver and the file system are children of a
+  one-for-one supervisor (3 restarts in 10 s). The file system finds the
+  driver by name. The shell reaches the file system through a caretaker,
+  which the start function points at every new file system.
+* **Network.** One stack shard per hart (at most 4), the virtio-net driver,
+  `echod` and one `httpd` worker per shard. A second supervisor holds the
+  driver and the web workers (`net`, `web`, `web1` to `web3`); the shards
+  hold connections and are not restarted.
+* **Remote shells.** The entropy driver and actor, the key keeper, and a
+  third supervisor for `telnetd` and `sshd`.
+* Only then does the shell get `#ready`.
+
+Capabilities are attenuated: the root actor gives every client a badged
+SEND-only capability (`client`) and services only the rights they need
+(`only`). The DMA capability goes to the block and network drivers
+alone, because QEMU's virt machine has no IOMMU.
+
+## Serving the shell
+
+After boot the root actor answers its clients, told apart by badge:
+
+| Badge | Holder | May |
+|---|---|---|
+| 4 | the console shell | everything |
+| 6 | an SSH admin session | everything |
+| 7 | a user or guest session | `#ls`, `#run`; not `#revoke` or `#crash` |
+| 8 | the telnet and SSH servers | `#load` of `shell`, `telnetd` and `sshd` only |
+
+* `#run` reads the program from the file system into a buffer in root's
+  domain, loads it into a fresh domain (under the caller's domain when
+  given one) and sends it `#start` with the console or session terminal
+  and arguments; the program's continuation is the shell's, so the
+  program answers the shell itself with `#exited(code)`, or the shell
+  gets `#broken` if it dies.
+* `#revoke` revokes the shell's file system caretaker.
+* `#crash` with a service's name makes that child fault on purpose and
+  answers `#restarted(restarts)` once the supervisor has it back.
+
+## Restarts
+
+A child with a domain of its own gets a fresh one on each restart; the
+old domain is destroyed only once the new incarnation is up, so a
+restarted driver has reset its device before the old DMA pages are
+freed. The memory actor's `#map_mmio` hands the register capability back
+with `#ok`, so a supervisor can map the device into a restarted driver's
+new domain. The console driver, the shell and the stack shards are not
+supervised: their peers hold their capabilities from boot.

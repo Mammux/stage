@@ -1,0 +1,74 @@
+# Getting started
+
+For anyone who wants to boot Stage and look around. Stage runs on QEMU's
+`virt` machine (64-bit RISC-V, 4 harts by default); there is no real
+hardware support yet.
+
+## What you need
+
+* A stable Rust toolchain, 1.88 or newer. `rust-toolchain.toml` pins the
+  components and targets; with `rustup`, they are installed on first
+  build. Otherwise add `riscv64gc-unknown-none-elf` (the kernel) and
+  `riscv64imac-unknown-none-elf` (user programs).
+* `qemu-system-riscv64` with its bundled OpenSBI. On Ubuntu:
+  `apt install qemu-system-misc opensbi`. QEMU 8.2 (Ubuntu 24.04) is
+  what Stage is tested on.
+* Optionally `gdb-multiarch` or `riscv64-unknown-elf-gdb` for
+  `cargo xtask gdb`, and OpenSSH 9.9 or newer to log in with the hybrid
+  post-quantum key exchange (older clients use `curve25519-sha256`).
+
+Building on Windows works for the kernel and `xtask`; running QEMU and
+the load generators needs Linux or another Unix.
+
+## Boot it
+
+```sh
+cargo run                                   # every non-interactive demo on 4 harts, then exit
+cargo xtask run --args demo=shell           # the interactive system
+cargo xtask run --smp 2 --args demo=fanout  # one demo on 2 harts
+cargo xtask run --release --args demo=shell # optimised kernel
+```
+
+`cargo run` uses the runner in `.cargo/config.toml` and boots with a
+throwaway copy of the disk. `cargo xtask run` keeps what the guest writes
+in `target/disk-rw.img`, made afresh when the build's disk image
+changes. Quit QEMU with `Ctrl-A X`.
+
+## The interactive system
+
+`demo=shell` boots the whole user-mode system: a console driver, the
+shell, the disk and file system, the network stack with an echo service,
+a web server, and telnet and SSH servers. When `stage>` appears, try:
+
+```
+stage> help
+stage> ls
+stage> run hello
+stage> run primes 25
+stage> write notes.txt hello from Stage
+stage> cat notes.txt
+stage> ping
+stage> mem
+```
+
+[shell.md](shell.md) lists every command. From another terminal you can
+reach the guest over the network ([networking.md](networking.md)) and log
+in remotely ([remote-shells.md](remote-shells.md)).
+
+## Other demos
+
+Every demo is a `demo=NAME` boot argument; [the demo
+list](../reference/demos.md) says what each one shows. Other boot
+arguments:
+
+| Argument | Effect |
+|---|---|
+| `slice=N` | default handler slice in milliseconds (20 by default) |
+| `trace=on` | record the event trace from boot ([tracing.md](tracing.md)) |
+| `telnet=off` | start no telnet server |
+
+## Where to go next
+
+* [Concepts](../reference/concepts.md): actors, capabilities and domains.
+* [Writing a program](writing-programs.md) that runs from the disk.
+* [CONTRIBUTING.md](../../CONTRIBUTING.md) to change Stage itself.

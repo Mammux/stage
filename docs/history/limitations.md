@@ -1,0 +1,65 @@
+# Known limitations
+
+What Stage does not do yet, or does in a simpler way than the design
+document describes. Unlike the rest of `history/`, this page is kept
+current: remove an item when it is lifted, and add one when a change
+leaves something out.
+
+## Kernel
+
+* Kernel actors are S-mode closures addressed by `ActorId`; only user
+  actors go through capabilities.
+* Kernel actors take interrupts only between actors; user handlers take
+  them directly.
+* The kernel console and IRQ line actors use device registers directly
+  from S-mode.
+* The kernel and direct map use 1 GiB pages from the boot table, so the
+  per-hart kernel stacks have no guard pages.
+* There is no resumable preemption: a handler that overruns its slice is
+  killed, not suspended. The banker cannot `#suspend` a domain.
+* Cap-table growth is not charged to a domain.
+* Reference counting does not collect cycles: actors that hold
+  capabilities to each other live until stopped.
+* SBI calls are a small hand-written module rather than the `sbi-rt`
+  crate, and CSRs are accessed with inline assembly rather than the
+  `riscv` crate.
+* Only QEMU's `virt` machine is supported (direction 14, real hardware,
+  is not started).
+
+## User space
+
+* The root actor's flat image is one RWX region. Its ELF loader fills
+  segments with `#load` payloads rather than shared buffers, and disk
+  data reaches its reader as payloads copied out of the driver's DMA
+  buffers.
+* Caretakers are not transitive: capabilities that come back through a
+  caretaker are not wrapped (no membrane).
+* The console driver, the shell and the network stack shards are not
+  supervised; their peers hold their capabilities from boot.
+* Proxies have no per-request async helper for waiting on answers of
+  their own.
+* The name server, supervisor and caretakers keep their own codecs in
+  `rt` rather than typed `messages!` tables (`stage-protocols` depends on
+  `rt`). The console driver and the telnet and SSH terminal handlers
+  still match tags by hand. Wire format v1 cannot tell a missing file
+  from a missing write right on `#remove`.
+
+## Trace
+
+* No per-actor trace filters, and the oldest events are overwritten when
+  a ring wraps.
+
+## Storage
+
+* No compaction (free space can fragment), no files larger than the
+  largest free run, no directories (names may contain `/`), no appending
+  in place, and one disk only.
+
+## Network
+
+* No active open (`connect`), IP fragments or options, DHCP, or answering
+  pings from the host.
+* Stack shards are not restarted, and the stack's buffers are not charged
+  to its clients' bankers.
+* The design's 2.5x speed-up at `-smp 4` is not shown on a 4-core host
+  (1.9 to 2.4x); it is to be checked on 8 or more cores.

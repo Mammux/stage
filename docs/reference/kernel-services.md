@@ -1,0 +1,77 @@
+# Kernel services
+
+The actors the kernel implements. User code reaches them through
+capabilities the root actor hands out, usually attenuated. Every request
+with a continuation gets `#ok`, the reply named here, or
+`#error(code)`. The same layouts are typed in
+`user/protocols/src/domain.rs` (see [protocols.md](protocols.md));
+change both together.
+
+## Spawn actor
+
+| Request | Needs | Reply |
+|---|---|---|
+| `#domain(cpu_ms, pages, kmem_bytes, slice_ms, home_hart+1)` | caps[0] optional banker, caps[1] optional parent domain with SPAWN | `#domain` + a domain capability |
+| `#actor(entry, state, bound)` | a domain capability with SPAWN | `#actor` + an actor capability (SEND, GRANT, KILL) |
+| `#stop` | an actor capability with KILL | `#ok` |
+| `#monitor` | an actor capability | later `#down(reason)` on the continuation, at once if already dead |
+| `#grant(ms)` | a domain capability with BANK | resumes a suspended domain |
+| `#kill` | a domain capability with BANK | destroys the domain and its children |
+| `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
+
+All `#domain` data words are optional: 0 means the default (no CPU or
+page budget, 1 MiB of kernel memory, the boot slice, no home hart).
+
+## Memory actor
+
+Requests name a domain in caps[0] and need MAP on it.
+
+| Request | Extra | Reply |
+|---|---|---|
+| `#alloc(va, pages, prot)` | | maps zeroed pages (`abi::prot`), charged to the page budget |
+| `#load(va)` | payload | copies the payload to `va` (the ELF loader's way of filling segments) |
+| `#map_mmio(va)` | caps[1] an MMIO capability | maps the register range and hands the capability back with `#ok` |
+| `#phys(va)` | caps[1] the DMA capability | `#phys(address)`: the physical address behind `va` |
+| `#alloc_buf(pages)` | | `#buf(address, pages)` + a buffer capability, up to 1,024 pages |
+| `#stack(kib)` | | grows each hart's handler stack, up to 48 KiB |
+| `#sync` | | replies once everything sent before has been done |
+| `#stats` | | `#stats(heap bytes, frames in use, frames, live buffers, pooled envelope bytes)` |
+| `#counts` | | actor slots and domains in use |
+
+Through a buffer capability: `#share(rights)` returns a second capability
+to the same frames, and `#free` drops one.
+
+## Timer actor
+
+| Request | Effect |
+|---|---|
+| `#alarm(ticks, bit)` | sets notification `bit` on the requester when it expires |
+| `#after(ticks, tag, d0, d1)` | sends `{tag, d0, d1}` to the continuation later; reserved now, so it cannot fail |
+| `#now` | replies `#now(time)` |
+
+Ticks are units of the timebase, which the root actor passes on to every
+program (`#start`'s data word 0).
+
+## IRQ line actors
+
+One per device interrupt. `#subscribe(bit)` (the continuation names the
+subscriber) routes the interrupt to that notification bit. The source is
+disabled when it fires and enabled again by `#ack`; `#mask` and
+`#unmask` do the same by hand.
+
+## Trace service
+
+`#start`, `#stop` and `#dump` (print every ring over the UART). See
+[subsystems/trace.md](../subsystems/trace.md).
+
+## Notices from the kernel
+
+| Message | Kind | To | When |
+|---|---|---|---|
+| `#notify(bits)` | NOTIFY | the actor | notification bits were set |
+| `#broken(reason)` | BROKEN | the asker | a reply capability was dropped (`abi::BrokenReason`) |
+| `#down(reason)` | REPLY | a monitor | the actor died (`abi::down`: stopped, faulted, overrun, killed) |
+| `#writable(slot)` | REPLY | a sender | the target's mailbox drained after a `WANT_WRITABLE` `Full` |
+| `#unreferenced` | NOTIFY | the actor | nothing can reach it any more |
+| `#exhausted(kind, used)` | | the banker | a budget ran out (`abi::bank`: CPU, PAGES, KMEM) |
+| `#fault(kind, actor, addr)` | | the banker | an actor faulted or overran its slice |

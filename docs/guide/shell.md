@@ -1,0 +1,55 @@
+# The shell
+
+The shell is a user program in its own domain. The console shell (in
+`demo=shell`) holds every capability; remote session shells run the same
+program with fewer, and a command whose capability is missing answers
+"not permitted" (see [remote-shells.md](remote-shells.md)). While a
+command runs, typed input queues; when it ends, the prompt comes back.
+
+## Commands
+
+| Command | What it does | Needs |
+|---|---|---|
+| `help` | lists the commands | |
+| `echo <text>` | prints the text | |
+| `time` | the time since boot | |
+| `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
+| `ls` | lists the disk and its free space | file system |
+| `run <program> [args]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments | |
+| `cat <file>` | prints the first 16 KiB of a file | file system |
+| `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
+| `cp <from> <to>` | copies a file | writable file system |
+| `sum <file>` | an FNV-1a checksum, to compare copies | file system |
+| `rm <file>` | removes a file | writable file system |
+| `revoke` | revokes the shell's file system capability; `ls` then fails with `Dead` | console or admin |
+| `crash` | makes a helper actor in the shell's domain fault; the shell survives | |
+| `crash blk\|fs\|net\|web\|web1..web3` | makes that service fault; its supervisor restarts it and the command answers once it is back | console or admin |
+| `crash ssh` | kills the oldest logged-in SSH connection's domain | console or admin |
+| `spin` | starts a helper that never returns; the kernel kills it after its slice | |
+| `names` | lists the name server's entries | admin |
+| `trace on\|off\|dump` | drives the event trace ([tracing.md](tracing.md)) | admin |
+| `ping [address]` | ICMP echo, to the gateway 10.0.2.2 by default | network |
+| `netstat` | frames, connections, retransmissions and rings, summed over the stack shards | network |
+| `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
+| `push <text>` | sends an event to every `/events` subscriber of the web server | admin |
+| `exit` | ends the shell (and a remote session) | |
+
+## Programs on the disk
+
+| Program | What it does |
+|---|---|
+| `hello` | prints a greeting and the first primes |
+| `primes N` | prints the first N primes, in short rounds so it never nears the slice |
+| `spew` | writes 1 MiB to its terminal (for throughput) |
+
+`ls` shows everything else on the disk: the web server's `www/` files,
+`authorized_keys`, and whatever you have written.
+
+## Files
+
+The disk is 16 MiB with a flat directory of up to 127 files; names may
+contain `/`. A write becomes visible only when it is complete: a crash or
+a killed QEMU leaves the old file intact. A file needs one free run of
+disk as long as itself, so after many writes a large file may not fit
+even when `ls` shows enough free space. See
+[subsystems/storage.md](../subsystems/storage.md).

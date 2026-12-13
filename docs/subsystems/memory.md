@@ -1,0 +1,83 @@
+# Memory: paging, kernel memory and buffers
+
+For contributors working on `kernel/src/mem/`, `kernel/src/domain.rs`,
+`kernel/src/buf.rs` and the memory actor in `kernel/src/services.rs`. The
+memory actor's messages are listed in
+[reference/kernel-services.md](../reference/kernel-services.md).
+
+## Address spaces
+
+* `boot.S` builds `BOOT_PT` before any Rust runs: an identity map of
+  0x8000_0000 (for the jump), a direct map of physical 0..4 GiB at
+  `0xFFFF_FFC0_0000_0000`, and the kernel image at
+  `0xFFFF_FFFF_8000_0000`, all as 1 GiB pages. It turns on Sv39 and jumps
+  to the high half; secondary harts do the same from their physical entry
+  point.
+* Each domain's root table copies the upper half of `BOOT_PT`, so the
+  kernel is mapped everywhere and the identity entry never is. User pages
+  are 4 KiB. The user address layout is in `abi::layout`.
+* Because the kernel and direct map use 1 GiB pages, the per-hart kernel
+  stacks have no guard pages.
+* The kernel reads user memory only through the domain's page table,
+  never by dereferencing a user pointer. A pointer outside the domain
+  gives `BadAddr`.
+* A page fault on a page another hart has just mapped (a buffer
+  `#alloc`ed into a running domain) is retried after flushing that
+  address.
+
+## ASIDs
+
+The ASID width is probed at boot (16 bits on QEMU). ASIDs are assigned
+lazily per generation; when they run out the generation is bumped and
+each hart flushes its TLB once on its next switch. With 0 bits, every
+switch flushes. Unmaps are fenced on all harts with SBI
+`remote_sfence_vma_asid`.
+
+## Handler stacks and receive pages
+
+Each domain maps, for every hart, a read-only receive page and a 16 KiB
+handler stack with a guard gap below it. The memory actor's
+`#stack(kib)` grows a domain's handler stacks up to 48 KiB, charged to
+its page budget (ML-KEM in the SSH server needs more than 16 KiB).
+
+## Kernel-memory quota
+
+Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,
+1 MiB, or `#domain`'s data word 2), next to its CPU and page budgets.
+
+* A send pays for its envelope node and payload, and `REPLY_NEW` for the
+  node it reserves. Every envelope records its payer and gives the bytes
+  back when it is dropped, whoever drops it.
+* Over quota, `send` fails with `Full` and the banker gets one
+  `#exhausted(KMEM)` until memory comes back.
+* Replies never fail: their payload is taken even past the quota, as is a
+  `#writable` waiter, of which the kernel keeps one per sender and
+  target. A second `#monitor` of the same actor by the same watcher is
+  refused with `#error(Full)`.
+* Node and payload allocation on the send path is fallible, so an
+  exhausted heap is a `Full`, not a panic. The root domain has no limit.
+
+## Buffer capabilities
+
+Buffers carry bulk data between domains without copying.
+
+* The memory actor's `#alloc_buf(pages)` (with a MAP domain capability)
+  takes up to 1,024 frames from the domain's page budget and answers
+  `#buf(address, pages)` with a buffer capability (`WRITE`).
+* Every buffer has one address in the buffer region
+  (`abi::layout::BUF_BASE`), the same in every domain, so pointers into
+  it need no translation.
+* A buffer is mapped into a domain while the domain holds a capability to
+  it, in its table or in a handler's receive window (writable if one has
+  `WRITE`). `Delivery::cap_addr` and `cap_pages` tell a receiver where it
+  is.
+* Sending one moves it: the sender's mapping goes, with a remote TLB
+  fence, before the message leaves, and the receiver's appears at
+  delivery.
+* `#share(rights)` returns the buffer with a second capability to the
+  same frames (with at most its rights, `0` for read-only), for a ring
+  between two domains. `#free` drops a capability; when the last one goes
+  the frames return to the frame allocator and the page budget.
+
+The socket and frame rings of the network stack (`sockring`) are built on
+shared buffers; see [network.md](network.md).

@@ -1,0 +1,90 @@
+# Typed protocols
+
+For anyone writing a program or a service in user space. The messages
+between user actors are written down as typed tables in `user/protocols`
+(the `stage-protocols` crate), following the design doc's "Typed
+protocols" section. Kernel service messages are listed in
+[kernel-services.md](kernel-services.md); the executor that clients run
+on is in [rt.md](rt.md).
+
+## Message tables
+
+Each table row is a message: its tag and where each field travels
+(a data word, an `#error` code, a capability, or the payload). The
+`messages!` macro (`macro_rules!`, no proc-macro) turns a table into an
+enum with `encode`, `decode` and `is_tag`:
+
+```rust
+messages! {
+    pub reply enum Response<'a> {
+        File("file") { word index @ 0, word size @ 1 },
+        Done("done") { word status @ 0, word sector @ 1, payload data },
+        Writer("writer") { word room @ 0, cap handle @ 0 },
+        Error("error") { code code @ 0 },
+    }
+}
+```
+
+A `request enum` decodes foreign tags to `Ok(None)` and refuses a known tag
+that is not a request; a `reply enum` refuses anything but a reply
+(`#broken` included). The wire format is version 1, the layouts the
+services already used, so typed and raw clients interoperate.
+
+## Modules
+
+| Module | Messages | Client (feature `rt`) |
+|---|---|---|
+| `fs` | file system: `open`, `read`, `list`, `create`, `remove`; writer `write`, `commit`, `abort` | `Fs`, `Writer` (aborts on drop), `FsError` |
+| `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
+| `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
+| `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
+| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)` | `Started`, `Args` |
+
+Clients are `async` methods on a capability that return owned results,
+for example `Fs(cap).open(b"hello").await -> Result<File, FsError>`.
+`FsError` is in the file system's terms (`NotFound`, `NotPermitted`,
+`NoSpace`, `Changed`, ...), mapped from the v1 kernel codes by the request
+that produced them; v1 cannot tell a missing file from a missing write
+right on `#remove` (`NotFoundOrNotPermitted`). Services decode into an
+`Incoming` (request, continuation, badge) and answer with
+`protocols::respond(reply, response)`.
+
+## A disk program
+
+A disk program needs only the last two, as in `user/hello`:
+
+```rust
+fn hello(_state: usize, d: &Delivery) {
+    let Some(start) = Started::from(d) else { return };
+    let mut console = start.console;
+    let _ = write!(console, "hello from the disk image\r\n");
+    let _ = start.exit(0);
+}
+```
+
+## Underneath: `rt::exec::call`
+
+`rt::exec` underneath: `call`/`call_buf` ask and turn `#broken` and
+`#error(code)` into a `CallError` (convertible to a kernel `Error` with
+`?`). A `Reply` gives its payload only inside `with_payload(|bytes| ..)`,
+whose closure cannot `.await`, or copies it (`copy_payload`,
+`payload_array`, `payload_str`), so no slice of the receive page outlives
+its delivery. The fs, shell, root (program loader, driver start-up,
+sessions, key checks), sshd and httpd use the typed clients; root's `run`
+loader is one async task. The name server, supervisor and caretakers live
+in `rt`, which `stage-protocols` depends on, so they keep their own
+codecs. The codec tests run on the host:
+`cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple`.
+
+## Changing a protocol
+
+Keep the wire format (version 1) unless every client and service moves
+together; the codec tests pin the layouts. Run them on the host:
+
+```sh
+cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple
+```
+
+Client futures hold copy buffers, so a bigger client future may need a
+bigger `rt::exec::Executor` slot. An oversized task panics at `spawn`, at
+run time, so run the QEMU suite after changing a client.
