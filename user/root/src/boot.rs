@@ -52,7 +52,7 @@ use rt::supervisor::{Child, Event, Supervisor};
 pub const TIMER: CapSlot = CapSlot(0);
 const REPORT: CapSlot = CapSlot(1);
 pub const SPAWN: CapSlot = CapSlot(2);
-const MEMORY: CapSlot = CapSlot(3);
+pub(crate) const MEMORY: CapSlot = CapSlot(3);
 const UART_LINE: CapSlot = CapSlot(4);
 const UART_MMIO: CapSlot = CapSlot(5);
 pub const SELF: CapSlot = CapSlot(6);
@@ -60,7 +60,7 @@ pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
 /// The kernel's trace service (milestone 8).
 const TRACER: CapSlot = CapSlot(8);
 // Only with a disk or a network card:
-const DMA: CapSlot = CapSlot(9);
+pub(crate) const DMA: CapSlot = CapSlot(9);
 // Only with a disk (the register capability moves to a new slot each time
 // the memory actor hands it back):
 const BLK_LINE: CapSlot = CapSlot(11);
@@ -86,7 +86,7 @@ pub struct Boot {
     pub timebase: u64,
     archive_len: usize,
     pub disk: bool,
-    net: bool,
+    pub(crate) net: bool,
     console: CapSlot,
     blk_mmio: CapSlot,
     names: Option<Names>,
@@ -105,7 +105,7 @@ pub struct Boot {
     /// Keys the driver's flow steering. It outlives the driver, so a
     /// restarted driver sends every connection to the same shard as before.
     steer_key: u64,
-    harts: u64,
+    pub(crate) harts: u64,
     /// A shell's `#crash`: the supervisor (0 = blk and fs, 1 = network),
     /// the child and the shell's continuation.
     crash: Option<(usize, usize, CapSlot)>,
@@ -115,7 +115,7 @@ pub struct Boot {
     sessions: bool,
     /// An entropy device (SSH design, step 4), the entropy actor on top of
     /// it, and whether to test it after boot (`demo=entropy`).
-    rng: bool,
+    pub(crate) rng: bool,
     pub entropy: CapSlot,
     entropy_test: bool,
     /// The host key's keeper (SSH design, step 5), and whether to test it
@@ -124,6 +124,11 @@ pub struct Boot {
     keys_test: bool,
     /// No telnet server (`telnet=off` at boot).
     telnet_off: bool,
+    /// A virtio GPU and how many input devices (GUI design), and which
+    /// GUI test to run after boot (`abi::boot::*_TEST` bits).
+    pub gpu: bool,
+    pub inputs: u64,
+    pub gui_test: u64,
     /// A link to another Stage instance (`link=` at boot, `link.rs`).
     link: u64,
 }
@@ -165,6 +170,9 @@ static mut B: Boot = Boot {
     sshkeys: NO_CAP,
     keys_test: false,
     telnet_off: false,
+    gpu: false,
+    inputs: 0,
+    gui_test: 0,
     link: 0,
 };
 
@@ -345,7 +353,7 @@ pub fn grant(to: CapSlot, tag: u64, data: u64, caps: [CapSlot; 2]) -> Result<(),
 /// The user-space ELF loader: a fresh domain with `name` from the initial
 /// archive loaded into it, and an actor at its entry. Returns the domain
 /// (all rights) and the actor (unbadged, all rights).
-async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
+pub(crate) async fn load_program(name: &str) -> Result<(CapSlot, CapSlot), Error> {
     load_under(name, NO_CAP).await
 }
 
@@ -368,7 +376,7 @@ pub async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(
 }
 
 /// `load_program_with`, with the domain's actors kept on hart `home`.
-async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
+pub(crate) async fn load_program_on(name: &str, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
     load_full(name, NO_CAP, kmem, slice_ms, home).await
 }
 
@@ -529,6 +537,9 @@ async fn boot() -> Result<(), &'static str> {
     }
     if b().rng {
         start_entropy().await.map_err(|_| "start the entropy source")?;
+    }
+    if b().gpu {
+        crate::gui::start().await.map_err(|_| "start the GUI")?;
     }
     start_sshkeys().await.map_err(|_| "start the host key keeper")?;
     if b().net {
@@ -1001,6 +1012,10 @@ async fn boot_task() {
     if b().keys_test {
         crate::keys::test().await;
     }
+    if b().gpu {
+        // A GUI demo's test, or the terminal when the screen is shown.
+        crate::gui::test().await;
+    }
     if b().link != 0 && b().net {
         crate::link::start(b().link);
     }
@@ -1069,6 +1084,9 @@ pub fn handle(d: &'static Delivery) {
         b.entropy_test = d.data[2] & 16 != 0;
         b.keys_test = d.data[2] & 32 != 0;
         b.telnet_off = d.data[2] & 64 != 0;
+        b.gpu = d.data[2] & rt::abi::boot::GPU != 0;
+        b.inputs = (d.data[2] >> rt::abi::boot::INPUT_SHIFT) & 3;
+        b.gui_test = d.data[2] & (rt::abi::boot::GPU_TEST | rt::abi::boot::WINDOWS_TEST | rt::abi::boot::INPUT_TEST | rt::abi::boot::TERM_TEST);
         b.harts = d.data[3].max(1);
         b.link = d.data[4];
         println!(

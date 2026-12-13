@@ -186,6 +186,24 @@ pub mod names {
     pub const LOOKUP: u64 = 1 << 63 | 0x4a3e_10;
 }
 
+/// Bits of the `devices` word in the kernel's `#boot` to the root actor
+/// that the GUI design added (bits 0 to 6 are older: disk, network card,
+/// session test, entropy device, entropy test, key test, no telnet).
+pub mod boot {
+    /// A virtio GPU is there (GUI design, step 1).
+    pub const GPU: u64 = 1 << 7;
+    /// How many virtio input devices there are (0 to 2), at this bit.
+    pub const INPUT_SHIFT: u64 = 8;
+    /// `demo=gpu`: show a test pattern after boot for the host to check.
+    pub const GPU_TEST: u64 = 1 << 10;
+    /// `demo=windows`: two client windows on the compositor (step 2).
+    pub const WINDOWS_TEST: u64 = 1 << 11;
+    /// `demo=input`: keys and clicks from the host reach a window (step 3).
+    pub const INPUT_TEST: u64 = 1 << 12;
+    /// `demo=term`: the shell in a terminal window (step 4).
+    pub const TERM_TEST: u64 = 1 << 13;
+}
+
 /// Why a monitored actor went down (`#down(reason)`, badge of the monitor).
 pub mod down {
     /// Stopped with `#stop`, or by the kernel.

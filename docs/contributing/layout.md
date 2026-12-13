@@ -57,15 +57,18 @@ www/          files the web server serves (copied onto the disk)
 ```
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
-              nameserver.rs, proxy.rs, and the typed clients fs.rs, console.rs,
-              program.rs, domain.rs, and bridge.rs (link proxies, the bridge client)
+              nameserver.rs, proxy.rs, gfx.rs (drawing) and font.rs, and the
+              typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
+              display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
-              fs, blk, domain, console, program, names, caretaker, proxy and
-              grant tables, bridge.rs, and link.rs (the frames between bridges)
+              fs, blk, domain, console, program, names, caretaker, proxy,
+              grant, gpu, display and input tables, bridge.rs, and link.rs (the
+              frames between bridges)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs,
-              link.rs = the link= checks and lecho)
+              link.rs = the link= checks and lecho), gui.rs (the GPU driver at
+              boot, the GUI demos' checks)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
 blk/          virtio-blk driver
@@ -75,6 +78,11 @@ tcpip/        the TCP/IP stack shard: tcp.rs, tcp/rings.rs (socket rings), fring
 echod/        echo service on TCP and UDP port 7
 httpd/        the web server on port 80
 rng/          virtio-rng driver
+gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
+input/        virtio-input driver (keyboard or tablet), events with credit
+compositor/   the compositor: display actor, window actors, composition
+winapp/       a small windowed app for the GUI demos
+term/         a terminal window running a shell
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

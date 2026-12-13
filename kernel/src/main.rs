@@ -54,19 +54,33 @@ pub struct Services {
     pub net: Option<(dtb::Region, actor::ActorId)>,
     /// The first virtio entropy device (SSH design, step 4), the same way.
     pub rng: Option<(dtb::Region, actor::ActorId)>,
+    /// The first virtio GPU (GUI design, step 1), the same way.
+    pub gpu: Option<(dtb::Region, actor::ActorId)>,
+    /// The first two virtio input devices (GUI design, step 3): QEMU's
+    /// keyboard and tablet, in the order the device tree lists them.
+    pub input: [Option<(dtb::Region, actor::ActorId)>; 2],
     /// The trace service (milestone 8).
     pub trace: Option<actor::ActorId>,
 }
 
 /// Find the first virtio-mmio slot with device `id` behind it (magic
-/// "virt"; 1 is a network card, 2 a block device, 4 an entropy source). Empty slots report
-/// device ID 0.
+/// "virt"; 1 is a network card, 2 a block device, 4 an entropy source,
+/// 16 a GPU, 18 an input device). Empty slots report device ID 0.
 fn find_virtio(info: &dtb::BootInfo, id: u32) -> Option<(dtb::Region, usize)> {
-    info.virtio.iter().zip(info.virtio_irq.iter()).find_map(|(r, irq)| {
-        let (r, irq) = ((*r)?, (*irq)?);
-        let regs = mem::phys_to_virt(r.base);
-        (arch::read32(regs) == 0x7472_6976 && arch::read32(regs + 8) == id).then_some((r, irq))
-    })
+    find_virtio_nth(info, id, 0)
+}
+
+/// The `n`th virtio-mmio slot with device `id` behind it.
+fn find_virtio_nth(info: &dtb::BootInfo, id: u32, n: usize) -> Option<(dtb::Region, usize)> {
+    info.virtio
+        .iter()
+        .zip(info.virtio_irq.iter())
+        .filter_map(|(r, irq)| {
+            let (r, irq) = ((*r)?, (*irq)?);
+            let regs = mem::phys_to_virt(r.base);
+            (arch::read32(regs) == 0x7472_6976 && arch::read32(regs + 8) == id).then_some((r, irq))
+        })
+        .nth(n)
 }
 
 pub static SERVICES: spin::Once<Services> = spin::Once::new();
@@ -137,7 +151,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     demos::TELNET_OFF.store(info.arg("telnet") == Some("off"), core::sync::atomic::Ordering::Relaxed);
     demos::LINK.store(demos::link_arg(info.arg("link")), core::sync::atomic::Ordering::Relaxed);
     // demo=shell runs the console driver in user mode instead.
-    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link");
+    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term");
     let mut console = None;
     let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
@@ -166,10 +180,22 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         kprintln!("virtio: entropy device @ {:#x}, irq {irq}", r.base);
         rng = Some((r, actor::spawn(irq::line(irq))));
     }
+    let mut gpu = None;
+    if let (Some(_), Some((r, irq))) = (info.plic, find_virtio(info, 16)) {
+        kprintln!("virtio: GPU @ {:#x}, irq {irq}", r.base);
+        gpu = Some((r, actor::spawn(irq::line(irq))));
+    }
+    let mut input = [None; 2];
+    for (k, slot) in input.iter_mut().enumerate() {
+        if let (Some(_), Some((r, irq))) = (info.plic, find_virtio_nth(info, 18, k)) {
+            kprintln!("virtio: input device @ {:#x}, irq {irq}", r.base);
+            *slot = Some((r, actor::spawn(irq::line(irq))));
+        }
+    }
     let tracer = actor::spawn(trace::behaviour());
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, rng, trace: Some(tracer) });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, rng, gpu, input, trace: Some(tracer) });
 
     demos::start(hart, demo, info.timebase_hz);
 

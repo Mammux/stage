@@ -31,11 +31,15 @@ runs every demo that needs no typing or network in one boot.
 | `ssh` | the host's OpenSSH against Stage's SSH server (`demo=ssh logins` adds 100 logins) |
 | `keys` | the SSH key keeper and the cryptography |
 | `entropy` | the entropy actor on virtio-rng |
+| `gpu` | the virtio-gpu driver shows a test pattern; the host checks it in a screendump |
+| `input` | the keyboard and tablet drivers: the host clicks, types and drags a window through QMP |
+| `term` | a terminal window running a shell; the host types commands through QMP and reads the screen |
+| `windows` | the compositor: two apps' windows, stacking, focus, labels, and a window that closes when its app's domain dies |
 | `link` | two instances linked by bridges; the test boots both and freezes one (`cargo xtask test` only) |
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
 
 Other boot arguments: `slice=N` (default handler slice in ms; the tests
-use 100), `trace=on`, `telnet=off`, `link=listen` or `link=connect:PORT`
+use 100), `trace=on`, `telnet=off`, `gui=on` (set by `cargo xtask run --gui`), `link=listen` or `link=connect:PORT`
 (start a bridge, see [the guide](../guide/networking.md#linking-two-instances)), and for `demo=shell` the test
 `disk=keep`, which boots three times on one writable disk.
 
@@ -69,6 +73,10 @@ treat single figures as rough.
 | ssh, the host's OpenSSH client against Stage's SSH server | `mlkem768x25519-sha256` and `curve25519-sha256` both reach user authentication, with the host key from `target/ssh/known_hosts` and `server-sig-algs`; a key not in `authorized_keys` is refused; two sessions at once, a with the user key (hybrid exchange) and b with the admin key (curve25519): a lists the disk, runs `hello`, is refused `revoke`, `names` and `write`; b gets `names` and may `write` and `revoke`; `crash ssh` on the console kills a's connection actor's domain, a's client ends, b still runs `hello`, and `exit` ends b with status 0; a connection that never logs in is closed after 30 s; as many frames are in use afterwards as before | same |
 | telnet, two telnet sessions from the host while the console shell runs | session a is offered echo, lists the disk, runs `hello`, is refused `revoke`, and `exit` closes its connection; session b is dropped while `hello` runs; both sessions end with 6 caretakers revoked and 2 domains killed, and as many frames are in use afterwards as before | same |
 | ssh logins, limits, the trace, numbers and 100 logins in a row | four half-open connections from one address are served and a fifth is closed at once; a login with `trace on` shows `#logged_in` and `#ended` in the dump; 100 logins in a row (user key, hybrid exchange) all reach the prompt and exit; one admin session runs `hello` ten times and `spew` (1 MiB of output); afterwards the console's `mem` shows the same frames in use, actors and domains as before. Numbers (`-smp 1`, debug kernel): login to prompt, including the `ssh` process start, mean 76 ms (61 to 108); `run hello` 19 ms; 1 MiB of output in 0.20 s, ~4.9 MiB/s. `-smp 4`: 89 ms, 19 ms, ~5.0 MiB/s | same |
+| gpu, the virtio-gpu driver and a test pattern drawn by the root actor | the screendump is 1024 × 768 and the four quadrants and the centre have the colours drawn | same |
+| windows, two apps open overlapping 320 × 200 windows on the compositor | 10 of 10 checks in the guest: each surface shows, the second is on top with the focused title bar, both labels drawn, border and desktop; killing the second app's domain closes its window and shows the first beneath; the host's screendump agrees | same |
+| input, one app's window; the host clicks in it, types `hi` and Enter, and drags it 200 pixels by its title bar | the app reports the click at 100,100 and the typed line; the screendump shows the window moved, focused, with the mark and the text, and the desktop where it was | same |
+| term, a terminal window and its shell; the host types `ls`, `run hello` and `exit` | the host reads `file(s)`, `exited with code 0` and `[shell exited]` off the screen; the root actor's 6 checks of the grid pass | same |
 | keys, the host key's keeper and the SSH cryptography in the guest | 13 of 13 checks: the keeper gives its public key and signs 32 bytes, refuses 31 and 33, ignores a `#start` from a client; the secrets page is wiped; the disk has `authorized_keys` and no host key; the bench domain's stacks grow to 48 KiB; all five crypto steps agree with themselves. `cargo xtask test` checks the key is the one in `target/ssh` and the signature on the host. Times (`-smp 1`, user code always optimised): hybrid key exchange both sides ~21 ms, X25519 server side ~0.8 ms, Ed25519 sign ~4.5 ms, check ~2.5 ms, 32 KiB sealed and opened ~7 ms | same |
 
 A full `demo=all` run on 4 harts delivers over a million messages with

@@ -124,14 +124,27 @@ async fn frames() -> u64 {
 async fn session(server: CapSlot, i: usize) -> Option<(CapSlot, CapSlot)> {
     let (dom, shell) = load_under("shell", server).await.ok()?;
     let mint = |badge: u64, r: u8| rt::mint(SELF, badge | i as u64, r).unwrap_or(NO_CAP);
+    let tty = [mint(TTY, rights::SEND), mint(TTY, rights::SEND | rights::GRANT), mint(BYE, rights::SEND)];
+    if let Err(e) = user_shell(shell, dom, tty) {
+        println!("sessions: wiring session {} failed: {}", i, e);
+        return None;
+    }
+    Some((dom, shell))
+}
+
+/// Wire a shell loaded into domain `dom` with the `user` profile: its
+/// terminal is `tty` (console, tty with GRANT for the programs it runs,
+/// report), then the timer, spawn and memory actors, its own domain, the
+/// root actor's user badge and the file system. Takes the `tty`
+/// capabilities; tells the shell it is ready.
+pub fn user_shell(shell: CapSlot, dom: CapSlot, tty: [CapSlot; 3]) -> Result<(), &'static str> {
     // Capabilities with GRANT are copied when sent, not moved: drop ours
     // afterwards, or the session's domain could never be freed.
-    let tty = mint(TTY, rights::SEND | rights::GRANT);
     let own = only(dom, rights::SPAWN | rights::GRANT);
     let wired = (|| {
         grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start")?;
-        named(shell, [(tag!("console"), mint(TTY, rights::SEND)), (tag!("tty"), tty)])?;
-        named(shell, [(tag!("report"), mint(BYE, rights::SEND)), (tag!("timer"), only(TIMER, rights::SEND))])?;
+        named(shell, [(tag!("console"), tty[0]), (tag!("tty"), tty[1])])?;
+        named(shell, [(tag!("report"), tty[2]), (tag!("timer"), only(TIMER, rights::SEND))])?;
         named(shell, [(tag!("spawn"), only(SPAWN, rights::SEND)), (tag!("domain"), own)])?;
         named(shell, [(tag!("memory"), only(MEMORY, rights::SEND)), (tag!("root"), client(SELF, ROOT_USER & !CLIENT))])?;
         if b().disk {
@@ -139,13 +152,9 @@ async fn session(server: CapSlot, i: usize) -> Option<(CapSlot, CapSlot)> {
         }
         ready(shell).map_err(|_| "ready")
     })();
-    let _ = rt::drop_cap(tty);
+    let _ = rt::drop_cap(tty[1]);
     let _ = rt::drop_cap(own);
-    if let Err(e) = wired {
-        println!("sessions: wiring session {} failed: {}", i, e);
-        return None;
-    }
-    Some((dom, shell))
+    wired.map(|_| ())
 }
 
 struct Checks {

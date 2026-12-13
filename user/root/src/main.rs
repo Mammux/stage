@@ -14,6 +14,7 @@ mod proxies;
 mod revoke;
 mod run;
 mod entropy;
+mod gui;
 mod keys;
 mod link;
 mod sessions;

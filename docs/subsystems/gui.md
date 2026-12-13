@@ -1,0 +1,179 @@
+# The GUI: GPU, compositor and windows
+
+For contributors working on `user/gpu`, the compositor and the GUI parts
+of `rt` (`rt::gpu`, `rt::gfx`). The design, with the choices behind it,
+is the GUI design document (see
+[history/design-docs.md](../history/design-docs.md)). How to see the
+screen is in [guide/getting-started.md](../guide/getting-started.md).
+
+No kernel code is involved beyond finding the devices: the kernel looks
+for a virtio GPU (device ID 16) and up to two virtio input devices
+(ID 18) and hands their registers and IRQ lines to the root actor, after
+the disk's, the network card's and the entropy device's. The `#boot`
+message's `devices` word says which are there (`abi::boot`).
+
+## The GPU driver (`user/gpu`)
+
+A user-mode virtio-gpu driver for 2D resources only, set up by the root
+actor like the other drivers (`#start`, `#grant`, `#init`).
+
+* **Memory.** Eight DMA pages hold the control queue and the cursor
+  queue, two command slots with their answers, the cursor command and up
+  to 1,024 backing entries. Four more hold the 64 × 64 cursor image. The
+  framebuffer is a buffer capability (`#alloc_buf`), so it is at most
+  1,024 pages: 1024 × 768 at 32 bits needs 768.
+* **Set-up.** `#phys` gives the physical address of every page. The
+  driver asks the device for the display mode (`GET_DISPLAY_INFO`;
+  1024 × 768 if it reports none), creates resource 1 in `B8G8R8X8`,
+  attaches the framebuffer's pages as its backing (physically contiguous
+  runs merged into one entry), sets it as scanout 0 and flushes it.
+  Resource 2 is the cursor, an arrow drawn by the driver.
+* **Requests** (`stage_protocols::gpu`, client `rt::gpu::Gpu`). `#mode`
+  answers with the size, the stride and a writable second capability to
+  the framebuffer (`#share(WRITE)`). `#flush(x, y, w, h)` puts two
+  commands on the control queue, `TRANSFER_TO_HOST_2D` and
+  `RESOURCE_FLUSH`, waits for the interrupt and answers `#ok`; a second
+  `#flush` while one runs gets `#error(Full)`. `#cursor(x, y, visible)`
+  goes on the cursor queue with no answer: `UPDATE_CURSOR` when the
+  cursor appears or disappears, `MOVE_CURSOR` otherwise.
+* **Tasks.** `#init`, `#mode` and `#flush` each run as an `rt::exec`
+  task; a task waiting for the device waits for notification bit 0.
+
+## The compositor (`user/compositor`)
+
+Windows are capabilities. The compositor is one domain whose actors are
+pinned to hart 0, so they never run at the same time and share the scene
+(windows, stacking order, damage) without locks.
+
+* **The core** is the compositor's first actor and also the display
+  actor. The root actor registers a label (`#label(id)`, the name as
+  payload, accepted only through its unbadged capability) and gives each
+  program it starts a SEND capability to the core badged `1 << 63 | id`
+  (`gui::display_for`).
+* **`#window`** brings the app's read-only surface buffer and its event
+  capability. The core checks that the buffer holds the frames, spawns a
+  window actor (state = the window's number), mints a SEND-only
+  capability to it badged with the number, drops its own, and answers
+  `#window(id, x, y)`. Windows open down and to the right of the last.
+* **A window actor** takes `#present`, `#move`, `#raise`, `#title` and
+  `#ack`. When the app drops its window capability or its domain dies,
+  the window actor gets `#unreferenced`: it drops the surface, the event
+  capability and any unanswered present, damages the window's area and
+  ends. No close protocol is needed.
+* **Composition.** Requests add screen rectangles to the damage (one
+  bounding rectangle) and send the core one `#compose`. The core latches
+  the frame each pending `#present` named, redraws the damage back to
+  front 96 rows per handler run (`#band` to itself), asks the GPU driver
+  to `#flush` it, and then answers the presents it latched: the answer
+  is the frame callback. Presents that arrive meanwhile wait for the
+  next composition. The core never waits for an app; it draws each
+  window's last presented frame.
+* **Decorations.** Every window gets a 2-pixel border and a 20-pixel
+  title bar, focused or not, with a close box. The title is the label,
+  in its own colour, then the app's `#title`: an app cannot make its
+  window look like another app's.
+
+The colours are in `rt::display::theme`, which the tests compare pixels
+with.
+
+## Input (`user/input`)
+
+One virtio-input driver per device, each in its own domain: QEMU's
+keyboard and tablet. `#init` reads the device's name and, if it has
+absolute axes (a pointer), their range from the configuration space, and
+fills the event queue with 64 eight-byte buffers. Evdev events become
+`#key(code, down)` (keys other than mouse buttons) and, at each
+`EV_SYN`, one `#pointer(x, y, buttons)` with both axes scaled to
+0..65536 (`stage_protocols::input`).
+
+**Credit.** A driver may have 64 events unacknowledged; the compositor
+returns credit with `#ack(16)`. Out of credit, the driver leaves key
+events in the device's queue and folds pointer motion into the next
+`#pointer`.
+
+**In the compositor.** The root actor gives the compositor a capability
+to each driver (`#input(k)`, for credit) and each driver a capability to
+the compositor badged `INPUT | k`. Keys go to the focused window with
+the shift, control and alt state. The pointer moves the GPU's cursor
+plane, which needs no composition. A left click raises and focuses the
+window under it; on the close box it sends `#close`, on the title bar it
+starts a drag, in the surface it sends the click and keeps the pointer
+for that window until the buttons are released. A click on the desktop
+takes the focus away, and focus changes send `#focus(on)`.
+
+**Event credit for apps.** An app may have 32 events outstanding and
+returns credit with `#ack`. Without credit its key events are dropped
+and counted (`#stats`), and its pointer motion waits as one event for
+the next credit.
+
+## Apps (`rt::display`, `user/winapp`)
+
+`Surface::new` allocates a buffer of one or more frames in the app's
+domain and shares it read-only; `Display::window` opens a window;
+`Window::present(frame, damage)` returns once the frame is on screen,
+when the other frame may be drawn. `rt::display::ascii` maps evdev key codes to
+US-keyboard characters. `winapp` is the demos' app: a window of one
+colour with its name, a line of the text typed into it and a mark where
+it was last clicked.
+
+## The terminal (`user/term`)
+
+A window of 80 × 24 character cells running a shell. The root actor
+starts it like `winapp`, then loads a shell into a domain under the
+terminal's (killing the terminal's domain ends its shell too) and wires
+it with the `user` profile of a remote session
+(`sessions::user_shell`): its `console`, `tty` and `report`
+capabilities lead to the terminal, badged `TTY` and `BYE`. The terminal
+gets a capability to the shell with `#shell`.
+
+* **Output.** `#write` text from the shell, and from programs it runs
+  (they get the `tty`), goes into the grid: printable ASCII, carriage
+  return, newline (which also returns to the first column), backspace
+  and tab; escape sequences are skipped. The grid scrolls at the bottom.
+  `#flush` is answered at once.
+* **Drawing.** The surface has two frames, and each keeps a mask of the
+  rows changed since it was last drawn, so a present redraws only those
+  rows (all of them after a scroll). The cursor is a block, outlined
+  while the window has no focus.
+* **Input.** Keys become characters (`rt::display::ascii`), sent to the
+  shell as `#bytes`. The close box types `exit`; when the shell reports
+  `#done`, the terminal shows `[shell exited]`, and the close box then
+  closes the window.
+* **`#screen`** (unbadged, from its starter) answers the grid as text,
+  one line per row, with `data[0]` set once the shell has exited.
+
+`cargo xtask run --gui` opens one terminal at boot.
+
+## Drawing (`rt::gfx`)
+
+A `Canvas` is a pointer, a size and a stride over 32-bit pixels
+(`0x00RRGGBB`). It fills, outlines and shades rectangles, draws lines,
+blits from another canvas, makes sub-canvases (`view`) and draws text
+from an 8 × 8 public-domain bitmap font with its rows doubled into 8 × 16
+cells (`rt::font`). Every call clips and returns the rectangle it
+changed, which is what a client flushes or presents.
+
+## Testing
+
+`cargo xtask test` gives the GUI demos a virtio-gpu (1024 × 768), a
+virtio keyboard and a virtio tablet, no window, and a QMP socket
+(`target/qmp-<port>.sock`). The host side of each check (`xtask/src/gui.rs`)
+takes screendumps through QMP and compares pixels. A screendump does not
+show the cursor plane.
+
+* `demo=gpu`: the root actor draws four coloured quadrants and a black
+  square into the framebuffer and flushes it; the host checks five
+  pixels. This boot starts no compositor.
+* `demo=windows`: two `winapp`s open overlapping windows. The root actor
+  reads the framebuffer (its own `#mode` share) and checks colours,
+  stacking, focus, labels and border; it kills the second app's domain
+  and waits for its window to go. The host checks the final screen.
+* `demo=input`: one `winapp`. The host clicks in it, types `hi` and
+  Enter and drags it by the title bar through QMP, then checks that it
+  moved, that the mark and the text are drawn and that the app printed
+  what it received.
+* `demo=term`: one terminal. The host types `ls`, `run hello` and `exit`
+  into it through QMP and reads each answer back off the screendump,
+  matching every 8 × 16 cell against the guest's font
+  (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor
+  then checks the grid through `#screen` and ends the boot.
