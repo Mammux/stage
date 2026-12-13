@@ -41,7 +41,7 @@ directions from its "Beyond milestone 8" section:
 | 12 | Reclaiming unreferenced actors | done |
 | 13 | Writable storage: copy-on-write file system, write rights as a capability | done |
 | SSH | Remote shells over telnet and SSH, with login profiles | done |
-| Typed | Typed protocols: `messages!` tables and async clients | done for fs, blk, domain, console and program; `rt`'s own services keep their codecs |
+| Typed | Typed protocols: `messages!` tables (`stage-protocols`, depends on `abi` only) and async clients in `rt` | done for fs, blk, domain, console, program and `rt`'s own name server, caretakers, supervisor, proxies and `#grant` |
 | 14 | Real hardware | not started |
 
 Every pull request is listed in [docs/history/milestones.md](docs/history/milestones.md),

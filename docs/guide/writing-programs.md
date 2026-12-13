@@ -18,7 +18,7 @@ executor, which parks the task and resumes it when the reply arrives.
 #![no_main]
 
 use core::fmt::Write;
-use protocols::program::Started;
+use rt::program::Started;
 use rt::abi::Delivery;
 use rt::exec::Executor;
 
