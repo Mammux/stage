@@ -296,6 +296,8 @@ pub async fn test() {
         winrevoke_test().await
     } else if t & boot::WINRESTART_TEST != 0 {
         winrestart_test().await
+    } else if t & boot::EMBED_TEST != 0 {
+        embed_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -657,5 +659,41 @@ async fn winrestart_test() -> Result<(), &'static str> {
     let one = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0);
     c.check(one == 1 && until(3000, || sampled(&fb, COLOUR_B) == 0).await, "revoking it closes app B's window on the new compositor");
     let _ = (rt::drop_cap(m.framebuffer), a.domain);
+    c.finish()
+}
+
+/// `plugin`'s colour and `winapp`'s placeholder for a plugin that went.
+const PLUGIN_GREEN: u32 = rgb(60, 200, 90);
+const PLACEHOLDER: u32 = rgb(96, 96, 96);
+
+/// `demo=embed` (step 5): an app embeds a plugin from another domain;
+/// the plugin's domain is killed.
+async fn embed_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let host = start_app("host", COLOUR_A, 320, 200).await?;
+    let (pdom, plugin) = load_program("plugin").await.map_err(|_| "load plugin")?;
+    let (r, actor) = (Rect::new(40, 60, 160, 100), host.actor);
+    grant(actor, tag!("spawn"), 0, [only(SPAWN, rights::SEND), NO_CAP]).map_err(|_| "spawn")?;
+    let mut m = Message::with(tag!("plug"), [r.x as u64, r.y as u64, r.w as u64, r.h as u64]);
+    m.caps = [only(plugin, rights::SEND), only(plugin, rights::SEND)];
+    rt::send(actor, NO_CAP, &m).map_err(|_| "plug")?;
+    let _ = rt::drop_cap(plugin);
+    let (m, fb) = screen().await?;
+    let (x, y) = (host.x + r.x, host.y + r.y);
+    let mut c = Checks::new("embed");
+    let shown = until(3000, || fb.get(x + 80, y + 60) == PLUGIN_GREEN).await;
+    c.check(shown, "the plugin's pixels show in its rectangle of the app's window");
+    c.check(fb.get(x, y + 50) == PLUGIN_GREEN && fb.get(x + r.w - 1, y + r.h - 1) == PLUGIN_GREEN, "they fill the rectangle to its edges");
+    c.check(fb.get(x - 1, y + 50) == COLOUR_A && fb.get(x + r.w, y + 50) == COLOUR_A && fb.get(x + 50, y + r.h) == COLOUR_A, "and nothing outside it");
+    // The plugin's domain dies (a crash, or its banker killing it).
+    let _ = Spawn(SPAWN).kill(pdom).await;
+    let placeholder = until(3000, || fb.get(x + 80, y + 60) == PLACEHOLDER).await;
+    c.check(placeholder, "the app hears #down and draws a placeholder in the rectangle");
+    c.check(fb.get(host.x + 10, host.y + 180) == COLOUR_A && fb.get(host.x + 300, host.y + 100) == COLOUR_A, "the rest of the app's window is untouched");
+    let stats = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map_err(|_| "#stats")?;
+    c.check(stats.data[1] == 1, "the app's window stays open");
+    let _ = rt::drop_cap(m.framebuffer);
     c.finish()
 }

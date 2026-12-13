@@ -592,6 +592,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-plugin"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-primes"
 version = "0.1.0"
 dependencies = [

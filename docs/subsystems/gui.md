@@ -188,6 +188,22 @@ caretaker answers `#error(Dead)` until it is retargeted). The surface is
 theirs, so the new window shows the app's last frame. The compositor
 takes `#crash` from the root actor's capability, for the test.
 
+### Embedding a plugin from another domain
+
+An app can show a plugin, an actor in another domain, in a rectangle of
+its window (`winapp`'s `#plug`). The app allocates a buffer for the
+rectangle, gives the plugin a writable copy and a capability back
+(`display::Embed`: `#plugin(width, height, stride)`), and monitors it
+through the spawn actor. The plugin draws and sends `#damage`; the app
+copies the buffer into its surface, presents, and answers the damage
+once the frame is on screen, so the plugin gets the same frame callback
+an app gets from the compositor.
+
+The plugin holds no display capability and reaches no memory of the
+app's but that buffer. When it goes down for any reason, the monitor
+answers `#down` and the app draws a grey placeholder in the rectangle;
+the rest of its window, and the compositor, never notice.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
@@ -231,3 +247,8 @@ show the cursor plane.
   their windows again and are on screen with their labels, that the
   input drivers are wired to the new compositor, and that revoking a
   display still works afterwards.
+* `demo=embed`: one `winapp` embeds a `plugin` in a 160 × 100
+  rectangle. The root actor checks that the plugin's pixels fill exactly
+  that rectangle, kills the plugin's domain, and checks that a
+  placeholder replaces it while the rest of the window and the window
+  itself stay.

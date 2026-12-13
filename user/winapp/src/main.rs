@@ -20,17 +20,40 @@
 //! retrying for up to five seconds while the compositor restarts, and
 //! prints `winapp: window reopened`, or `winapp: no window any more`
 //! when its display capability was revoked.
+//!
+//! Embedding (step 5): `#spawn` with caps [spawn actor], then `#plug(x,
+//! y, w, h)` with caps [a plugin actor, the same plugin again] makes the
+//! app allocate a `w` × `h` buffer, give the plugin a writable copy
+//! (`#plugin`) with a capability back (badge `EMBED`) and monitor it. The
+//! plugin's `#damage` redraws the window with the buffer copied into that
+//! rectangle and is answered once on screen. When the plugin goes down,
+//! the app draws a grey placeholder there instead and prints `winapp:
+//! plugin down, placeholder drawn`; the rest of the window is untouched.
 #![no_std]
 #![no_main]
 
-use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::display::{ascii, events_cap, reopen, Display, Event, Surface, Window, SHIFT};
+use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use rt::domain::{Memory, Spawn};
+use rt::gfx::{rgb, Canvas};
+use rt::display::{ascii, events_cap, reopen, Display, Embed, Event, Response, Surface, Window, SHIFT};
 use rt::exec::Executor;
 use rt::gfx::Rect;
 use rt::protocols::input::BUTTON_LEFT;
 
 /// The badge on the event capability the app gives the compositor.
 const EVENTS: u64 = 1 << 63 | 0xe7;
+/// The badge on the capability the app gives an embedded plugin.
+const EMBED: u64 = 1 << 63 | 0xeb;
+/// What an embedded plugin's rectangle shows once the plugin is gone.
+pub const PLACEHOLDER: u32 = rgb(96, 96, 96);
+
+/// An embedded plugin's rectangle in the surface and its buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum Plug {
+    None,
+    Live,
+    Down,
+}
 const LINE_MAX: usize = 36;
 
 struct App {
@@ -57,6 +80,12 @@ struct App {
     timebase: u64,
     /// The user closed the window: do not open it again.
     closing: bool,
+    spawn: CapSlot,
+    plug: Plug,
+    plug_rect: Rect,
+    plug_canvas: Option<Canvas>,
+    /// The plugin's `#damage` waiting for the frame that shows it.
+    plug_damage: CapSlot,
 }
 
 static mut A: App = App {
@@ -80,14 +109,19 @@ static mut A: App = App {
     timer: NO_CAP,
     timebase: 0,
     closing: false,
+    spawn: NO_CAP,
+    plug: Plug::None,
+    plug_rect: Rect::EMPTY,
+    plug_canvas: None,
+    plug_damage: NO_CAP,
 };
-static mut EXEC: Executor<4, 48> = Executor::new();
+static mut EXEC: Executor<6, 48> = Executor::new();
 
 fn a() -> &'static mut App {
     unsafe { &mut *core::ptr::addr_of_mut!(A) }
 }
 
-fn exec() -> &'static mut Executor<4, 48> {
+fn exec() -> &'static mut Executor<6, 48> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -102,7 +136,53 @@ fn draw(k: u32) -> Rect {
     if let Some((x, y)) = a.mark {
         c.fill(Rect::new(x - 3, y - 3, 7, 7), 0);
     }
+    let r = a.plug_rect;
+    match (a.plug, a.plug_canvas) {
+        (Plug::Live, Some(p)) => {
+            c.blit(&p, p.bounds(), r.x, r.y);
+        }
+        (Plug::Down, _) => {
+            c.fill(r, PLACEHOLDER);
+            c.text(r.x + 8, r.y + 8, b"plugin gone", 0, None);
+        }
+        _ => {}
+    }
     d
+}
+
+/// Embed a plugin in `r`: a buffer for it, a writable copy and a
+/// capability back for the plugin, and a monitor on it.
+async fn embed(r: Rect, plugin: CapSlot, watch: CapSlot) {
+    let a = a();
+    let stride = r.w as u32 * 4;
+    let pages = (stride as u64 * r.h as u64).div_ceil(4096);
+    let set_up = async {
+        let m = Memory(a.memory);
+        let (buf, addr) = m.alloc_buf(a.domain, pages).await?;
+        let (_buf, copy) = m.share(buf, rights::WRITE).await?;
+        let a = crate::a();
+        // SAFETY: mapped while we hold the buffer.
+        a.plug_canvas = Some(unsafe { Canvas::new(addr, r.w as u32, r.h as u32, stride) });
+        a.plug_rect = r;
+        a.plug = Plug::Live;
+        let host = rt::mint(a.me, EMBED, rights::SEND)?;
+        let m = Embed::Start { width: r.w as u64, height: r.h as u64, stride: stride as u64, buffer: copy, host }.encode().message;
+        rt::send(plugin, NO_CAP, &m)?;
+        Spawn(a.spawn).monitor(watch)
+    };
+    let Ok(down) = set_up.await else {
+        rt::println!("winapp: could not embed the plugin");
+        return;
+    };
+    down.await;
+    // The plugin is gone, whatever the reason.
+    let a = crate::a();
+    a.plug = Plug::Down;
+    if a.plug_damage != NO_CAP {
+        let _ = rt::drop_cap(core::mem::replace(&mut a.plug_damage, NO_CAP));
+    }
+    rt::println!("winapp: plugin down, placeholder drawn");
+    changed();
 }
 
 async fn open() -> Result<Window, Error> {
@@ -131,6 +211,10 @@ async fn paint() {
         }
         let a = crate::a();
         a.shown = k;
+        // A plugin's damage that this frame showed.
+        if a.plug_damage != NO_CAP {
+            let _ = rt::respond(core::mem::replace(&mut a.plug_damage, NO_CAP), Response::Ok);
+        }
         if !a.dirty {
             break;
         }
@@ -247,6 +331,19 @@ fn app(_state: usize, d: &'static Delivery) {
             a.me = rt::keep(d.caps[1]).expect("own cap");
             return;
         }
+        t if t == tag!("spawn") => {
+            a.spawn = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+            return;
+        }
+        t if t == tag!("plug") && d.badge == 0 => {
+            let r = Rect::new(d.data[0] as i32, d.data[1] as i32, d.data[2] as i32, d.data[3] as i32);
+            let fits = r.intersect(&Rect::new(0, 0, a.width as i32, a.height as i32)) == r && !r.is_empty();
+            let (Ok(plugin), Ok(watch)) = (rt::keep(d.caps[0]), rt::keep(d.caps[1])) else { return };
+            if fits && a.plug == Plug::None && a.spawn != NO_CAP {
+                let _ = exec().spawn(embed(r, plugin, watch));
+            }
+            return;
+        }
         t if t == tag!("timer") => {
             a.timer = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
             a.timebase = d.data[0];
@@ -271,6 +368,21 @@ fn app(_state: usize, d: &'static Delivery) {
             return;
         }
         _ => {}
+    }
+    if d.badge == EMBED {
+        if let Ok(Some(Embed::Damage { .. })) = Embed::decode(d, &[]) {
+            // One frame at a time: a second damage before the first is
+            // shown is answered with that frame too.
+            if a.plug == Plug::Live && a.plug_damage == NO_CAP {
+                if let Ok(k) = rt::keep(d.reply) {
+                    a.plug_damage = k;
+                }
+            } else {
+                let _ = rt::respond(d.reply, Response::Ok);
+            }
+            changed();
+        }
+        return;
     }
     if d.badge == EVENTS {
         if let Ok(Some(e)) = Event::decode(d, &[]) {

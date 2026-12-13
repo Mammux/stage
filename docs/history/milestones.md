@@ -46,7 +46,8 @@ build log next to this file if the work had steps worth recording).
 | Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | 2026-12-13 |
 | Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | 2026-12-13 |
 | Link | Messages between instances: TCP `#connect`, the link wire format, bridge and proxies, `link=` at boot, `demo=link` (six steps) | #29 | |
-| GUI | virtio-gpu driver, compositor with windows as capabilities, keyboard and tablet, terminal window (four steps) | #30 | |
+| GUI | virtio-gpu driver, compositor with windows as capabilities, keyboard and tablet, terminal window (four steps) | #30 | 2026-12-13 |
+| GUI step 5 | Capability features: revoking a display, restarting the compositor, embedding a plugin | #31 | |
 
 ## Decisions worth remembering
 
