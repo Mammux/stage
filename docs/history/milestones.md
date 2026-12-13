@@ -45,7 +45,7 @@ build log next to this file if the work had steps worth recording).
 | Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
 | Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | 2026-12-13 |
 | Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | 2026-12-13 |
-| Link | Messages between instances: TCP `#connect`, the link wire format, bridge and proxies, `link=` at boot, `demo=link` (six steps) | | |
+| Link | Messages between instances: TCP `#connect`, the link wire format, bridge and proxies, `link=` at boot, `demo=link` (six steps) | #29 | |
 
 ## Decisions worth remembering
 
