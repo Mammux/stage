@@ -13,11 +13,13 @@
 mod macros;
 
 pub mod blk;
+pub mod bridge;
 pub mod caretaker;
 pub mod console;
 pub mod domain;
 pub mod fs;
 pub mod grant;
+pub mod link;
 pub mod names;
 pub mod program;
 pub mod proxy;

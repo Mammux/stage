@@ -49,9 +49,9 @@ use rt::println;
 use rt::supervisor::{Child, Event, Supervisor};
 
 // Slots the kernel fills before `#boot`.
-const TIMER: CapSlot = CapSlot(0);
+pub const TIMER: CapSlot = CapSlot(0);
 const REPORT: CapSlot = CapSlot(1);
-const SPAWN: CapSlot = CapSlot(2);
+pub const SPAWN: CapSlot = CapSlot(2);
 const MEMORY: CapSlot = CapSlot(3);
 const UART_LINE: CapSlot = CapSlot(4);
 const UART_MMIO: CapSlot = CapSlot(5);
@@ -124,6 +124,17 @@ pub struct Boot {
     keys_test: bool,
     /// No telnet server (`telnet=off` at boot).
     telnet_off: bool,
+    /// A link to another Stage instance (`link=` at boot, `link.rs`).
+    link: u64,
+}
+
+impl Boot {
+    pub fn names(&self) -> Option<Names> {
+        self.names
+    }
+    pub fn net_stack(&self) -> CapSlot {
+        self.net_stack
+    }
 }
 
 static mut B: Boot = Boot {
@@ -154,6 +165,7 @@ static mut B: Boot = Boot {
     sshkeys: NO_CAP,
     keys_test: false,
     telnet_off: false,
+    link: 0,
 };
 
 static mut EXEC: Executor<4, 192> = Executor::new();
@@ -351,7 +363,7 @@ pub async fn load_with(name: &str, parent: CapSlot, slice_ms: u64) -> Result<(Ca
 
 /// `load_program` with a kernel-memory quota (`kmem` bytes) and a handler
 /// slice (`slice_ms`) other than the defaults (0 for the default).
-async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
+pub async fn load_program_with(name: &str, kmem: u64, slice_ms: u64) -> Result<(CapSlot, CapSlot), Error> {
     load_full(name, NO_CAP, kmem, slice_ms, None).await
 }
 
@@ -738,7 +750,7 @@ fn load_for(d: &Delivery) {
 const NET_SLICE_MS: u64 = 100;
 
 /// Kernel-memory quota of the network stack's and services' domains.
-const NET_KMEM: u64 = 4 << 20;
+pub const NET_KMEM: u64 = 4 << 20;
 
 fn net_slots() -> (CapSlot, CapSlot) {
     let first = if b().disk { 12 } else { 10 };
@@ -989,6 +1001,9 @@ async fn boot_task() {
     if b().keys_test {
         crate::keys::test().await;
     }
+    if b().link != 0 && b().net {
+        crate::link::start(b().link);
+    }
 }
 
 /// `#crash` from the shell: make the named child fault, and answer once
@@ -1036,7 +1051,7 @@ fn crash(d: &Delivery) {
 }
 
 pub fn handle(d: &'static Delivery) {
-    if exec().deliver(d) {
+    if exec().deliver(d) || crate::link::deliver(d) {
         return;
     }
     if crate::sessions::handle(d) {
@@ -1055,6 +1070,7 @@ pub fn handle(d: &'static Delivery) {
         b.keys_test = d.data[2] & 32 != 0;
         b.telnet_off = d.data[2] & 64 != 0;
         b.harts = d.data[3].max(1);
+        b.link = d.data[4];
         println!(
             "root: booting from a {} byte archive{}{}",
             b.archive_len,

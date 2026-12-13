@@ -78,7 +78,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "timer" => timer_demo(cx, done),
         "echo" => echo(cx, done),
         "user" => user_demo(cx, done),
-        "shell" | "net" | "telnet" | "ssh" => shell_demo(cx, done, tb, 0),
+        "shell" | "net" | "telnet" | "ssh" | "link" => shell_demo(cx, done, tb, 0),
         "sessions" => shell_demo(cx, done, tb, 4),
         "entropy" => shell_demo(cx, done, tb, 16),
         "keys" => shell_demo(cx, done, tb, 32),
@@ -424,6 +424,21 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// `telnet=off` at boot: root starts no telnet server (SSH design, step 3).
 pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// `link=listen` or `link=connect:PORT` at boot (networked messages):
+/// root starts a bridge that waits for a peer on TCP port 4433, or
+/// connects to the host's PORT (10.0.2.2), which the peer's QEMU forwards
+/// to its port 4433. Passed on as `#boot`'s data word 4: 1 for listen,
+/// 2 | PORT << 8 for connect, 0 for neither.
+pub static LINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn link_arg(arg: Option<&str>) -> u64 {
+    match arg {
+        Some("listen") => 1,
+        Some(a) => a.strip_prefix("connect:").and_then(|p| p.parse::<u16>().ok()).map_or(0, |p| 2 | (p as u64) << 8),
+        None => 0,
+    }
+}
+
 fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6;
     use crate::cap::Cap;
@@ -481,7 +496,8 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     }
     let devices = svc.blk.is_some() as u64 | (svc.net.is_some() as u64) << 1 | (svc.rng.is_some() as u64) << 3 | test;
     let harts = crate::sched::harts().len() as u64;
-    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices, harts])).unwrap();
+    let link = LINK.load(core::sync::atomic::Ordering::Relaxed);
+    cx.send(root, None, Message::with(tag!("boot"), [archive.len() as u64, tb, devices, harts, link])).unwrap();
 }
 
 /// Milestone 8: monitor, intention and serializer proxies from `rt::proxy`

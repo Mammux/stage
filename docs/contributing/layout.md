@@ -58,13 +58,14 @@ www/          files the web server serves (copied onto the disk)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
               nameserver.rs, proxy.rs, and the typed clients fs.rs, console.rs,
-              program.rs, domain.rs
+              program.rs, domain.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
               fs, blk, domain, console, program, names, caretaker, proxy and
-              grant tables
+              grant tables, bridge.rs, and link.rs (the frames between bridges)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load), keys.rs, and the user-mode demos (main.rs = demo=user,
-              proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs)
+              proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs,
+              link.rs = the link= checks and lecho)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
 blk/          virtio-blk driver
@@ -78,6 +79,7 @@ entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor
 sshd/         the SSH server and connection actor
+bridge/       a link between two instances: one TCP connection, exports, imports, questions
 cryptobench/  checks and times sshcrypto in the guest (demo=keys)
 hello/        disk program: a greeting
 primes/       disk program: the first N primes
