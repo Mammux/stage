@@ -26,7 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build_keys.rs");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../sockring/src").display());
@@ -92,9 +92,9 @@ fn main() {
     fs::write(disk, img).unwrap();
 }
 
-const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-httpd", "stage-rng", "stage-entropy", "stage-sshkeys", "stage-cryptobench", "stage-telnetd", "stage-sshd", "stage-spew", "stage-primes"];
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-httpd", "stage-rng", "stage-entropy", "stage-sshkeys", "stage-cryptobench", "stage-telnetd", "stage-sshd", "stage-bridge", "stage-spew", "stage-primes"];
 /// Programs packed into the initial archive.
-const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd"];
+const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge"];
 /// Programs on the disk image.
 const DISK_PROGRAMS: &[&str] = &["hello", "spew", "primes"];
 const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";

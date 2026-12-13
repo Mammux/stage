@@ -13,6 +13,7 @@
 mod macros;
 
 pub mod blk;
+pub mod bridge;
 pub mod caretaker;
 pub mod console;
 pub mod domain;
