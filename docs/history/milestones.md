@@ -44,7 +44,7 @@ build log next to this file if the work had steps worth recording).
 | Typed | Typed protocols: `messages!`, async clients, `rt::exec::call` (seven steps) | #25 | 2026-12-12 |
 | Typed | Typed console writes and program exit; `primes N` | #26 | 2026-12-12 |
 | Docs | Documentation split into guide, reference, subsystems, contributing and history | #27 | 2026-12-13 |
-| GUI | virtio-gpu driver, compositor with windows as capabilities, keyboard and tablet, terminal window (four steps) | #PR | |
+| GUI | virtio-gpu driver, compositor with windows as capabilities, keyboard and tablet, terminal window (four steps) | #30 | |
 | Typed | `stage-protocols` depends on `abi` only; clients move into `rt`; rt's name server, caretakers, supervisor, proxies and `#grant` use tables | #28 | |
 
 ## Decisions worth remembering
