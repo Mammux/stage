@@ -1,9 +1,10 @@
 //! A terminal window (GUI design, step 4): the shell, in a window.
 //!
-//! Set-up by its starter (the root actor), as for `winapp`: `#start` with
-//! caps [display, memory actor], `#grant` with caps [own domain (MAP),
-//! own actor (SEND, for events)], then `#open` with a continuation, which
-//! opens an 80 × 24 window and answers `#opened(id, x, y)`. The starter
+//! Set-up by its starter (the root actor), as for `winapp`: `#start(cols,
+//! rows)` with caps [display, memory actor], `#grant` with caps [own
+//! domain (MAP), own actor (SEND, for events)], then `#open` with a
+//! continuation, which opens a window of `cols` × `rows` cells (at most
+//! 80 × 24, the most for 0) and answers `#opened(id, x, y)`. The starter
 //! then loads a shell in a domain under the terminal's, gives it
 //! capabilities to this actor as its `console` and `tty` (badge `TTY`)
 //! and `report` (badge `BYE`), and sends the terminal `#shell` with a
@@ -40,6 +41,7 @@ const EVENTS: u64 = 1 << 63 | 0xe7;
 const TTY: u64 = 1 << 63 | 1;
 const BYE: u64 = 1 << 63 | 2;
 
+/// The largest grid; a smaller screen gets fewer cells (`#start`).
 const COLS: usize = 80;
 const ROWS: usize = 24;
 /// Space around the grid, in pixels.
@@ -65,6 +67,9 @@ struct Term {
     surface: Option<Surface>,
     window: Option<Window>,
     grid: [[u8; COLS]; ROWS],
+    /// The grid in use: at most `COLS` × `ROWS`, fewer on a small screen.
+    cols: usize,
+    rows: usize,
     row: usize,
     col: usize,
     escape: Escape,
@@ -92,6 +97,8 @@ static mut T: Term = Term {
     surface: None,
     window: None,
     grid: [[b' '; COLS]; ROWS],
+    cols: COLS,
+    rows: ROWS,
     row: 0,
     col: 0,
     escape: Escape::None,
@@ -116,11 +123,17 @@ fn exec() -> &'static mut Executor<4, 48> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
-const WIDTH: u32 = (COLS as i32 * CHAR_W + 2 * PAD) as u32;
-const HEIGHT: u32 = (ROWS as i32 * CHAR_H + 2 * PAD) as u32;
+/// The surface's size for the grid in use.
+fn width() -> u32 {
+    (t().cols as i32 * CHAR_W + 2 * PAD) as u32
+}
+
+fn height() -> u32 {
+    (t().rows as i32 * CHAR_H + 2 * PAD) as u32
+}
 
 fn row_rect(r: usize) -> Rect {
-    Rect::new(0, PAD + r as i32 * CHAR_H, WIDTH as i32, CHAR_H)
+    Rect::new(0, PAD + r as i32 * CHAR_H, width() as i32, CHAR_H)
 }
 
 impl Term {
@@ -131,19 +144,19 @@ impl Term {
 
     fn newline(&mut self) {
         self.col = 0;
-        if self.row + 1 < ROWS {
+        if self.row + 1 < self.rows {
             self.touch(self.row);
             self.row += 1;
             self.touch(self.row);
             return;
         }
-        self.grid.copy_within(1.., 0);
-        self.grid[ROWS - 1] = [b' '; COLS];
+        self.grid.copy_within(1..self.rows, 0);
+        self.grid[self.rows - 1] = [b' '; COLS];
         self.stale = [ALL, ALL];
     }
 
     fn put(&mut self, ch: u8) {
-        if self.col >= COLS {
+        if self.col >= self.cols {
             self.newline();
         }
         self.grid[self.row][self.col] = ch;
@@ -171,7 +184,7 @@ impl Term {
                     self.touch(self.row);
                 }
                 (Escape::None, b'\t') => {
-                    let to = ((self.col / 8 + 1) * 8).min(COLS);
+                    let to = ((self.col / 8 + 1) * 8).min(self.cols);
                     while self.col < to {
                         self.put(b' ');
                     }
@@ -194,13 +207,13 @@ fn draw(k: u32) -> Rect {
     if stale == ALL {
         d = c.fill(c.bounds(), BACKGROUND);
     }
-    for r in (0..ROWS).filter(|r| stale >> r & 1 != 0) {
+    for r in (0..t.rows).filter(|r| stale >> r & 1 != 0) {
         let y = PAD + r as i32 * CHAR_H;
         d = d.union(&c.fill(row_rect(r), BACKGROUND));
-        c.text(PAD, y, &t.grid[r], FOREGROUND, None);
+        c.text(PAD, y, &t.grid[r][..t.cols], FOREGROUND, None);
         if r == t.row && !t.exited {
             // The cursor: a block, outlined when the window has no focus.
-            let cell = Rect::new(PAD + t.col.min(COLS - 1) as i32 * CHAR_W, y, CHAR_W, CHAR_H);
+            let cell = Rect::new(PAD + t.col.min(t.cols - 1) as i32 * CHAR_W, y, CHAR_W, CHAR_H);
             if t.focused {
                 c.fill(cell, FOREGROUND);
             } else {
@@ -213,7 +226,7 @@ fn draw(k: u32) -> Rect {
 
 async fn open() -> Result<Window, Error> {
     let t = t();
-    let (s, shared) = Surface::new(t.memory, t.domain, WIDTH, HEIGHT, 2).await?;
+    let (s, shared) = Surface::new(t.memory, t.domain, width(), height(), 2).await?;
     t.surface = Some(s);
     let events = events_cap(t.me, EVENTS)?;
     let w = Display(t.display).window(&s, shared, events).await?;
@@ -342,7 +355,8 @@ fn screen(d: &Delivery) {
     let t = t();
     let mut out = [0u8; ROWS * (COLS + 1)];
     let mut n = 0;
-    for row in &t.grid {
+    for row in &t.grid[..t.rows] {
+        let row = &row[..t.cols];
         let len = row.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
         out[n..n + len].copy_from_slice(&row[..len]);
         n += len;
@@ -377,6 +391,10 @@ fn term(_state: usize, d: &'static Delivery) {
         (0, x) if x == tag!("start") => {
             t.display = rt::keep(d.caps[0]).expect("display cap");
             t.memory = rt::keep(d.caps[1]).expect("memory cap");
+            // `#start(cols, rows)`: the grid that fits the screen (0 for
+            // the most).
+            let fit = |n: u64, max: usize| if n == 0 { max } else { (n as usize).clamp(8, max) };
+            (t.cols, t.rows) = (fit(d.data[0], COLS), fit(d.data[1], ROWS));
         }
         (0, x) if x == tag!("grant") => {
             t.domain = rt::keep(d.caps[0]).expect("domain cap");

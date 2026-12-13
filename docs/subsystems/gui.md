@@ -118,7 +118,10 @@ it was last clicked.
 
 ## The terminal (`user/term`)
 
-A window of 80 × 24 character cells running a shell. The root actor
+A window of up to 80 × 24 character cells running a shell: the root
+actor asks the GPU driver for the mode and gives the terminal as many
+cells as fit (QEMU's GTK window can start the guest at 640 × 480, which
+gets 77 × 24). The root actor
 starts it like `winapp`, then loads a shell into a domain under the
 terminal's (killing the terminal's domain ends its shell too) and wires
 it with the `user` profile of a remote session
