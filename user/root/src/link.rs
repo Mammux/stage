@@ -6,8 +6,12 @@
 //! small echo service, `lecho`, in root's domain and register it with
 //! the name server; each bridge publishes `lecho` and `fs` to its peer.
 //!
-//! The listening end only serves. The connecting end then checks, through
-//! the bridge and the peer's (`demo=link`, see xtask):
+//! Once the link is up, both ends look the peer's `fs` up through its
+//! registry and register the proxy with our name server as `peerfs`: the
+//! shell's `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`)
+//! use it. With `demo=link` (the kernel adds `LINK_CHECKS` to the boot
+//! word) the connecting end instead checks, through the bridge and the
+//! peer's (see xtask):
 //!
 //! 1. the peer's registry, and `lecho` and `fs` found through it with
 //!    `rt::nameserver::lookup`, unchanged;
@@ -38,6 +42,8 @@ use rt::protocols::bridge::{addr, Request, CONNECT, CONTROL, LISTEN};
 use crate::boot::{b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
 
+/// In the boot word: run `demo=link`'s checks (kernel `LINK_CHECKS`).
+const CHECKS: u64 = 4;
 /// The bridge's TCP port on the listening end.
 const PORT: u16 = 4433;
 /// The host, as the guest sees it on QEMU's user network.
@@ -60,17 +66,17 @@ pub fn deliver(d: &'static Delivery) -> bool {
 
 /// Start the link the boot word asks for, if any.
 pub fn start(word: u64) {
-    let (mode, a) = match word & 0xff {
+    let (mode, a) = match word & 3 {
         1 => (LISTEN, PORT as u64),
         2 => (CONNECT, addr(HOST, (word >> 8) as u16)),
         _ => return,
     };
-    if lx().spawn(run(mode, a)).is_err() {
+    if lx().spawn(run(mode, a, word & CHECKS != 0)).is_err() {
         println!("link: no room for the link's task");
     }
 }
 
-async fn run(mode: u64, a: u64) {
+async fn run(mode: u64, a: u64, checks: bool) {
     let lecho = match start_lecho().await {
         Ok(c) => c,
         Err(e) => return println!("link: could not start lecho: {:?}", e),
@@ -80,11 +86,29 @@ async fn run(mode: u64, a: u64) {
         Err(e) => return println!("link: could not start the bridge: {:?}", e),
     };
     println!("link: up");
-    if mode == CONNECT {
+    if mode == CONNECT && checks {
         if let Err(what) = test(ctl, lecho).await {
             println!("link: check failed: {}", what);
         }
+        return;
     }
+    match share_peer_fs(ctl).await {
+        Ok(()) => println!("link: the peer's file system is peerfs (try ls peer: in the shell)"),
+        Err(what) => println!("link: no peerfs: {}", what),
+    }
+}
+
+/// The peer's `fs`, found through its registry, registered with our name
+/// server as `peerfs` for the shell's `peer:` names. The name server
+/// keeps a copy; the registry proxy stays with us for the link's life.
+async fn share_peer_fs(ctl: CapSlot) -> Result<(), &'static str> {
+    let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
+    let fs = rt::nameserver::lookup(registry, tag!("fs"), false).await.map_err(|_| "the peer publishes no fs")?;
+    let names = b().names().ok_or("no name server")?;
+    let r = rt::nameserver::register(names.register, "peerfs", fs, NO_CAP).map_err(|_| "could not register it");
+    // With GRANT, so copied: ours goes.
+    let _ = rt::drop_cap(fs);
+    r.map(|_| ())
 }
 
 /// The bridge in a domain of its own, set up and with the link up: its

@@ -38,7 +38,7 @@ runs every demo that needs no typing or network in one boot.
 | `winrestart` | the compositor faults; its supervisor restarts it and the apps open their windows again |
 | `winrevoke` | the root actor revokes one app's display; its windows close and it can open no more |
 | `windows` | the compositor: two apps' windows, stacking, focus, labels, and a window that closes when its app's domain dies |
-| `link` | two instances linked by bridges; the test boots both and freezes one (`cargo xtask test` only) |
+| `link` | two instances linked by bridges; one's shell reads the other's disk through `peer:` names, then the test freezes it (`cargo xtask test` only) |
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
 
 Other boot arguments: `slice=N` (default handler slice in ms; the tests

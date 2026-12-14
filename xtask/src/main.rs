@@ -277,6 +277,8 @@ const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
 /// root's checks through the link. When it asks, the peer's QEMU is
 /// frozen (SIGSTOP), so the link goes silent and the keepalive has to
 /// notice; then the checking instance exits and the peer is killed.
+/// Meanwhile the peer's shell reads the checking instance's disk through
+/// `peer:` names (`PEER_SHELL`); the freeze waits for it.
 fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
@@ -314,10 +316,27 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let start = Instant::now();
     let limit = Duration::from_secs(t.secs);
     let mut frozen = false;
+    let mut peer_typed = false;
+    let mut asked: Option<Instant> = None;
+    let typed = |child: &mut std::process::Child, text: &str| {
+        if let Some(stdin) = child.stdin.as_mut() {
+            let _ = stdin.write_all(text.as_bytes());
+            let _ = stdin.flush();
+        }
+    };
     while ok && start.elapsed() < limit {
+        if !peer_typed && has(&peer_out, "link: the peer's file system is peerfs") && has(&peer_out, "stage> ") {
+            typed(&mut peer, PEER_SHELL);
+            peer_typed = true;
+        }
         if !frozen && has(&a_out, "link: freeze the peer now") {
-            let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
-            frozen = true;
+            // Not before the peer's shell is done (the checks wait 15 s
+            // for the link to go, the keepalive takes about 5).
+            let since = *asked.get_or_insert_with(Instant::now);
+            if has(&peer_out, "sum: copied ") || since.elapsed() > Duration::from_secs(8) {
+                let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
+                frozen = true;
+            }
         }
         if has(&a_out, "link: all checks passed") || has(&a_out, "link: check failed") || has(&a_out, "panic") {
             break;
@@ -347,8 +366,24 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     std::thread::sleep(Duration::from_millis(200));
     let a_text = String::from_utf8_lossy(&a_out.lock().unwrap()).into_owned();
     let peer_text = String::from_utf8_lossy(&peer_out.lock().unwrap()).into_owned();
-    (ok, format!("{a_text}\n----- the peer -----\n{peer_text}"))
+    let sum = |name: &str| {
+        let p = format!("sum: {name} ");
+        peer_text.lines().find_map(|l| l.split_once(p.as_str()).map(|(_, r)| r.trim().to_string()))
+    };
+    let mut report = String::new();
+    let mut check = |what: &str, ok: bool| report.push_str(&format!("host: link: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("the peer's shell listed our disk with ls peer:", peer_text.contains("  readme "));
+    check("the peer's shell read our readme with cat peer:readme", peer_text.contains("Stage disk image: programs"));
+    let (theirs, copied) = (sum("peer:readme"), sum("copied"));
+    check("cp peer:readme copied reads back the same", theirs.is_some() && theirs == copied);
+    check("write peer:fromb is refused: the published fs is read-only", peer_text.contains("write peer:fromb: not permitted"));
+    (ok, format!("{a_text}\n----- the peer -----\n{peer_text}\n{report}"))
 }
+
+/// What the listening instance's shell types in `demo=link`: our disk,
+/// through `peer:` names. Root publishes the read-only `fs`, so the write
+/// is refused.
+const PEER_SHELL: &str = "ls peer:\rcat peer:readme\rwrite peer:fromb written from the other instance\rcp peer:readme copied\rsum peer:readme\rsum copied\r";
 
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));
@@ -1230,7 +1265,7 @@ const TESTS: &[Test] = &[
         args: "demo=link",
         secs: 120,
         input: no_input,
-        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)",
+        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|host: link: the peer's shell listed our disk with ls peer:\n|host: link: the peer's shell read our readme with cat peer:readme\n|host: link: cp peer:readme copied reads back the same\n|host: link: write peer:fromb is refused: the published fs is read-only\n",
         ready: "",
         check: None,
         net: None,
