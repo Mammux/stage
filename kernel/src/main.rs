@@ -152,6 +152,13 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let link = demos::link_arg(info.arg("link"));
     let link = if link != 0 && demo == "link" { link | demos::LINK_CHECKS } else { link };
     demos::LINK.store(link, core::sync::atomic::Ordering::Relaxed);
+    match (info.arg("name"), demos::name_arg(info.arg("name"))) {
+        (_, Some(n)) => {
+            demos::NAME.call_once(|| n);
+        }
+        (Some(bad), None) => kprintln!("name={}: a name is 1 to 16 of a-z, 0-9 and -; ignored", bad),
+        _ => {}
+    }
     // demo=shell runs the console driver in user mode instead.
     let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed");
     let mut console = None;

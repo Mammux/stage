@@ -7,9 +7,9 @@
 //! the name server; each bridge publishes `lecho` and `fs` to its peer.
 //!
 //! Once the link is up, both ends look the peer's `fs` up through its
-//! registry and register the proxy with our name server as `peerfs`: the
-//! shell's `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`)
-//! use it. With `demo=link` (the kernel adds `LINK_CHECKS` to the boot
+//! registry and register the proxy with our name server as `fs@NAME`,
+//! after the name the peer gave in its `Hello`: the shell's `NAME:` names
+//! (`ls beta:`, `cat beta:FILE`, `cp beta:A B`) use it. With `demo=link` (the kernel adds `LINK_CHECKS` to the boot
 //! word) the connecting end instead checks, through the bridge and the
 //! peer's (see xtask):
 //!
@@ -37,7 +37,7 @@ use rt::bridge::Bridge;
 use rt::exec::{call, call_buf, send_when_ready, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
-use rt::protocols::bridge::{addr, Request, CONNECT, CONTROL, LISTEN};
+use rt::protocols::bridge::{addr, pack_name, Request, CONNECT, CONTROL, LISTEN};
 
 use crate::boot::{b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
@@ -81,44 +81,56 @@ async fn run(mode: u64, a: u64, checks: bool) {
         Ok(c) => c,
         Err(e) => return println!("link: could not start lecho: {:?}", e),
     };
-    let ctl = match start_bridge(mode, a).await {
+    let (ctl, peer, n) = match start_bridge(mode, a).await {
         Ok(c) => c,
         Err(e) => return println!("link: could not start the bridge: {:?}", e),
     };
-    println!("link: up");
+    let peer = &peer[..n];
+    println!("link: up with {}", core::str::from_utf8(peer).unwrap_or("?"));
     if mode == CONNECT && checks {
         if let Err(what) = test(ctl, lecho).await {
             println!("link: check failed: {}", what);
         }
         return;
     }
-    match share_peer_fs(ctl).await {
-        Ok(()) => println!("link: the peer's file system is peerfs (try ls peer: in the shell)"),
-        Err(what) => println!("link: no peerfs: {}", what),
+    let mut label = [0u8; 3 + 16];
+    match share_peer_fs(ctl, peer, &mut label).await {
+        Ok(()) => println!("link: {}'s file system is {} (try ls {}: in the shell)", core::str::from_utf8(peer).unwrap_or("?"), core::str::from_utf8(&label[..3 + peer.len()]).unwrap_or("?"), core::str::from_utf8(peer).unwrap_or("?")),
+        Err(what) => println!("link: no file system from {}: {}", core::str::from_utf8(peer).unwrap_or("?"), what),
     }
 }
 
+/// `fs@NAME` into `out`: the name server's name for the file system of
+/// the linked instance `NAME`, which the shell's `NAME:` names use.
+pub fn fs_label<'a>(name: &[u8], out: &'a mut [u8; 19]) -> &'a str {
+    out[..3].copy_from_slice(b"fs@");
+    let n = name.len().min(16);
+    out[3..3 + n].copy_from_slice(&name[..n]);
+    core::str::from_utf8(&out[..3 + n]).unwrap_or("fs@")
+}
+
 /// The peer's `fs`, found through its registry, registered with our name
-/// server as `peerfs` for the shell's `peer:` names. The name server
-/// keeps a copy; the registry proxy stays with us for the link's life.
-async fn share_peer_fs(ctl: CapSlot) -> Result<(), &'static str> {
+/// server as `fs@NAME`. The name server keeps a copy; the registry proxy
+/// stays with us for the link's life.
+async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Result<(), &'static str> {
     let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
     let fs = rt::nameserver::lookup(registry, tag!("fs"), false).await.map_err(|_| "the peer publishes no fs")?;
     let names = b().names().ok_or("no name server")?;
-    let r = rt::nameserver::register(names.register, "peerfs", fs, NO_CAP).map_err(|_| "could not register it");
+    let r = rt::nameserver::register(names.register, fs_label(peer, label), fs, NO_CAP).map_err(|_| "could not register it");
     // With GRANT, so copied: ours goes.
     let _ = rt::drop_cap(fs);
     r.map(|_| ())
 }
 
 /// The bridge in a domain of its own, set up and with the link up: its
-/// control capability.
-async fn start_bridge(mode: u64, a: u64) -> Result<CapSlot, Error> {
+/// control capability and the peer's name.
+async fn start_bridge(mode: u64, a: u64) -> Result<(CapSlot, [u8; 16], usize), Error> {
     let (dom, br) = load_program_with("bridge", NET_KMEM, 0).await?;
     let ctl = rt::mint(br, CONTROL, rights::SEND)?;
     let names = b().names().ok_or(Error::BadCap)?;
     let send = |m: Message| rt::send(ctl, NO_CAP, &m).map(|_| ());
-    send(Request::Start { timebase: b().timebase, mode, addr: a, stack: client(b().net_stack(), 16), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    let [name0, name1] = pack_name(&b().name[..b().name_len]);
+    send(Request::Start { timebase: b().timebase, mode, addr: a, name0, name1, stack: client(b().net_stack(), 16), timer: only(TIMER, rights::SEND) }.encode().message)?;
     // With GRANT, so copied: ours go after.
     let (spawn, own) = (only(SPAWN, rights::SEND), only(dom, rights::SPAWN | rights::GRANT));
     send(Request::Grant { spawn, domain: own }.encode().message)?;
@@ -129,8 +141,8 @@ async fn start_bridge(mode: u64, a: u64) -> Result<CapSlot, Error> {
     for name in [tag!("lecho"), tag!("fs")] {
         send(Request::Publish { name }.encode().message)?;
     }
-    Bridge(ctl).init().await?;
-    Ok(ctl)
+    let (peer, n) = Bridge(ctl).init().await?;
+    Ok((ctl, peer, n))
 }
 
 // ---- lecho --------------------------------------------------------------

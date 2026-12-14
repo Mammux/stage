@@ -106,11 +106,12 @@ macro_rules! bridge_proxy_entry {
 pub struct Bridge(pub CapSlot);
 
 impl Bridge {
-    /// Wait until the link is up. `Err(Dead)` if it could not be made.
-    pub async fn init(self) -> Result<(), Error> {
+    /// Wait until the link is up: the peer's name and its length.
+    /// `Err(Dead)` if the link could not be made.
+    pub async fn init(self) -> Result<([u8; 16], usize), Error> {
         let d = call(self.0, &Request::Init.encode().message).await?;
         match Response::decode(&d, &[]) {
-            Ok(Response::Ok) => Ok(()),
+            Ok(Response::Up { name0, name1 }) => Ok(crate::protocols::bridge::unpack_name([name0, name1])),
             _ => Err(Error::Dead),
         }
     }

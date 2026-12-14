@@ -1,5 +1,6 @@
 //! The link between two Stage instances (networked messages, step 2),
-//! version 1: the frames two bridges exchange over one TCP connection.
+//! version 2: the frames two bridges exchange over one TCP connection.
+//! Version 2 names the instances: `Hello` carries the sender's name.
 //! See `user/bridge` for what they mean and the design document
 //! "Stage networked messages: bridges and proxies".
 //!
@@ -19,7 +20,9 @@
 use abi::PAYLOAD_MAX;
 
 /// The version both ends send in `Hello`.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
+/// The longest instance name in `Hello`.
+pub const NAME_MAX: usize = 16;
 /// The longest frame, its length word included.
 pub const FRAME_MAX: usize = 2200;
 /// The export every link starts with: the peer's registry (a name server
@@ -59,9 +62,10 @@ pub struct Msg<'a> {
 /// One frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Frame<'a> {
-    /// First frame each way: the version, and how many `Deliver` frames
-    /// the sender may have outstanding (not yet acknowledged by `Credit`).
-    Hello { version: u16, credit: u16 },
+    /// First frame each way: the version, how many `Deliver` frames the
+    /// sender may have outstanding (not yet acknowledged by `Credit`), and
+    /// the sender's name (a length byte, then up to `NAME_MAX` bytes).
+    Hello { version: u16, credit: u16, name: &'a [u8] },
     /// A message for the receiver's export `target`. A `question` other
     /// than 0 asks for an `Answer` or a `Broken` under that id.
     Deliver { target: u32, question: u32, msg: Msg<'a> },
@@ -172,7 +176,7 @@ impl<'a> Frame<'a> {
     pub fn len(&self) -> usize {
         4 + 1
             + match self {
-                Frame::Hello { .. } => 4,
+                Frame::Hello { name, .. } => 5 + name.len(),
                 Frame::Deliver { msg, .. } => 8 + MSG_FIXED + msg.payload.len(),
                 Frame::Answer { msg, .. } => 4 + MSG_FIXED + msg.payload.len(),
                 Frame::Broken { .. } => 5,
@@ -196,6 +200,11 @@ impl<'a> Frame<'a> {
         if out.len() < n || n > FRAME_MAX {
             return None;
         }
+        if let Frame::Hello { name, .. } = self {
+            if name.len() > NAME_MAX {
+                return None;
+            }
+        }
         if let Frame::Deliver { msg, .. } | Frame::Answer { msg, .. } = self {
             if msg.payload.len() > PAYLOAD_MAX {
                 return None;
@@ -204,10 +213,12 @@ impl<'a> Frame<'a> {
         let mut p = Put { out, at: 0 };
         p.u32(n as u32 - 4);
         match *self {
-            Frame::Hello { version, credit } => {
+            Frame::Hello { version, credit, name } => {
                 p.u8(HELLO);
                 p.u16(version);
                 p.u16(credit);
+                p.u8(name.len() as u8);
+                p.bytes(name);
             }
             Frame::Deliver { target, question, ref msg } => {
                 p.u8(DELIVER);
@@ -267,7 +278,14 @@ impl<'a> Frame<'a> {
         let mut g = Get { b: &body[1..], at: 0 };
         let bad = LinkError::BadFields(ty);
         let f = match ty {
-            HELLO => Frame::Hello { version: g.u16().ok_or(bad)?, credit: g.u16().ok_or(bad)? },
+            HELLO => {
+                let (version, credit) = (g.u16().ok_or(bad)?, g.u16().ok_or(bad)?);
+                let n = g.u8().ok_or(bad)? as usize;
+                if n > NAME_MAX {
+                    return Err(bad);
+                }
+                Frame::Hello { version, credit, name: g.bytes(n).ok_or(bad)? }
+            }
             DELIVER => {
                 let target = g.u32().ok_or(bad)?;
                 let question = g.u32().ok_or(bad)?;
@@ -330,7 +348,7 @@ mod tests {
 
     fn all(payload: &[u8]) -> Vec<Frame<'_>> {
         std::vec![
-            Frame::Hello { version: VERSION, credit: 64 },
+            Frame::Hello { version: VERSION, credit: 64, name: b"alpha" },
             Frame::Deliver { target: 3, question: 9, msg: sample(payload) },
             Frame::Answer { question: 9, msg: sample(payload) },
             Frame::Broken { question: 9, reason: 2 },
@@ -356,10 +374,11 @@ mod tests {
     }
 
     #[test]
-    fn keeps_v1_layout() {
+    fn keeps_v2_layout() {
         let mut buf = [0u8; 128];
-        let n = Frame::Hello { version: 1, credit: 64 }.encode(&mut buf).unwrap();
-        assert_eq!(&buf[..n], &[5, 0, 0, 0, 1, 1, 0, 64, 0]);
+        let n = Frame::Hello { version: 2, credit: 64, name: b"ab" }.encode(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[8, 0, 0, 0, 1, 2, 0, 64, 0, 2, b'a', b'b']);
+        assert_eq!(Frame::Hello { version: 2, credit: 64, name: &[b'x'; NAME_MAX + 1] }.encode(&mut buf), None);
         let n = Frame::Drop { export: 0x0102_0304, count: 1 }.encode(&mut buf).unwrap();
         assert_eq!(&buf[..n], &[9, 0, 0, 0, 5, 4, 3, 2, 1, 1, 0, 0, 0]);
         let m = Msg { tag: 1, data: [2, 0, 0, 0, 0], caps: [CapDesc::Export(3), CapDesc::Yours(4)], payload: b"ab" };
@@ -409,7 +428,10 @@ mod tests {
         assert_eq!(Frame::decode(&[1, 0, 0, 0, 99]), Err(LinkError::UnknownType(99)));
         // A frame whose fields are short of, or past, its length.
         assert_eq!(Frame::decode(&[3, 0, 0, 0, HELLO, 1, 0]), Err(LinkError::BadFields(HELLO)));
-        assert_eq!(Frame::decode(&[6, 0, 0, 0, HELLO, 1, 0, 64, 0, 0]), Err(LinkError::BadFields(HELLO)));
+        assert_eq!(Frame::decode(&[7, 0, 0, 0, HELLO, 2, 0, 64, 0, 0, 0]), Err(LinkError::BadFields(HELLO)));
+        // A name longer than it says, or longer than NAME_MAX.
+        assert_eq!(Frame::decode(&[7, 0, 0, 0, HELLO, 2, 0, 64, 0, 2, b'a']), Err(LinkError::BadFields(HELLO)));
+        assert_eq!(Frame::decode(&[6, 0, 0, 0, HELLO, 2, 0, 64, 0, 17]), Err(LinkError::BadFields(HELLO)));
         // A bad cap descriptor kind, and a payload length past the limit.
         let mut buf = [0u8; FRAME_MAX];
         let n = Frame::Answer { question: 1, msg: sample(b"x") }.encode(&mut buf).unwrap();

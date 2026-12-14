@@ -13,7 +13,7 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
-//! `ls [peer:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
+//! `ls [HOST:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
 //! `push` asks every web server worker to send `text` as an event to its
@@ -38,11 +38,11 @@
 //! system actor; a program started by `run` answers the shell
 //! itself with `#exited(code)`. `trace` drives the kernel event trace;
 //! `trace dump` waits until the console has written everything, so the
-//! dump does not mix with shell output. A file name that starts with
-//! `peer:` is on the linked instance's disk (`link=`): the file commands
-//! look `peerfs` up in the name server, where root registered the
-//! bridge's proxy for the peer's file system, and use it as they use
-//! `fs`. `crash` spawns a helper actor in
+//! dump does not mix with shell output. A file name `HOST:NAME` is on
+//! the linked instance `HOST`'s disk (`link=`): the file commands look
+//! `fs@HOST` up in the name server, where root registered the bridge's
+//! proxy for that instance's file system, and use it as they use `fs`.
+//! `crash` spawns a helper actor in
 //! the shell's own domain, monitors it and asks it to fault: the shell
 //! gets `#broken(HolderDead)` and `#down(faulted)` and keeps running.
 #![no_std]
@@ -239,20 +239,26 @@ fn fs() -> Fs {
     Fs(cap(tag!("fs")))
 }
 
-/// Names that start with this are on the linked instance's disk.
-const PEER: &[u8] = b"peer:";
-
-/// The file system `name` is on, and the name without `peer:`. The
-/// peer's comes from the name server, as a capability of our own to the
-/// bridge's proxy: give it back with [`release`].
+/// The file system `name` is on, and the name without its `HOST:`. A
+/// linked instance's (`HOST:` before the name) comes from the name
+/// server, where root registered it as `fs@HOST`, as a capability of our
+/// own to the bridge's proxy: give it back with [`release`].
 async fn locate(name: &[u8]) -> Result<(Fs, &[u8]), &'static str> {
-    let Some(rest) = name.strip_prefix(PEER) else { return Ok((fs(), name)) };
+    let Some(i) = name.iter().position(|&c| c == b':') else { return Ok((fs(), name)) };
+    let (host, rest) = (&name[..i], &name[i + 1..]);
+    if host.is_empty() || host.len() > 16 {
+        return Err("not an instance name");
+    }
     if !sh().caps.has(tag!("names")) {
         return Err("not permitted");
     }
-    match rt::nameserver::lookup(cap(tag!("names")), tag!("peerfs"), false).await {
+    let mut label = [0u8; 19];
+    label[..3].copy_from_slice(b"fs@");
+    label[3..3 + host.len()].copy_from_slice(host);
+    let label = core::str::from_utf8(&label[..3 + host.len()]).map_err(|_| "not an instance name")?;
+    match rt::nameserver::lookup(cap(tag!("names")), rt::abi::tag_of(label), false).await {
         Ok(c) => Ok((Fs(c), rest)),
-        Err(_) => Err("no linked instance (boot with link=listen or link=connect:PORT)"),
+        Err(_) => Err("no link to that instance (see links)"),
     }
 }
 
@@ -262,7 +268,7 @@ fn release(f: Fs) {
     }
 }
 
-/// `ls` or `ls peer:`.
+/// `ls`, or `ls HOST:` for a linked instance's disk.
 async fn ls(line: [u8; 128], len: usize) {
     let arg = core::str::from_utf8(&line[..len]).unwrap_or("?");
     let (fs, rest) = match locate(&line[..len]).await {
@@ -271,7 +277,7 @@ async fn ls(line: [u8; 128], len: usize) {
     };
     if !rest.is_empty() {
         release(fs);
-        return say!("usage: ls [peer:]");
+        return say!("usage: ls [HOST:]");
     }
     let mut out = [0u8; PAYLOAD_MAX];
     let r = fs.list(&mut out).await;
@@ -368,7 +374,7 @@ fn two(line: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// `cp <from> <to>` (direction 13): read one file and write a new version
-/// of the other, 2 KiB at a time, then commit. Either may be `peer:`.
+/// of the other, 2 KiB at a time, then commit. Either may be on a linked instance (`HOST:`).
 async fn cp(line: [u8; 128], len: usize) {
     let Some((from, to)) = two(&line[..len]) else { return say!("usage: cp <from> <to>") };
     let (f, t) = (core::str::from_utf8(from).unwrap_or("?"), core::str::from_utf8(to).unwrap_or("?"));
@@ -734,7 +740,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
-            say!("with a link to another instance, peer:<file> is on its disk: ls peer:, cat peer:readme, cp peer:readme mine");
+            say!("linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {

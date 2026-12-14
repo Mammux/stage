@@ -277,8 +277,9 @@ const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
 /// root's checks through the link. When it asks, the peer's QEMU is
 /// frozen (SIGSTOP), so the link goes silent and the keepalive has to
 /// notice; then the checking instance exits and the peer is killed.
-/// Meanwhile the peer's shell reads the checking instance's disk through
-/// `peer:` names (`PEER_SHELL`); the freeze waits for it.
+/// The checking instance is `alpha`, the peer `beta`. Meanwhile the
+/// peer's shell reads alpha's disk through `alpha:` names (`PEER_SHELL`);
+/// the freeze waits for it.
 fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
@@ -310,9 +311,9 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
         has(out, what)
     };
     let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
-    let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} link=listen"), free_port(), None, None, &fwd));
+    let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} name=beta link=listen"), free_port(), None, None, &fwd));
     let mut ok = wait(&peer_out, "bridge: listening on tcp port 4433", Duration::from_secs(60));
-    let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} link=connect:{link_port}"), free_port(), None, None));
+    let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), free_port(), None, None));
     let start = Instant::now();
     let limit = Duration::from_secs(t.secs);
     let mut frozen = false;
@@ -325,7 +326,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
         }
     };
     while ok && start.elapsed() < limit {
-        if !peer_typed && has(&peer_out, "link: the peer's file system is peerfs") && has(&peer_out, "stage> ") {
+        if !peer_typed && has(&peer_out, "link: alpha's file system is fs@alpha") && has(&peer_out, "stage> ") {
             typed(&mut peer, PEER_SHELL);
             peer_typed = true;
         }
@@ -372,18 +373,18 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     };
     let mut report = String::new();
     let mut check = |what: &str, ok: bool| report.push_str(&format!("host: link: {what}{}\n", if ok { "" } else { " FAILED" }));
-    check("the peer's shell listed our disk with ls peer:", peer_text.contains("  readme "));
-    check("the peer's shell read our readme with cat peer:readme", peer_text.contains("Stage disk image: programs"));
-    let (theirs, copied) = (sum("peer:readme"), sum("copied"));
-    check("cp peer:readme copied reads back the same", theirs.is_some() && theirs == copied);
-    check("write peer:fromb is refused: the published fs is read-only", peer_text.contains("write peer:fromb: not permitted"));
+    check("beta's shell listed alpha's disk with ls alpha:", peer_text.contains("  readme "));
+    check("beta's shell read alpha's readme with cat alpha:readme", peer_text.contains("Stage disk image: programs"));
+    let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
+    check("cp alpha:readme copied reads back the same", theirs.is_some() && theirs == copied);
+    check("write alpha:fromb is refused: the published fs is read-only", peer_text.contains("write alpha:fromb: not permitted"));
     (ok, format!("{a_text}\n----- the peer -----\n{peer_text}\n{report}"))
 }
 
-/// What the listening instance's shell types in `demo=link`: our disk,
-/// through `peer:` names. Root publishes the read-only `fs`, so the write
-/// is refused.
-const PEER_SHELL: &str = "ls peer:\rcat peer:readme\rwrite peer:fromb written from the other instance\rcp peer:readme copied\rsum peer:readme\rsum copied\r";
+/// What the listening instance's shell (`beta`) types in `demo=link`:
+/// alpha's disk, through `alpha:` names. Root publishes the read-only
+/// `fs`, so the write is refused.
+const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\r";
 
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));
@@ -1265,7 +1266,7 @@ const TESTS: &[Test] = &[
         args: "demo=link",
         secs: 120,
         input: no_input,
-        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|host: link: the peer's shell listed our disk with ls peer:\n|host: link: the peer's shell read our readme with cat peer:readme\n|host: link: cp peer:readme copied reads back the same\n|host: link: write peer:fromb is refused: the published fs is read-only\n",
+        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|link up with beta|link up with alpha|host: link: beta's shell listed alpha's disk with ls alpha:\n|host: link: beta's shell read alpha's readme with cat alpha:readme\n|host: link: cp alpha:readme copied reads back the same\n|host: link: write alpha:fromb is refused: the published fs is read-only\n",
         ready: "",
         check: None,
         net: None,

@@ -45,7 +45,7 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{ProxyRequest, Request, Response, CONNECT, CONTROL, LISTEN};
+use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, CONNECT, CONTROL, LISTEN};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use rt::protocols::names;
@@ -126,6 +126,9 @@ struct Bridge {
     peer_ask: CapSlot,
     up: bool,
     lost: bool,
+    /// This instance's name, and the peer's from its `Hello`.
+    name: [u64; 2],
+    peer_name: [u64; 2],
     hello_sent: bool,
     published: [u64; 16],
     n_published: usize,
@@ -181,6 +184,8 @@ static mut B: Bridge = Bridge {
     peer_ask: NO_CAP,
     up: false,
     lost: false,
+    name: [0; 2],
+    peer_name: [0; 2],
     hello_sent: false,
     published: [0; 16],
     n_published: 0,
@@ -611,17 +616,20 @@ fn answered(question: u32, m: &Msg) -> Result<Done, LinkError> {
 fn frame(f: &Frame) -> Result<Done, LinkError> {
     let s = b();
     match *f {
-        Frame::Hello { version, credit } => {
+        Frame::Hello { version, credit, name } => {
             if version != VERSION {
                 return Err(LinkError::BadFields(1));
             }
+            if s.up || name.is_empty() {
+                // One Hello per link, and every instance has a name.
+                return Err(LinkError::BadFields(1));
+            }
             s.peer_credit = credit;
-            if !s.up {
-                s.up = true;
-                println!("bridge: link up ({} credit each way)", credit);
-                if s.init != NO_CAP {
-                    let _ = rt::respond(core::mem::replace(&mut s.init, NO_CAP), Response::Ok);
-                }
+            s.peer_name = pack_name(name);
+            s.up = true;
+            println!("bridge: link up with {} ({} credit each way)", core::str::from_utf8(name).unwrap_or("?"), credit);
+            if s.init != NO_CAP {
+                let _ = rt::respond(core::mem::replace(&mut s.init, NO_CAP), up());
             }
             Ok(Done::Next)
         }
@@ -808,7 +816,8 @@ fn connected(conn: CapSlot) {
     s.last_rx = ms_now();
     if !s.hello_sent {
         s.hello_sent = true;
-        queue(&Frame::Hello { version: VERSION, credit: CREDIT });
+        let (name, n) = rt::protocols::bridge::unpack_name(s.name);
+        queue(&Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n] });
     }
     pump();
     arm_tick();
@@ -915,8 +924,9 @@ fn control(d: &Delivery) {
         return refuse(d.reply, Error::BadCap);
     };
     match r {
-        Request::Start { timebase, mode, addr, stack, timer } => {
+        Request::Start { timebase, mode, addr, name0, name1, stack, timer } => {
             s.timebase = timebase;
+            s.name = [name0, name1];
             s.mode = mode;
             s.addr = addr;
             s.stack = rt::keep(stack).unwrap_or(NO_CAP);
@@ -940,7 +950,7 @@ fn control(d: &Delivery) {
         }
         Request::Init => {
             if s.up {
-                let _ = rt::respond(d.reply, Response::Ok);
+                let _ = rt::respond(d.reply, up());
             } else if s.lost {
                 refuse(d.reply, Error::Dead);
             } else if let Ok(k) = rt::keep(d.reply) {
@@ -964,6 +974,11 @@ fn control(d: &Delivery) {
             let _ = rt::send(d.reply, NO_CAP, &stats());
         }
     }
+}
+
+fn up() -> Response {
+    let [name0, name1] = b().peer_name;
+    Response::Up { name0, name1 }
 }
 
 /// Answer `reply` with a proxy for the peer's registry.
