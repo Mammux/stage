@@ -448,6 +448,24 @@ pub const LINK_CHECKS: u64 = 4;
 /// `a-z`, `0-9` and `-`. Root finds it in the secrets page.
 pub static NAME: spin::Once<([u8; abi::layout::NAME_MAX], usize)> = spin::Once::new();
 
+/// `linkkey=HEX` at boot: the seed of the instance's link host key, 64
+/// hex digits. Root finds it in the secrets page and hands it to the key
+/// keeper.
+pub static LINK_KEY: spin::Once<[u8; 32]> = spin::Once::new();
+
+pub fn key_arg(arg: Option<&str>) -> Option<[u8; 32]> {
+    let a = arg?.as_bytes();
+    if a.len() != 64 {
+        return None;
+    }
+    let mut k = [0u8; 32];
+    for (i, pair) in a.chunks(2).enumerate() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        k[i] = (hex(pair[0])? * 16 + hex(pair[1])?) as u8;
+    }
+    Some(k)
+}
+
 /// A valid instance name, or `None`.
 pub fn name_arg(arg: Option<&str>) -> Option<([u8; abi::layout::NAME_MAX], usize)> {
     let a = arg?.as_bytes();
@@ -492,6 +510,9 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     // One writable page with the host key's seed, for the root actor only.
     dom.alloc_page(abi::layout::SECRETS_BASE, PTE_R | PTE_W).expect("secrets page");
     dom.write_user(abi::layout::SECRETS_BASE, SECRETS).expect("secrets");
+    if let Some(k) = LINK_KEY.get() {
+        dom.write_user(abi::layout::SECRETS_BASE + abi::layout::SECRETS_LINK_KEY, k).expect("link key");
+    }
     if let Some((name, len)) = NAME.get() {
         dom.write_user(abi::layout::SECRETS_BASE + abi::layout::SECRETS_NAME, &name[..*len]).expect("name");
     }

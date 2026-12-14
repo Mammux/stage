@@ -21,6 +21,9 @@ pub const fn addr(ip: u32, port: u16) -> u64 {
     (ip as u64) << 16 | port as u64
 }
 
+/// Bytes of one `Trust` entry: a zero-padded name, then a public key.
+pub const TRUST_ENTRY: usize = 16 + 32;
+
 /// An instance name of up to 16 bytes as two words, zero-padded.
 pub fn pack_name(name: &[u8]) -> [u64; 2] {
     let mut b = [0u8; 16];
@@ -40,7 +43,7 @@ pub fn unpack_name(w: [u64; 2]) -> ([u8; 16], usize) {
 
 crate::messages! {
     /// Requests from the bridge's creator, through its control capability.
-    pub request enum Request {
+    pub request enum Request<'a> {
         /// First: the timebase, `CONNECT` to `addr` ([`addr`]) through
         /// the stack (shard 0) or `ACCEPT` with `stack` the accepted
         /// connection, the timer, and this instance's name
@@ -52,6 +55,14 @@ crate::messages! {
         /// A name server lookup capability for the registry, and the
         /// bridge's own capability with GRANT, unbadged, to mint from.
         Names("names") { cap names @ 0, cap me @ 1 },
+        /// The key keeper, through a capability that may only use the
+        /// link host key (`#linkpublic`, `#linksign`). Before `Names`.
+        Keys("keys") { cap keys @ 0 },
+        /// The instances this one links with: entries of [`TRUST_ENTRY`]
+        /// bytes, a zero-padded 16-byte name and an Ed25519 public key.
+        /// A peer whose name and key are not among them is refused.
+        /// Before `Names`.
+        Trust("trust") { payload peers },
         /// The peer may look up `name` (a `tag!`) through the registry.
         Publish("publish") { word name @ 0 },
         /// Answered `Up` with the peer's name once the link is up,

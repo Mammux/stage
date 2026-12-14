@@ -339,6 +339,9 @@ pub mod layout {
     /// One page of secrets in the root domain (SSH design, step 5): the
     /// host key's 32-byte seed. The root actor passes it on and wipes it.
     pub const SECRETS_BASE: usize = 0x28_0000_0000;
+    /// In the secrets page: the 32-byte seed of the instance's link host
+    /// key (`linkkey=HEX` at boot), all zero if none was given.
+    pub const SECRETS_LINK_KEY: usize = 32;
     /// In the secrets page: the instance's name for links (`name=` at
     /// boot), up to `NAME_MAX` bytes, zero-padded; zero if none was given.
     pub const SECRETS_NAME: usize = 64;

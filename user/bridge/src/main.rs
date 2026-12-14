@@ -45,7 +45,7 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, CONNECT, CONTROL};
+use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use rt::protocols::names;
@@ -85,6 +85,8 @@ const ROUTE_BATCH: u64 = 8;
 /// Keepalive: a `Ping` every second; the link is lost after this many
 /// seconds without a frame.
 const SILENCE_S: u64 = 5;
+/// Instances trusted at once (`Trust`).
+const MAX_TRUST: usize = 32;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
@@ -130,6 +132,14 @@ struct Bridge {
     /// This instance's name, and the peer's from its `Hello`.
     name: [u64; 2],
     peer_name: [u64; 2],
+    /// The key keeper (link key only), our `#linkpublic` ask's badge, and
+    /// our link host key once it answered.
+    keys: CapSlot,
+    key_ask: u64,
+    key: Option<[u8; 32]>,
+    /// The instances we link with: (zero-padded name, public key).
+    trust: [([u8; 16], [u8; 32]); MAX_TRUST],
+    n_trust: usize,
     hello_sent: bool,
     published: [u64; 16],
     n_published: usize,
@@ -189,6 +199,11 @@ static mut B: Bridge = Bridge {
     lost: false,
     name: [0; 2],
     peer_name: [0; 2],
+    keys: NO_CAP,
+    key_ask: 0,
+    key: None,
+    trust: [([0; 16], [0; 32]); MAX_TRUST],
+    n_trust: 0,
     hello_sent: false,
     published: [0; 16],
     n_published: 0,
@@ -619,13 +634,23 @@ fn answered(question: u32, m: &Msg) -> Result<Done, LinkError> {
 fn frame(f: &Frame) -> Result<Done, LinkError> {
     let s = b();
     match *f {
-        Frame::Hello { version, credit, name } => {
+        Frame::Hello { version, credit, name, key } => {
             if version != VERSION {
                 return Err(LinkError::BadFields(1));
             }
             if s.up || name.is_empty() {
                 // One Hello per link, and every instance has a name.
                 return Err(LinkError::BadFields(1));
+            }
+            let mut padded = [0u8; 16];
+            padded[..name.len()].copy_from_slice(name);
+            let known = s.trust[..s.n_trust].iter().find(|t| t.0 == padded);
+            if known.map(|t| t.1) != Some(key) {
+                println!("bridge: refused {}: {}", core::str::from_utf8(name).unwrap_or("?"), if known.is_some() { "its key is not the one in peers" } else { "not in peers" });
+                queue(&Frame::Bye { reason: 2 });
+                pump();
+                lose(if known.is_some() { "refused: its key is not the one in peers" } else { "refused: not in peers" });
+                return Ok(Done::Next);
             }
             s.peer_credit = credit;
             s.peer_name = pack_name(name);
@@ -817,13 +842,23 @@ fn connected(conn: CapSlot) {
     let s = b();
     s.conn = conn;
     s.last_rx = ms_now();
-    if !s.hello_sent {
-        s.hello_sent = true;
-        let (name, n) = rt::protocols::bridge::unpack_name(s.name);
-        queue(&Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n] });
-    }
+    hello();
     pump();
     arm_tick();
+}
+
+/// Our `Hello`, once the connection is up and the keeper has told us our
+/// key.
+fn hello() {
+    let s = b();
+    let Some(key) = s.key else { return };
+    if s.conn == NO_CAP || s.hello_sent || s.lost {
+        return;
+    }
+    s.hello_sent = true;
+    let (name, n) = rt::protocols::bridge::unpack_name(s.name);
+    queue(&Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n], key });
+    pump();
 }
 
 fn arm_tick() {
@@ -931,7 +966,8 @@ fn open() {
 
 fn control(d: &Delivery) {
     let s = b();
-    let Ok(Some(r)) = Request::decode(d, &[]) else {
+    // SAFETY: the payload belongs to this delivery.
+    let Ok(Some(r)) = Request::decode(d, unsafe { d.payload() }) else {
         return refuse(d.reply, Error::BadCap);
     };
     match r {
@@ -952,6 +988,16 @@ fn control(d: &Delivery) {
             s.names = rt::keep(names).unwrap_or(NO_CAP);
             s.me = rt::keep(me).unwrap_or(NO_CAP);
             open();
+        }
+        Request::Keys { keys } => {
+            s.keys = rt::keep(keys).unwrap_or(NO_CAP);
+            s.key_ask = rt::send(s.keys, REPLY_NEW, &Message::new(tag!("linkpublic"))).unwrap_or(0);
+        }
+        Request::Trust { peers } => {
+            for e in peers.chunks_exact(TRUST_ENTRY).take(MAX_TRUST - s.n_trust) {
+                s.trust[s.n_trust] = (e[..16].try_into().unwrap(), e[16..].try_into().unwrap());
+                s.n_trust += 1;
+            }
         }
         Request::Publish { name } => {
             if s.n_published < s.published.len() {
@@ -1075,6 +1121,18 @@ fn handle(_state: usize, d: &Delivery) {
         }
         if let Some(i) = s.answers.iter().position(|(x, _)| *x == d.badge && *x != 0) {
             return local_answer(i, d);
+        }
+        if s.key_ask != 0 && d.badge == s.key_ask {
+            s.key_ask = 0;
+            // SAFETY: the payload belongs to this delivery.
+            match <[u8; 32]>::try_from(unsafe { d.payload() }) {
+                Ok(k) if d.tag == tag!("public") => {
+                    s.key = Some(k);
+                    hello();
+                }
+                _ => lose("this instance has no link key (boot with name= through xtask, which adds linkkey=)"),
+            }
+            return;
         }
         if d.tag == tag!("writable") {
             if s.wait == Wait::Writable {

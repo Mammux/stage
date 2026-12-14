@@ -82,6 +82,8 @@ fn main() {
     let (host_seed, authorized) = keys::make(&dir.join("../target"));
     fs::write(out.join("secrets.img"), host_seed).unwrap();
     files.push(("authorized_keys", authorized));
+    // Named links, step 3: the instances this build's instances trust.
+    files.push(("peers", keys::make_link(&dir.join("../target"))));
     let disk = dir.join("../target/disk.img");
     fs::create_dir_all(disk.parent().unwrap()).unwrap();
     // Direction 13: the writable file system's format (`abi::disk`), on a

@@ -46,7 +46,7 @@ use rt::bridge::Bridge;
 use rt::exec::{call, call_buf, send_when_ready, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
-use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL};
+use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::SpawnRequest;
 
 use crate::boot::{admin, b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
@@ -70,13 +70,13 @@ const ACCEPTS: u64 = 1 << 63 | 0x6c69_6e6b;
 /// The checks (`demo=link`) need room for the clients' copy buffers; the
 /// links' own tasks less.
 static mut LX: Executor<1, 2048> = Executor::new();
-static mut CX: Executor<4, 1024> = Executor::new();
+static mut CX: Executor<4, 128> = Executor::new();
 
 fn lx() -> &'static mut Executor<1, 2048> {
     unsafe { &mut *core::ptr::addr_of_mut!(LX) }
 }
 
-fn cx() -> &'static mut Executor<4, 1024> {
+fn cx() -> &'static mut Executor<4, 128> {
     unsafe { &mut *core::ptr::addr_of_mut!(CX) }
 }
 
@@ -114,9 +114,71 @@ struct Links {
     stack: CapSlot,
     lecho: CapSlot,
     lecho_started: bool,
+    /// The disk's `peers` file as `Trust` entries, read once.
+    trust: [u8; MAX_TRUST * TRUST_ENTRY],
+    n_trust: usize,
+    trust_read: bool,
+    trust_done: bool,
 }
 
-static mut LINKS: Links = Links { table: [NO_LINK; MAX_LINKS], listening: false, stack: NO_CAP, lecho: NO_CAP, lecho_started: false };
+static mut LINKS: Links = Links { table: [NO_LINK; MAX_LINKS], listening: false, stack: NO_CAP, lecho: NO_CAP, lecho_started: false, trust: [0; MAX_TRUST * TRUST_ENTRY], n_trust: 0, trust_read: false, trust_done: false };
+
+/// Instances in `peers` we keep.
+const MAX_TRUST: usize = 32;
+/// The key keeper's badge bit for links (`sshkeys`' `LINK_ONLY`).
+const LINK_ONLY: u64 = 1 << 40;
+
+/// Read the disk's `peers` (lines `NAME HEX`, `#` for comments) into
+/// `Trust` entries, once.
+async fn read_peers() {
+    let l = links();
+    if l.trust_read || !b().disk {
+        // Another link's task may be reading it.
+        while !links().trust_done && b().disk {
+            sleep_ms(10).await;
+        }
+        return;
+    }
+    l.trust_read = true;
+    let fs = Fs(crate::boot::sup().actor(crate::boot::FS_CHILD));
+    // Static, so the task stays small (a spawned task is built on the
+    // stack first).
+    static mut PEERS_TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(PEERS_TEXT) };
+    let mut len = 0;
+    if let Ok(f) = fs.open(b"peers").await {
+        while len < f.size.min(text.len() as u64) as usize {
+            match fs.read(f, len as u64, &mut text[len..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    for line in text[..len].split(|&c| c == b'\n') {
+        let mut words = line.split(|&c| c == b' ').filter(|w| !w.is_empty());
+        let (Some(name), Some(key)) = (words.next(), words.next()) else { continue };
+        if name.starts_with(b"#") || name.len() > 16 || key.len() != 64 || l.n_trust == MAX_TRUST {
+            continue;
+        }
+        let e = &mut l.trust[l.n_trust * TRUST_ENTRY..(l.n_trust + 1) * TRUST_ENTRY];
+        e[..name.len()].copy_from_slice(name);
+        let mut ok = true;
+        for (i, pair) in key.chunks(2).enumerate() {
+            match (hex(pair[0]), hex(pair[1])) {
+                (Some(a), Some(b)) => e[16 + i] = a << 4 | b,
+                _ => ok = false,
+            }
+        }
+        if ok {
+            l.n_trust += 1;
+        } else {
+            e.fill(0);
+        }
+    }
+    l.trust_done = true;
+    println!("link: {} instance(s) in peers", l.n_trust);
+}
 
 fn links() -> &'static mut Links {
     unsafe { &mut *core::ptr::addr_of_mut!(LINKS) }
@@ -273,6 +335,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
             Err(e) => println!("link: could not start lecho: {:?}", e),
         }
     }
+    read_peers().await;
     let started = start_bridge(i, mode, a, conn).await;
     if mode == ACCEPT {
         credit();
@@ -366,8 +429,9 @@ fn end(i: usize) {
 
 /// `#links`: the table, as text.
 async fn list(cont: CapSlot) {
-    let mut out = [0u8; 1536];
-    let mut w = Cursor { buf: &mut out, len: 0 };
+    static mut LIST: [u8; 1536] = [0; 1536];
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
+    let mut w = Cursor { buf: out, len: 0 };
     let _ = core::fmt::Write::write_fmt(&mut w, format_args!("this instance is {}", text(&b().name[..b().name_len])));
     if links().listening {
         let _ = core::fmt::Write::write_fmt(&mut w, format_args!(", accepting links on tcp port {}", PORT));
@@ -464,6 +528,12 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     // With GRANT, so copied: ours go after.
     let (spawn, own) = (only(SPAWN, rights::SEND), only(dom, rights::SPAWN | rights::GRANT));
     send(Request::Grant { spawn, domain: own }.encode().message)?;
+    // The link key and whom to trust, before `Names` starts the link.
+    let keys = rt::mint(b().sshkeys, crate::boot::CLIENT | LINK_ONLY | 21, rights::SEND)?;
+    send(Request::Keys { keys }.encode().message)?;
+    let l = links();
+    let w = Request::Trust { peers: &l.trust[..l.n_trust * TRUST_ENTRY] }.encode();
+    rt::send_buf(ctl, NO_CAP, &w.message, w.payload)?;
     let me = only(br, rights::SEND | rights::GRANT);
     send(Request::Names { names: names.client()?, me }.encode().message)?;
     let _ = rt::drop_cap(own);

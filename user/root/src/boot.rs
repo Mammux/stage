@@ -793,7 +793,8 @@ async fn start_sshkeys() -> Result<(), Error> {
     b().name[..len].copy_from_slice(mine);
     b().name_len = len;
     let (_, keys) = load_program("sshkeys").await?;
-    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), &page[..32]);
+    // The SSH host key's seed, then the link host key's (zero if none).
+    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), &page[..64]);
     for b in page.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }

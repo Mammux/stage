@@ -71,9 +71,27 @@ fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+/// Named links, step 3: a `name=` the build makes no link key for by
+/// default (see `kernel/build_keys.rs`), set by `run`.
+static LINK_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// `args` with `linkkey=HEX`, the seed of `name=`'s link host key from
+/// `target/link/NAME.seed`, when there is a name and no key yet.
+fn with_link_key(args: &str) -> String {
+    let name = args.split(' ').find_map(|a| a.strip_prefix("name="));
+    let seed = name.and_then(|n| std::fs::read(root().join(format!("target/link/{n}.seed"))).ok());
+    match seed {
+        Some(s) if s.len() == 32 && !args.contains("linkkey=") => format!("{args} linkkey={}", s.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+        _ => args.to_string(),
+    }
+}
+
 fn build_kernel(release: bool) -> PathBuf {
     let mut cmd = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
     cmd.current_dir(root()).args(["build", "-p", "stage-kernel", "--target", TARGET]);
+    if let Some(n) = LINK_NAME.get() {
+        cmd.env("STAGE_LINK_NAMES", n);
+    }
     if release {
         cmd.arg("--release");
     }
@@ -202,7 +220,7 @@ fn qemu_with(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&Pat
         c.arg("-object").arg(format!("filter-dump,id=dump0,netdev=net0,file={pcap}"));
     }
     if !args.is_empty() {
-        c.args(["-append", args]);
+        c.args(["-append", &with_link_key(args)]);
     }
     c
 }
@@ -1293,6 +1311,9 @@ fn main() {
         "rawload" => exit(raw::main(argv)),
         "run" => {
             let o = parse(argv);
+            if let Some(n) = o.args.split(' ').find_map(|a| a.strip_prefix("name=")) {
+                let _ = LINK_NAME.set(n.to_string());
+            }
             let k = build_kernel(o.release);
             let raw = o.raw.then(raw_socket);
             match &raw {
