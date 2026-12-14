@@ -101,11 +101,11 @@ struct Link {
     dom: CapSlot,
     /// Badge of our `WaitLost`, while the link is up.
     lost_badge: u64,
-    why: [u8; 48],
+    why: [u8; 96],
     why_len: usize,
 }
 
-const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 48], why_len: 0 };
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0 };
 
 struct Links {
     table: [Link; MAX_LINKS],
@@ -340,10 +340,19 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     if mode == ACCEPT {
         credit();
     }
-    let mut why = [0u8; 64];
+    let mut why = [0u8; 96];
     let mut w = Cursor { buf: &mut why, len: 0 };
     let peer = match started {
-        Ok(ctl) => Bridge(ctl).init().await.map_err(|_| "the link could not be made"),
+        Ok(ctl) => match Bridge(ctl).init().await {
+            Ok(p) => Ok(p),
+            Err(_) => {
+                // The bridge says why.
+                let mut lost = [0u8; 96];
+                let n = Bridge(ctl).why(&mut lost).await;
+                let _ = core::fmt::Write::write_str(&mut w, text(&lost[..n]));
+                Err("")
+            }
+        },
         Err(_) => Err("could not start a bridge"),
     };
     let up = match peer {
@@ -530,7 +539,8 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     send(Request::Grant { spawn, domain: own }.encode().message)?;
     // The link key and whom to trust, before `Names` starts the link.
     let keys = rt::mint(b().sshkeys, crate::boot::CLIENT | LINK_ONLY | 21, rights::SEND)?;
-    send(Request::Keys { keys }.encode().message)?;
+    let entropy = if b().entropy != NO_CAP { client(b().entropy, 21) } else { NO_CAP };
+    send(Request::Keys { keys, entropy }.encode().message)?;
     let l = links();
     let w = Request::Trust { peers: &l.trust[..l.n_trust * TRUST_ENTRY] }.encode();
     rt::send_buf(ctl, NO_CAP, &w.message, w.payload)?;

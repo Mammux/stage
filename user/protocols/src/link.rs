@@ -1,7 +1,24 @@
 //! The link between two Stage instances (networked messages, step 2),
 //! version 2: the frames two bridges exchange over one TCP connection.
-//! Version 2 names the instances: `Hello` carries the sender's name and
-//! its Ed25519 link host key.
+//! Version 2 names the instances and secures the link:
+//!
+//! 1. Each side sends `Hello`: its name, its Ed25519 link host key and a
+//!    fresh X25519 public key. A receiver refuses a name and key that are
+//!    not in its `peers`.
+//! 2. Both compute the X25519 secret and the transcript hash `H` of the
+//!    two `Hello` frames as sent (the connecting side's first) and the
+//!    secret, and each sends `Auth`: its host key's signature of `H`
+//!    (`sshcrypto::link`). A receiver checks it against the key in the
+//!    peer's `Hello`.
+//! 3. Every frame a side sends after its `Auth` is sealed with
+//!    `chacha20-poly1305@openssh.com` under its direction's key: the
+//!    4-byte length is encrypted with the length key, the rest with the
+//!    main key, and the 16-byte Poly1305 tag follows. Sequence numbers
+//!    count sealed frames from 0 in each direction. A frame that fails its
+//!    check ends the link.
+//!
+//! Until the peer's `Auth` checks, a side accepts only `Hello`, `Auth`,
+//! `Ping`, `Pong` and `Bye`.
 //! See `user/bridge` for what they mean and the design document
 //! "Stage networked messages: bridges and proxies".
 //!
@@ -39,6 +56,7 @@ const CREDIT: u8 = 6;
 const PING: u8 = 7;
 const PONG: u8 = 8;
 const BYE: u8 = 9;
+const AUTH: u8 = 10;
 
 /// A capability inside a message on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,9 +83,11 @@ pub struct Msg<'a> {
 pub enum Frame<'a> {
     /// First frame each way: the version, how many `Deliver` frames the
     /// sender may have outstanding (not yet acknowledged by `Credit`), and
-    /// the sender's name (a length byte, then up to `NAME_MAX` bytes) and
-    /// link host key.
-    Hello { version: u16, credit: u16, name: &'a [u8], key: [u8; 32] },
+    /// the sender's name (a length byte, then up to `NAME_MAX` bytes),
+    /// its link host key and its X25519 public key for this link.
+    Hello { version: u16, credit: u16, name: &'a [u8], key: [u8; 32], eph: [u8; 32] },
+    /// The sender's host key's signature of the transcript hash.
+    Auth { sig: [u8; 64] },
     /// A message for the receiver's export `target`. A `question` other
     /// than 0 asks for an `Answer` or a `Broken` under that id.
     Deliver { target: u32, question: u32, msg: Msg<'a> },
@@ -178,7 +198,8 @@ impl<'a> Frame<'a> {
     pub fn len(&self) -> usize {
         4 + 1
             + match self {
-                Frame::Hello { name, .. } => 5 + name.len() + 32,
+                Frame::Hello { name, .. } => 5 + name.len() + 64,
+                Frame::Auth { .. } => 64,
                 Frame::Deliver { msg, .. } => 8 + MSG_FIXED + msg.payload.len(),
                 Frame::Answer { msg, .. } => 4 + MSG_FIXED + msg.payload.len(),
                 Frame::Broken { .. } => 5,
@@ -215,13 +236,18 @@ impl<'a> Frame<'a> {
         let mut p = Put { out, at: 0 };
         p.u32(n as u32 - 4);
         match *self {
-            Frame::Hello { version, credit, name, key } => {
+            Frame::Hello { version, credit, name, key, eph } => {
                 p.u8(HELLO);
                 p.u16(version);
                 p.u16(credit);
                 p.u8(name.len() as u8);
                 p.bytes(name);
                 p.bytes(&key);
+                p.bytes(&eph);
+            }
+            Frame::Auth { sig } => {
+                p.u8(AUTH);
+                p.bytes(&sig);
             }
             Frame::Deliver { target, question, ref msg } => {
                 p.u8(DELIVER);
@@ -288,8 +314,10 @@ impl<'a> Frame<'a> {
                     return Err(bad);
                 }
                 let name = g.bytes(n).ok_or(bad)?;
-                Frame::Hello { version, credit, name, key: g.bytes(32).ok_or(bad)?.try_into().unwrap() }
+                let key = g.bytes(32).ok_or(bad)?.try_into().unwrap();
+                Frame::Hello { version, credit, name, key, eph: g.bytes(32).ok_or(bad)?.try_into().unwrap() }
             }
+            AUTH => Frame::Auth { sig: g.bytes(64).ok_or(bad)?.try_into().unwrap() },
             DELIVER => {
                 let target = g.u32().ok_or(bad)?;
                 let question = g.u32().ok_or(bad)?;
@@ -352,7 +380,8 @@ mod tests {
 
     fn all(payload: &[u8]) -> Vec<Frame<'_>> {
         std::vec![
-            Frame::Hello { version: VERSION, credit: 64, name: b"alpha", key: [0x5a; 32] },
+            Frame::Hello { version: VERSION, credit: 64, name: b"alpha", key: [0x5a; 32], eph: [0xa5; 32] },
+            Frame::Auth { sig: [0x3c; 64] },
             Frame::Deliver { target: 3, question: 9, msg: sample(payload) },
             Frame::Answer { question: 9, msg: sample(payload) },
             Frame::Broken { question: 9, reason: 2 },
@@ -380,10 +409,12 @@ mod tests {
     #[test]
     fn keeps_v2_layout() {
         let mut buf = [0u8; 128];
-        let n = Frame::Hello { version: 2, credit: 64, name: b"ab", key: [7; 32] }.encode(&mut buf).unwrap();
-        assert_eq!(&buf[..12], &[40, 0, 0, 0, 1, 2, 0, 64, 0, 2, b'a', b'b']);
-        assert_eq!(&buf[12..n], &[7; 32]);
-        assert_eq!(Frame::Hello { version: 2, credit: 64, name: &[b'x'; NAME_MAX + 1], key: [0; 32] }.encode(&mut buf), None);
+        let n = Frame::Hello { version: 2, credit: 64, name: b"ab", key: [7; 32], eph: [8; 32] }.encode(&mut buf).unwrap();
+        assert_eq!(&buf[..12], &[72, 0, 0, 0, 1, 2, 0, 64, 0, 2, b'a', b'b']);
+        assert_eq!((&buf[12..44], &buf[44..n]), (&[7; 32][..], &[8; 32][..]));
+        assert_eq!(Frame::Hello { version: 2, credit: 64, name: &[b'x'; NAME_MAX + 1], key: [0; 32], eph: [0; 32] }.encode(&mut buf), None);
+        let n = Frame::Auth { sig: [9; 64] }.encode(&mut buf).unwrap();
+        assert_eq!((&buf[..5], &buf[5..n]), (&[65, 0, 0, 0, 10][..], &[9; 64][..]));
         let n = Frame::Drop { export: 0x0102_0304, count: 1 }.encode(&mut buf).unwrap();
         assert_eq!(&buf[..n], &[9, 0, 0, 0, 5, 4, 3, 2, 1, 1, 0, 0, 0]);
         let m = Msg { tag: 1, data: [2, 0, 0, 0, 0], caps: [CapDesc::Export(3), CapDesc::Yours(4)], payload: b"ab" };
@@ -464,7 +495,7 @@ mod tests {
             junk[1] = 0;
             junk[2] = 0;
             junk[3] = 0;
-            junk[4] %= 10;
+            junk[4] %= 11;
             for end in 0..junk.len() {
                 let _ = Frame::decode(&junk[..end]);
             }

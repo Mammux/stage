@@ -56,8 +56,9 @@ crate::messages! {
         /// bridge's own capability with GRANT, unbadged, to mint from.
         Names("names") { cap names @ 0, cap me @ 1 },
         /// The key keeper, through a capability that may only use the
-        /// link host key (`#linkpublic`, `#linksign`). Before `Names`.
-        Keys("keys") { cap keys @ 0 },
+        /// link host key (`#linkpublic`, `#linksign`), and the entropy
+        /// actor, for the link's X25519 secret. Before `Names`.
+        Keys("keys") { cap keys @ 0, cap entropy @ 1 },
         /// The instances this one links with: entries of [`TRUST_ENTRY`]
         /// bytes, a zero-padded 16-byte name and an Ed25519 public key.
         /// A peer whose name and key are not among them is refused.
@@ -77,6 +78,9 @@ crate::messages! {
         /// Answered `Ok` once the link is lost or closed (at once if it
         /// already is), with why as payload.
         WaitLost("waitlost") {},
+        /// Test hook: flip a bit of the next frame sent sealed, so the
+        /// peer's check fails and it ends the link. Answered `Ok`.
+        Tamper("tamper") {},
     }
 }
 

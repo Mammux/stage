@@ -116,6 +116,14 @@ impl Bridge {
         }
     }
 
+    /// Why the link is lost, into `out`; waits until it is. Its length.
+    pub async fn why(self, out: &mut [u8]) -> usize {
+        match call(self.0, &Request::WaitLost.encode().message).await {
+            Ok(d) => d.copy_payload(out),
+            Err(_) => 0,
+        }
+    }
+
     /// A proxy for the peer's registry: a name server
     /// ([`nameserver::lookup`](crate::nameserver::lookup) works on it)
     /// that finds only what the peer publishes.

@@ -48,6 +48,10 @@ use rt::println;
 use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
+use sshcrypto::cipher::{ChachaPoly, TAG_LEN};
+
+/// The longest frame on the wire, sealed.
+const WIRE_MAX: usize = FRAME_MAX + TAG_LEN;
 use rt::protocols::names;
 use rt::protocols::Code;
 
@@ -87,6 +91,8 @@ const ROUTE_BATCH: u64 = 8;
 const SILENCE_S: u64 = 5;
 /// Instances trusted at once (`Trust`).
 const MAX_TRUST: usize = 32;
+/// The longest `Hello` frame.
+const HELLO_MAX: usize = 4 + 1 + 5 + 16 + 64;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
@@ -140,6 +146,39 @@ struct Bridge {
     /// The instances we link with: (zero-padded name, public key).
     trust: [([u8; 16], [u8; 32]); MAX_TRUST],
     n_trust: usize,
+    // The handshake (see `protocols::link`).
+    entropy: CapSlot,
+    eph_ask: u64,
+    /// Our X25519 secret for this link, until the shared secret is made.
+    eph: Option<[u8; 32]>,
+    /// Both `Hello` frames as sent, and the peer's host key.
+    my_hello: [u8; HELLO_MAX],
+    my_hello_len: usize,
+    peer_hello: [u8; HELLO_MAX],
+    peer_hello_len: usize,
+    peer_key: [u8; 32],
+    /// The transcript hash, and our ask to the keeper to sign it.
+    h: Option<[u8; 32]>,
+    sign_ask: u64,
+    /// The keys, by direction, until our `Auth` goes (tx) and the peer's
+    /// checks (rx).
+    keys_out: Option<[u8; 64]>,
+    keys_in: Option<[u8; 64]>,
+    authed: bool,
+    auth_sent: bool,
+    /// Sealing: frames in `tx` before `plain_end` go as they are; each
+    /// after is followed by room for its tag, filled when it may go.
+    tx_cipher: Option<ChachaPoly>,
+    tx_seq: u32,
+    plain_end: usize,
+    /// Opening: frames in `rx` from `rx_enc_from` on are sealed; those
+    /// before `rx_open` are opened already (tags still in place).
+    rx_cipher: Option<ChachaPoly>,
+    rx_seq: u32,
+    rx_enc_from: usize,
+    rx_open: usize,
+    /// Test hook (`Tamper`): flip a bit of the next sealed frame.
+    tamper: bool,
     hello_sent: bool,
     published: [u64; 16],
     n_published: usize,
@@ -204,6 +243,28 @@ static mut B: Bridge = Bridge {
     key: None,
     trust: [([0; 16], [0; 32]); MAX_TRUST],
     n_trust: 0,
+    entropy: NO_CAP,
+    eph_ask: 0,
+    eph: None,
+    my_hello: [0; HELLO_MAX],
+    my_hello_len: 0,
+    peer_hello: [0; HELLO_MAX],
+    peer_hello_len: 0,
+    peer_key: [0; 32],
+    h: None,
+    sign_ask: 0,
+    keys_out: None,
+    keys_in: None,
+    authed: false,
+    auth_sent: false,
+    tx_cipher: None,
+    tx_seq: 0,
+    plain_end: 0,
+    rx_cipher: None,
+    rx_seq: 0,
+    rx_enc_from: 0,
+    rx_open: 0,
+    tamper: false,
     hello_sent: false,
     published: [0; 16],
     n_published: 0,
@@ -398,7 +459,7 @@ fn tx_free() -> usize {
 /// Room to keep for answers the peer is owed, so they always fit.
 fn reserve() -> usize {
     let owed = b().answers.iter().filter(|(x, _)| *x != 0).count();
-    (owed + 2) * FRAME_MAX
+    (owed + 2) * WIRE_MAX
 }
 
 /// Append a frame to the transmit buffer. Callers check for room first;
@@ -406,9 +467,11 @@ fn reserve() -> usize {
 fn queue(f: &Frame) {
     let s = b();
     let at = s.tx_len;
-    match f.encode(&mut s.tx[at..]) {
+    let tag = if s.tx_cipher.is_some() { TAG_LEN } else { 0 };
+    match f.encode(&mut s.tx[at..(TX - tag).max(at)]) {
         Some(n) => {
-            s.tx_len += n;
+            // Its tag goes here when the frame is sealed (`pump`).
+            s.tx_len += n + tag;
             s.frames_out += 1;
         }
         None => lose("transmit buffer full"),
@@ -432,7 +495,19 @@ fn pump() {
             }
             s.peer_credit -= 1;
         }
-        s.tx_ok += n;
+        match &s.tx_cipher {
+            Some(c) if at >= s.plain_end => {
+                // Sealed only now, so sequence numbers follow the wire.
+                let tag = c.seal(s.tx_seq, &mut s.tx[at..at + n]);
+                s.tx[at + n..at + n + TAG_LEN].copy_from_slice(&tag);
+                if core::mem::take(&mut s.tamper) {
+                    s.tx[at + 4] ^= 1;
+                }
+                s.tx_seq = s.tx_seq.wrapping_add(1);
+                s.tx_ok += n + TAG_LEN;
+            }
+            _ => s.tx_ok += n,
+        }
     }
     let mut sent = 0;
     while sent < s.tx_ok && s.in_flight < SENDBUF {
@@ -447,6 +522,7 @@ fn pump() {
         s.tx.copy_within(sent..s.tx_len, 0);
         s.tx_len -= sent;
         s.tx_ok -= sent;
+        s.plain_end = s.plain_end.saturating_sub(sent);
     }
 }
 
@@ -634,11 +710,11 @@ fn answered(question: u32, m: &Msg) -> Result<Done, LinkError> {
 fn frame(f: &Frame) -> Result<Done, LinkError> {
     let s = b();
     match *f {
-        Frame::Hello { version, credit, name, key } => {
+        Frame::Hello { version, credit, name, key, eph } => {
             if version != VERSION {
                 return Err(LinkError::BadFields(1));
             }
-            if s.up || name.is_empty() {
+            if s.peer_name != [0; 2] || name.is_empty() {
                 // One Hello per link, and every instance has a name.
                 return Err(LinkError::BadFields(1));
             }
@@ -654,15 +730,29 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             }
             s.peer_credit = credit;
             s.peer_name = pack_name(name);
-            s.up = true;
-            println!("bridge: link up with {} ({} credit each way)", core::str::from_utf8(name).unwrap_or("?"), credit);
-            if s.init != NO_CAP {
-                let _ = rt::respond(core::mem::replace(&mut s.init, NO_CAP), up());
-            }
+            s.peer_key = key;
+            transcript(Some(eph));
             Ok(Done::Next)
         }
+        Frame::Auth { sig } => {
+            let Some(h) = s.h.filter(|_| !s.authed) else { return Err(LinkError::BadFields(10)) };
+            if !sshcrypto::link::verify(&s.peer_key, &h, &sig) {
+                println!("bridge: refused {}: its signature does not check", peer_name());
+                lose("refused: its signature does not check");
+                return Ok(Done::Next);
+            }
+            // Everything the peer sends after this is sealed.
+            s.authed = true;
+            s.rx_cipher = s.keys_in.take().map(|k| ChachaPoly::new(&k));
+            up_if_ready();
+            Ok(Done::Next)
+        }
+        _ if !s.authed && !matches!(*f, Frame::Ping { .. } | Frame::Pong { .. } | Frame::Bye { .. }) => {
+            // Nothing else before the peer has proved who it is.
+            Err(LinkError::BadFields(0))
+        }
         Frame::Deliver { target, question, ref msg } => {
-            if tx_free() < reserve() + FRAME_MAX {
+            if tx_free() < reserve() + WIRE_MAX {
                 return Ok(Done::Stall(Wait::Room));
             }
             deliver(target, question, msg)
@@ -690,8 +780,12 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             Ok(Done::Next)
         }
         Frame::Pong { .. } => Ok(Done::Next),
-        Frame::Bye { .. } => {
-            lose("the peer closed the link");
+        Frame::Bye { reason } => {
+            lose(match reason {
+                2 => "refused by the peer: this instance's name or key is not in its peers",
+                1 => "the peer could not read our frames",
+                _ => "the peer closed the link",
+            });
             Ok(Done::Next)
         }
     }
@@ -714,8 +808,26 @@ fn receive() {
             }
             break;
         }
+        // A sealed frame is opened in place first, once.
+        let sealed = s.rx_cipher.is_some() && used >= s.rx_enc_from;
+        if sealed && used >= s.rx_open {
+            match open_sealed(used) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(why) => {
+                    println!("bridge: {}", why);
+                    return lose(why);
+                }
+            }
+        }
         // The frame borrows the buffer; copy it out of `s` first.
         let buf: &[u8] = &rx()[used..s.rx_len];
+        if !sealed && buf.len() > 4 && buf[4] == 1 {
+            // A Hello, kept as it came for the transcript.
+            let n = (u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize + 4).min(HELLO_MAX).min(buf.len());
+            s.peer_hello[..n].copy_from_slice(&buf[..n]);
+            s.peer_hello_len = n;
+        }
         match Frame::decode(buf) {
             Ok(None) => break,
             Err(e) => {
@@ -726,11 +838,16 @@ fn receive() {
             }
             Ok(Some((f, len))) => match frame(&f) {
                 Ok(Done::Next) => {
-                    used += len;
+                    used += len + if sealed { TAG_LEN } else { 0 };
                     n += 1;
                     s.frames_in += 1;
                     if s.lost {
                         return;
+                    }
+                    if !sealed && s.rx_cipher.is_some() {
+                        // That was the peer's Auth: all after it is sealed.
+                        s.rx_enc_from = used;
+                        s.rx_open = used;
                     }
                 }
                 Ok(Done::Stall(w)) => {
@@ -747,14 +864,45 @@ fn receive() {
     if used > 0 {
         rx().copy_within(used..s.rx_len, 0);
         s.rx_len -= used;
+        s.rx_enc_from = s.rx_enc_from.saturating_sub(used);
+        s.rx_open = s.rx_open.saturating_sub(used);
         // The TCP window comes back as the buffer empties.
         let _ = rt::send(s.conn, NO_CAP, &Message::with(tag!("read"), [used as u64]));
     }
-    if s.credit_owed > 0 && tx_free() > FRAME_MAX {
+    if s.credit_owed > 0 && tx_free() > WIRE_MAX {
         queue(&Frame::Credit { n: s.credit_owed });
         s.credit_owed = 0;
     }
     pump();
+}
+
+/// Open the sealed frame at `at` in the receive buffer in place: `Ok(true)`
+/// once it is plain (its tag stays behind it), `Ok(false)` if it has not
+/// all come yet, `Err` if it fails its check.
+fn open_sealed(at: usize) -> Result<bool, &'static str> {
+    let s = b();
+    let c = s.rx_cipher.as_ref().unwrap();
+    let buf = &mut rx()[at..s.rx_len];
+    if buf.len() < 4 {
+        return Ok(false);
+    }
+    // The length word is little-endian in the frame; `length` reads the
+    // plain bytes big-endian.
+    let len = u32::from_le_bytes(c.length(s.rx_seq, buf[..4].try_into().unwrap()).to_be_bytes()) as usize;
+    if len == 0 || len + 4 > FRAME_MAX {
+        return Err("a sealed frame's length is wrong");
+    }
+    if buf.len() < 4 + len + TAG_LEN {
+        return Ok(false);
+    }
+    let (packet, tag) = buf[..4 + len + TAG_LEN].split_at_mut(4 + len);
+    if !c.open(s.rx_seq, packet, tag) {
+        return Err("a frame from the peer failed its check");
+    }
+    packet[..4].copy_from_slice(&(len as u32).to_le_bytes());
+    s.rx_seq = s.rx_seq.wrapping_add(1);
+    s.rx_open = at + 4 + len + TAG_LEN;
+    Ok(true)
 }
 
 /// Bytes from the peer.
@@ -781,7 +929,7 @@ fn outgoing(k: usize, d: &Delivery) {
     if s.lost || !imp.used {
         return refuse(d.reply, Error::Dead);
     }
-    if tx_free() < reserve() + FRAME_MAX {
+    if tx_free() < reserve() + WIRE_MAX {
         s.refused += 1;
         return refuse(d.reply, Error::Full);
     }
@@ -847,18 +995,90 @@ fn connected(conn: CapSlot) {
     arm_tick();
 }
 
-/// Our `Hello`, once the connection is up and the keeper has told us our
-/// key.
+/// Our `Hello`, once the connection is up, the keeper has told us our
+/// key and the entropy actor has given us a secret for this link.
 fn hello() {
     let s = b();
-    let Some(key) = s.key else { return };
+    let (Some(key), Some(secret)) = (s.key, s.eph) else { return };
     if s.conn == NO_CAP || s.hello_sent || s.lost {
         return;
     }
+    // Our X25519 public key (the shared secret comes with the peer's).
+    let Ok((eph, _)) = sshcrypto::kex::x25519(secret, &[9; 32]) else { return };
     s.hello_sent = true;
     let (name, n) = rt::protocols::bridge::unpack_name(s.name);
-    queue(&Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n], key });
+    let f = Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n], key, eph };
+    s.my_hello_len = f.encode(&mut s.my_hello).unwrap_or(0);
+    queue(&f);
     pump();
+    transcript(None);
+}
+
+fn peer_name() -> &'static str {
+    static mut NAME: [u8; 16] = [0; 16];
+    let (n, len) = rt::protocols::bridge::unpack_name(b().peer_name);
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(NAME) };
+    *out = n;
+    core::str::from_utf8(&out[..len]).unwrap_or("?")
+}
+
+/// Once both `Hello` frames are in (`peer_eph` with the peer's): the
+/// shared secret, the transcript hash and the keys; then ask the keeper to
+/// sign the hash.
+fn transcript(peer_eph: Option<[u8; 32]>) {
+    static mut PEER_EPH: Option<[u8; 32]> = None;
+    let pe = unsafe { &mut *core::ptr::addr_of_mut!(PEER_EPH) };
+    if peer_eph.is_some() {
+        *pe = peer_eph;
+    }
+    let s = b();
+    let (Some(secret), Some(theirs)) = (s.eph, *pe) else { return };
+    if !s.hello_sent || s.h.is_some() {
+        return;
+    }
+    let Ok((_, shared)) = sshcrypto::kex::x25519(secret, &theirs) else {
+        return lose("refused: the peer's X25519 key is weak");
+    };
+    s.eph = None;
+    let (mine, peers) = (&s.my_hello[..s.my_hello_len], &s.peer_hello[..s.peer_hello_len]);
+    let connecting = s.mode == CONNECT;
+    let h = if connecting { sshcrypto::link::transcript(mine, peers, &shared) } else { sshcrypto::link::transcript(peers, mine, &shared) };
+    let (c2a, a2c) = sshcrypto::link::keys(&shared, &h);
+    (s.keys_out, s.keys_in) = if connecting { (Some(c2a), Some(a2c)) } else { (Some(a2c), Some(c2a)) };
+    s.h = Some(h);
+    match rt::send_buf(s.keys, REPLY_NEW, &Message::new(tag!("linksign")), &h) {
+        Ok(badge) => s.sign_ask = badge,
+        Err(_) => lose("the key keeper did not answer"),
+    }
+}
+
+/// The keeper signed our transcript hash: send `Auth`, and seal all we
+/// send after it.
+fn signed(sig: &[u8]) {
+    let s = b();
+    let Ok(sig) = <[u8; 64]>::try_from(sig) else { return lose("the key keeper would not sign") };
+    queue(&Frame::Auth { sig });
+    s.plain_end = s.tx_len;
+    s.tx_cipher = s.keys_out.take().map(|k| ChachaPoly::new(&k));
+    s.auth_sent = true;
+    pump();
+    up_if_ready();
+}
+
+/// Both `Auth` frames done: the link is up.
+fn up_if_ready() {
+    let s = b();
+    if !(s.authed && s.auth_sent) || s.up || s.lost {
+        return;
+    }
+    s.up = true;
+    println!("bridge: link up with {}, key checked, sealed ({} credit each way)", peer_name(), CREDIT);
+    if s.init != NO_CAP {
+        let _ = rt::respond(core::mem::replace(&mut s.init, NO_CAP), up());
+    }
+    if s.peer_ask != NO_CAP && s.pool_len > 0 {
+        peer(core::mem::replace(&mut s.peer_ask, NO_CAP));
+    }
 }
 
 fn arm_tick() {
@@ -877,7 +1097,7 @@ fn tick() {
         return lose("nothing from the peer for 5 s");
     }
     s.tick += 1;
-    if tx_free() > FRAME_MAX {
+    if tx_free() > WIRE_MAX {
         queue(&Frame::Ping { nonce: s.tick });
         pump();
     }
@@ -989,9 +1209,18 @@ fn control(d: &Delivery) {
             s.me = rt::keep(me).unwrap_or(NO_CAP);
             open();
         }
-        Request::Keys { keys } => {
+        Request::Keys { keys, entropy } => {
             s.keys = rt::keep(keys).unwrap_or(NO_CAP);
             s.key_ask = rt::send(s.keys, REPLY_NEW, &Message::new(tag!("linkpublic"))).unwrap_or(0);
+            s.entropy = rt::keep(entropy).unwrap_or(NO_CAP);
+            s.eph_ask = rt::send(s.entropy, REPLY_NEW, &Message::with(tag!("random"), [32])).unwrap_or(0);
+            if s.eph_ask == 0 {
+                lose("no entropy source, so no link key exchange");
+            }
+        }
+        Request::Tamper => {
+            s.tamper = true;
+            let _ = rt::respond(d.reply, Response::Ok);
         }
         Request::Trust { peers } => {
             for e in peers.chunks_exact(TRUST_ENTRY).take(MAX_TRUST - s.n_trust) {
@@ -1121,6 +1350,23 @@ fn handle(_state: usize, d: &Delivery) {
         }
         if let Some(i) = s.answers.iter().position(|(x, _)| *x == d.badge && *x != 0) {
             return local_answer(i, d);
+        }
+        if s.eph_ask != 0 && d.badge == s.eph_ask {
+            s.eph_ask = 0;
+            // SAFETY: the payload belongs to this delivery.
+            match <[u8; 32]>::try_from(unsafe { d.payload() }) {
+                Ok(e) if d.tag == tag!("random") => {
+                    s.eph = Some(e);
+                    hello();
+                }
+                _ => lose("no random bytes for the link key exchange"),
+            }
+            return;
+        }
+        if s.sign_ask != 0 && d.badge == s.sign_ask {
+            s.sign_ask = 0;
+            // SAFETY: the payload belongs to this delivery.
+            return signed(if d.tag == tag!("signature") { unsafe { d.payload() } } else { &[] });
         }
         if s.key_ask != 0 && d.badge == s.key_ask {
             s.key_ask = 0;
