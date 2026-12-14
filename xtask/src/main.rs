@@ -288,16 +288,20 @@ const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
 /// host can compare across boots.
-/// Networked messages (`demo=link`): two QEMUs on QEMU's user network,
-/// both 10.0.2.15. The peer listens (`link=listen`) and its QEMU forwards
-/// a free host port to its bridge's port 4433; the other connects to that
-/// port on the host (`link=connect:PORT`, 10.0.2.2 from inside) and runs
-/// root's checks through the link. When it asks, the peer's QEMU is
-/// frozen (SIGSTOP), so the link goes silent and the keepalive has to
-/// notice; then the checking instance exits and the peer is killed.
-/// The checking instance is `alpha`, the peer `beta`. Meanwhile the
-/// peer's shell reads alpha's disk through `alpha:` names (`PEER_SHELL`);
-/// the freeze waits for it.
+/// Networked messages (`demo=link`, named links): four QEMUs on QEMU's
+/// user network, all 10.0.2.15. `beta` accepts links (`link=listen`) on
+/// a free host port its QEMU forwards to port 4433; the others connect to
+/// that port on the host (10.0.2.2 from inside).
+///
+/// 1. `gamma` links from its shell (`link connect`), and an impostor that
+///    calls itself gamma with a key not in `peers` (mallory's) is
+///    refused. beta's shell lists its links, reads gamma's disk, and
+///    tampers with a frame to gamma, which must end the link.
+/// 2. `alpha` connects at boot (`link=connect:PORT`) and runs root's
+///    checks through the link, while beta's shell reads alpha's disk
+///    through `alpha:` names (`PEER_SHELL`). When alpha asks, beta's QEMU
+///    is frozen (SIGSTOP), so the link goes silent and the keepalive has
+///    to notice; then alpha exits and the others are killed.
 fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
@@ -328,23 +332,46 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
         }
         has(out, what)
     };
-    let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
-    let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} name=beta link=listen"), free_port(), None, None, &fwd));
-    let mut ok = wait(&peer_out, "accepts links on tcp port 4433", Duration::from_secs(60));
-    let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), free_port(), None, None));
-    let start = Instant::now();
-    let limit = Duration::from_secs(t.secs);
-    let mut frozen = false;
-    let mut peer_typed = false;
-    let mut asked: Option<Instant> = None;
     let typed = |child: &mut std::process::Child, text: &str| {
         if let Some(stdin) = child.stdin.as_mut() {
             let _ = stdin.write_all(text.as_bytes());
             let _ = stdin.flush();
         }
     };
+    let start = Instant::now();
+    let limit = Duration::from_secs(t.secs);
+    let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
+    let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} name=beta link=listen"), free_port(), None, None, &fwd));
+    let (mut gamma, gamma_out) = spawn(qemu(k, smp, &format!("{boot} name=gamma"), free_port(), None, None));
+    // The impostor: gamma's name, mallory's key.
+    let mallory = std::fs::read(root().join("target/link/untrusted/mallory.seed")).unwrap_or_default();
+    let hex: String = mallory.iter().map(|b| format!("{b:02x}")).collect();
+    let (mut impostor, impostor_out) = spawn(qemu(k, smp, &format!("{boot} name=gamma linkkey={hex}"), free_port(), None, None));
+    let mut ok = wait(&peer_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let connect = format!("link connect {link_port}\r");
+    ok &= wait(&gamma_out, "stage> ", Duration::from_secs(60));
+    typed(&mut gamma, &connect);
+    ok &= wait(&gamma_out, "link: up with beta", Duration::from_secs(30));
+    ok &= wait(&impostor_out, "stage> ", Duration::from_secs(60));
+    typed(&mut impostor, &connect);
+    let _ = wait(&impostor_out, "link: refused", Duration::from_secs(30));
+    ok &= wait(&peer_out, "stage> ", Duration::from_secs(30));
+    typed(&mut peer, "links\rls gamma:\rlink tamper gamma\r");
+    let _ = wait(&gamma_out, "link: lost beta", Duration::from_secs(15));
+    let _ = wait(&peer_out, "link: lost gamma", Duration::from_secs(15));
+    typed(&mut peer, "links\r");
+    let _ = wait(&peer_out, "lost    from", Duration::from_secs(10));
+    for c in [&mut gamma, &mut impostor] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+
+    let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), free_port(), None, None));
+    let mut frozen = false;
+    let mut peer_typed = false;
+    let mut asked: Option<Instant> = None;
     while ok && start.elapsed() < limit {
-        if !peer_typed && has(&peer_out, "link: alpha's file system is fs@alpha") && has(&peer_out, "stage> ") {
+        if !peer_typed && has(&peer_out, "link: alpha's file system is fs@alpha") {
             typed(&mut peer, PEER_SHELL);
             peer_typed = true;
         }
@@ -363,10 +390,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
         std::thread::sleep(Duration::from_millis(50));
     }
     // End the checking instance through its shell, as the other tests do.
-    if let Some(stdin) = a.stdin.as_mut() {
-        let _ = stdin.write_all(b"exit\r");
-        let _ = stdin.flush();
-    }
+    typed(&mut a, "exit\r");
     let exited = Instant::now();
     ok = loop {
         if let Some(st) = a.try_wait().unwrap() {
@@ -383,20 +407,26 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let _ = peer.kill();
     let _ = peer.wait();
     std::thread::sleep(Duration::from_millis(200));
-    let a_text = String::from_utf8_lossy(&a_out.lock().unwrap()).into_owned();
-    let peer_text = String::from_utf8_lossy(&peer_out.lock().unwrap()).into_owned();
+    let text = |o: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&o.lock().unwrap()).into_owned();
+    let (a_text, peer_text, gamma_text, impostor_text) = (text(&a_out), text(&peer_out), text(&gamma_out), text(&impostor_out));
     let sum = |name: &str| {
         let p = format!("sum: {name} ");
         peer_text.lines().find_map(|l| l.split_once(p.as_str()).map(|(_, r)| r.trim().to_string()))
     };
     let mut report = String::new();
     let mut check = |what: &str, ok: bool| report.push_str(&format!("host: link: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("gamma linked to beta from its shell, keys checked and sealed", gamma_text.contains("link: up with beta: its files are beta:NAME") && gamma_text.contains("key checked, sealed"));
+    check("beta's links lists gamma up", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" up ")));
+    check("beta's shell listed gamma's disk with ls gamma:", peer_text.split("stage> ls gamma:").nth(1).and_then(|r| r.split("link tamper").next()).is_some_and(|r| r.contains("  readme ")));
+    check("an impostor with gamma's name and another key is refused", peer_text.contains("refused gamma: its key is not the one in peers") && impostor_text.contains("link: refused by the peer"));
+    check("a tampered frame fails its check and ends the link", gamma_text.contains("failed its check") && gamma_text.contains("link: lost beta") && peer_text.contains("link: lost gamma"));
+    check("beta's links then lists gamma lost", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" lost ")));
     check("beta's shell listed alpha's disk with ls alpha:", peer_text.contains("  readme "));
     check("beta's shell read alpha's readme with cat alpha:readme", peer_text.contains("Stage disk image: programs"));
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
     check("cp alpha:readme copied reads back the same", theirs.is_some() && theirs == copied);
     check("write alpha:fromb is refused: the published fs is read-only", peer_text.contains("write alpha:fromb: not permitted"));
-    (ok, format!("{a_text}\n----- the peer -----\n{peer_text}\n{report}"))
+    (ok, format!("{a_text}\n----- beta -----\n{peer_text}\n----- gamma -----\n{gamma_text}\n----- the impostor -----\n{impostor_text}\n{report}"))
 }
 
 /// What the listening instance's shell (`beta`) types in `demo=link`:
@@ -1282,9 +1312,9 @@ const TESTS: &[Test] = &[
     // through the link (see link_test).
     Test {
         args: "demo=link",
-        secs: 120,
+        secs: 240,
         input: no_input,
-        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|link up with beta|link up with alpha|host: link: beta's shell listed alpha's disk with ls alpha:\n|host: link: beta's shell read alpha's readme with cat alpha:readme\n|host: link: cp alpha:readme copied reads back the same\n|host: link: write alpha:fromb is refused: the published fs is read-only\n",
+        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|link up with beta|link up with alpha|host: link: gamma linked to beta from its shell, keys checked and sealed\n|host: link: beta's links lists gamma up\n|host: link: beta's shell listed gamma's disk with ls gamma:\n|host: link: an impostor with gamma's name and another key is refused\n|host: link: a tampered frame fails its check and ends the link\n|host: link: beta's links then lists gamma lost\n|host: link: beta's shell listed alpha's disk with ls alpha:\n|host: link: beta's shell read alpha's readme with cat alpha:readme\n|host: link: cp alpha:readme copied reads back the same\n|host: link: write alpha:fromb is refused: the published fs is read-only\n",
         ready: "",
         check: None,
         net: None,

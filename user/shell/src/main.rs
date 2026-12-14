@@ -528,6 +528,18 @@ async fn link_to(ip: u32, port: u16) {
     }
 }
 
+/// `link tamper NAME` (a test hook): the link to NAME sends its next
+/// frame with a bit flipped, and the other side must end the link.
+async fn link_tamper(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linktamper")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            say!("link: {}", d.payload_str(&mut [0; 128], "no answer"))
+        }
+        Err(_) => say!("link: no answer"),
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -793,6 +805,13 @@ fn run(cmd: &str) {
         }
         "revoke" => return start(revoke(), After::Prompt),
         "links" => return start(links(), After::Prompt),
+        "link" if rest.trim().starts_with("tamper ") => {
+            let name = rest.trim()["tamper ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_tamper(buf, n), After::Prompt);
+        }
         "link" => {
             let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");
             let (ip, port) = match arg.rsplit_once(':') {

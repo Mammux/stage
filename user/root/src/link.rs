@@ -220,7 +220,7 @@ pub fn deliver(d: &'static Delivery) -> bool {
         }
         return true;
     }
-    if d.tag == tag!("links") || d.tag == tag!("linkto") {
+    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
         };
@@ -229,7 +229,15 @@ pub fn deliver(d: &'static Delivery) -> bool {
         } else if !b().net {
             refuse(b"no network");
         } else if let Ok(k) = rt::keep(d.reply) {
-            let started = if d.tag == tag!("links") { cx().spawn(list(k)).is_ok() } else { cx().spawn(connect(d.data[0] as u32, d.data[1] as u16, k)).is_ok() };
+            let started = match d.tag {
+                t if t == tag!("links") => cx().spawn(list(k)).is_ok(),
+                t if t == tag!("linkto") => cx().spawn(connect(d.data[0] as u32, d.data[1] as u16, k)).is_ok(),
+                _ => {
+                    // SAFETY: the payload belongs to this delivery.
+                    tamper(unsafe { d.payload() }, k);
+                    true
+                }
+            };
             if !started {
                 let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"busy, try again");
             }
@@ -434,6 +442,16 @@ fn end(i: usize) {
     if l.ctl != NO_CAP {
         let _ = rt::drop_cap(core::mem::replace(&mut l.ctl, NO_CAP));
     }
+}
+
+/// `#linktamper` with a name (a test hook): the link to that instance
+/// flips a bit of the next frame it seals, so the peer ends the link.
+fn tamper(name: &[u8], cont: CapSlot) {
+    let Some(l) = links().table.iter().find(|l| l.state == State::Up && &l.name[..l.name_len] == name) else {
+        return answer(cont, false, b"no link to that instance");
+    };
+    let _ = rt::send(l.ctl, NO_CAP, &Request::Tamper.encode().message);
+    answer(cont, true, b"the next frame to it is tampered with");
 }
 
 /// `#links`: the table, as text.
