@@ -52,8 +52,8 @@ services already used, so typed and raw clients interoperate.
 | `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |
 | `input` | input driver to compositor: `key`, `pointer`; `ack` back | none (driver and compositor only) |
 | `display` | compositor: `window`; windows `present`, `move`, `raise`, `title`, `ack`, `watch`; embedding `plugin`, `damage`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
-| `bridge` | a link bridge's control capability: `start`, `grant`, `names`, `publish`, `init`, `peer`, `linkstats`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `peer`, `stats`) |
-| `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), pinned by host tests | used by `user/bridge` |
+| `bridge` | a link bridge's control capability (version 2): `start`, `grant`, `keys`, `trust`, `names`, `publish`, `init` (answered `up` with the peer's name), `peer`, `linkstats`, `close`, `waitlost`, `tamper`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `why`, `peer`, `stats`) |
+| `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), version 2 with `Hello` names and keys and `Auth`, pinned by host tests | used by `user/bridge` |
 
 Clients are `async` methods on a capability that return owned results,
 for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.

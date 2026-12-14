@@ -39,6 +39,13 @@
 //!
 //! Requests from the creator come through its control capability
 //! (`CONTROL` badge, see `protocols::bridge::Request`).
+//!
+//! Named links: the link starts with a handshake (see
+//! `protocols::link`): both `Hello`s carry a name, a link host key the
+//! creator's `Trust` list must pair with that name, and an X25519 key;
+//! both sides sign the transcript through the key keeper (`Auth`) and
+//! seal every later frame with ChaCha20-Poly1305. The link is up only
+//! once the peer's signature checks.
 #![no_std]
 #![no_main]
 
@@ -1148,7 +1155,7 @@ fn lose(why: &'static str) {
     }
 }
 
-/// Start listening or connecting, once everything is granted.
+/// Take the accepted connection, or connect, once everything is granted.
 fn open() {
     let s = b();
     if s.me == NO_CAP || s.stack == NO_CAP {

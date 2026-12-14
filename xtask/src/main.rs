@@ -1356,10 +1356,11 @@ fn main() {
                     telnet_port(net_port())
                 ),
             }
-            // A linked instance (`link=`) gets the build's disk image
-            // read-only, so two can run at once; a listening one also gets
+            // A linked or named instance (`link=`, `name=`) gets the
+            // build's disk image without keeping writes, so several can
+            // run at once; a listening one also gets
             // host port base+4 forwarded to its bridge's port 4433.
-            let linked = o.args.split(' ').any(|a| a.starts_with("link="));
+            let linked = o.args.split(' ').any(|a| a.starts_with("link=") || a.starts_with("name="));
             let mut extra = String::new();
             if o.args.split(' ').any(|a| a == "link=listen") {
                 extra = format!(",hostfwd=tcp:127.0.0.1:{}-:4433", net_port() + 4);

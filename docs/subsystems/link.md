@@ -1,16 +1,17 @@
 # Links between instances
 
 For contributors working on `user/bridge`, `rt::bridge`,
-`stage-protocols::link` and `user/root/src/link.rs`. The design is the
-Claude Doc "Stage networked messages: bridges and proxies" (see
-[history/design-docs.md](../history/design-docs.md)); how to start a
-link is in [guide/networking.md](../guide/networking.md#linking-two-instances).
+`stage-protocols::link`, `sshcrypto::link` and `user/root/src/link.rs`.
+The design is the Claude Doc "Stage networked messages: bridges and
+proxies" (see [history/design-docs.md](../history/design-docs.md)), with
+named, authenticated links added after it (PR 34); how to start a link
+is in [guide/networking.md](../guide/networking.md#linking-instances).
 
 A program on one Stage instance can hold a capability to an actor on
 another and use it as it would a local one: send to it, ask it, pass
 capabilities through it. No kernel code is involved beyond passing the
-`link=` boot argument to root. Everything is user space, after CapTP in
-E.
+`link=`, `name=` and `linkkey=` boot arguments to root. Everything is
+user space, after CapTP in E.
 
 ```
    instance A                                        instance B
@@ -21,8 +22,10 @@ E.
 
 ## The bridge
 
-One bridge per link, in a domain of its own, on shard 0 of the TCP stack
-(`#listen` on one end, `#connect` on the other). It keeps four tables:
+One bridge per link, in a domain of its own, on shard 0 of the TCP stack:
+it `#connect`s (`CONNECT`), or root hands it a connection root accepted
+(`ACCEPT`) and it routes the connection's events to itself. It keeps
+four tables:
 
 | Table | Holds | Size |
 |---|---|---|
@@ -53,25 +56,52 @@ One bridge per link, in a domain of its own, on shard 0 of the TCP stack
 * **Batches.** The bridge reads at most 32 frames per handler run and
   continues with `#more`.
 
+## The handshake
+
+Version 2 of the wire authenticates both ends and seals the link
+(`sshcrypto::link`, after SSH):
+
+1. Both send `Hello`: version, credit, name, Ed25519 link host key and a
+   fresh X25519 public key (32 random bytes from the entropy actor). A
+   receiver refuses a name and key that are not a pair in its `Trust`
+   list (`Bye(2)`; the other side reports "refused by the peer").
+2. Both compute the X25519 secret and `H`, SHA-256 over the two `Hello`
+   frames as sent (connecting side first) and the secret. Each asks the
+   key keeper to sign `H` (`#linksign`, which signs
+   `"stage link v2 auth\0" || H`, so a link signature can never pass for
+   an SSH exchange-hash signature) and sends `Auth`. Each checks the
+   other's signature against the key from its `Hello`.
+3. After its `Auth`, a side seals every frame with
+   `chacha20-poly1305@openssh.com` under its direction's 64-byte key
+   (SHA-256 of the secret, `H` and a label): the length word with the
+   length key, the rest with the main key, a 16-byte tag after. Frames
+   are sealed in `pump` as they become sendable, so sequence numbers
+   follow the wire; the receiver opens each in place in its receive
+   buffer before decoding. A frame that fails its check ends the link.
+
+Until the peer's `Auth` checks, a bridge accepts only `Hello`, `Auth`,
+`Ping`, `Pong` and `Bye`, and the link is not up: `Init` and `Peer` wait.
+
 ## The wire
 
 Frames are defined in `user/protocols/src/link.rs` and pinned by host
 tests: a 4-byte little-endian length, a type byte and the fields. At most
-2,200 bytes, so a message with a full 2 KiB payload fits.
+2,200 bytes (2,216 sealed), so a message with a full 2 KiB payload fits.
 
 | Frame | Fields | Meaning |
 |---|---|---|
-| `Hello` | version, credit | first frame both ways; version 1 |
+| `Hello` | version, credit, name, host key, X25519 key | first frame both ways; version 2 |
+| `Auth` | signature | the sender's host key's signature of `H` |
 | `Deliver` | target export, question (0 = none), message | a message for one of the receiver's exports |
 | `Answer` | question, message | the answer to a question |
 | `Broken` | question, reason | the question will get no answer |
 | `Drop` | export, count | the sender holds no proxy for the export any more |
 | `Credit` | n | n more `Deliver` frames may come |
 | `Ping`, `Pong` | nonce | keepalive |
-| `Bye` | reason | the link ends (sent before giving up on a malformed frame) |
+| `Bye` | reason | the link ends (1: a malformed frame, 2: refused) |
 
 A capability in a message is a descriptor: none, `Export(id)` (a new
-export of the sender) or `Yours(id)` (reserved; version 1 refuses it, so
+export of the sender) or `Yours(id)` (reserved; version 2 refuses it, so
 a capability that comes home arrives as a proxy for a proxy).
 
 ## Flow control and backpressure
@@ -102,25 +132,53 @@ fail with `Dead`), every export is dropped, and later requests to the
 control capability are answered `#error(Dead)`. There is no reconnection:
 make a new bridge.
 
+## Keys
+
+* **Seeds.** `kernel/build_keys.rs` makes `target/link/NAME.seed` for
+  alpha, beta, gamma, delta and the names in `STAGE_LINK_NAMES` (xtask
+  sets it for `run --args name=X`), and `untrusted/mallory.seed` for the
+  tests, then writes the disk's `peers`: `NAME HEX` for every seed in
+  `target/link/`. xtask adds `linkkey=HEX` to the boot arguments of a
+  named instance; the kernel puts it in the secrets page (bytes 32..64,
+  the name at 64..80) and prints `linkkey=...` in its log.
+* **The keeper.** Root sends `sshkeys` 64 bytes at `#start`: the SSH
+  seed, then the link seed. A capability badged `LINK_ONLY` (bit 40) may
+  only `#linkpublic` and `#linksign`; no other may use the link key.
+  Each bridge gets one, and a capability to the entropy actor.
+* **Trust.** Root reads `peers` once and passes it to each bridge
+  (`Trust`, 48-byte entries) before `Names` starts the link.
+
 ## Root's side
 
-`link=listen` or `link=connect:PORT` reaches root as `#boot` data word
-4 (1 for listen, 2 | PORT << 8 for connect, plus 4 with `demo=link`).
-Root starts the bridge after the rest of the system, and `lecho` (an
-echo, call-back and counting service) in its own domain. With
-`demo=link` the connecting end runs the link's checks
-(`user/root/src/link.rs`) on an executor of its own (`Executor<1, 2048>`,
-for the clients' copy buffers). Otherwise both ends look up the peer's
-`fs` through its registry and register the proxy with the local name
-server as `peerfs`. The shell looks `peerfs` up for each command on a
-`peer:` name and drops its copy after; `rt::fs::Fs` works through the
-proxy unchanged, since file data travels in payloads. The published `fs`
-is the name server's, badged without WRITE, so the peer cannot write. Nothing
-unregisters `peerfs` when the link goes: lookups then find a dead proxy.
+Root keeps a table of up to 8 links (`user/root/src/link.rs`):
+
+* `link=listen`: root `#listen`s on port 4433 with one message of
+  credit, so the stack holds a new connection's bytes back. For each
+  `#accepted` it starts a bridge with `ACCEPT`, waits until the bridge
+  has taken everything (its `linkstats` answer), and gives the credit
+  back. `link=connect:PORT` or the shell's `#linkto(ip, port)` start a
+  bridge with `CONNECT`.
+* When `Init` answers `Up` with the peer's name, root refuses a second
+  link to that name or one to its own (`Close`), registers the peer's
+  `fs` as `fs@NAME` with the name server, and asks `WaitLost`. When that
+  answers, root unregisters `fs@NAME` and kills the bridge's domain. A
+  link that never came up is ended the same way, with the bridge's
+  reason (`WaitLost`'s payload).
+* `#links` answers with the table as text, `#linktamper(name)` sends the
+  bridge `Tamper` (a test hook); both, and `#linkto`, are for the console
+  and admin badges only.
+* `lecho` (an echo, call-back and counting service) starts with the
+  first link. With `demo=link` (the kernel adds `LINK_CHECKS` to the
+  boot word), the connecting end runs the checks
+  (`user/root/src/link.rs`) on an executor of its own
+  (`Executor<1, 2048>`); the links' own tasks run on `Executor<4, 128>`,
+  with their larger buffers in statics, since a task is built on the
+  stack before it is spawned.
 
 ## Not done
 
-Reconnection, a capability coming home as itself (`Yours`), links
-between more than two instances (three-party handoff), encryption and
-authentication of the peer, buffer capabilities across a link, and
-more than one link per instance from the boot argument.
+Reconnection (link again by hand), a capability coming home as itself
+(`Yours`), three-party handoff (a capability from B that A passes to C
+still goes through A), buffer capabilities across a link, keys signed
+by a trusted signing key instead of listed one by one in `peers`,
+revoking a key without a new build, and rekeying a long-lived link.

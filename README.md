@@ -41,7 +41,7 @@ directions from its "Beyond milestone 8" section:
 | 12 | Reclaiming unreferenced actors | done |
 | 13 | Writable storage: copy-on-write file system, write rights as a capability | done |
 | SSH | Remote shells over telnet and SSH, with login profiles | done |
-| Link | Messages between instances: a bridge per TCP link, proxies for the peer's capabilities | done for two instances, no reconnection |
+| Link | Messages between instances: a bridge per TCP link, proxies for the peer's capabilities; named instances, links authenticated with host keys and encrypted, other instances' disks from the shell | done, up to 8 links per instance, no reconnection |
 | Typed | Typed protocols: `messages!` tables (`stage-protocols`, depends on `abi` only) and async clients in `rt` | done for fs, blk, domain, console, program and `rt`'s own name server, caretakers, supervisor, proxies and `#grant` |
 | 14 | Real hardware | not started |
 
