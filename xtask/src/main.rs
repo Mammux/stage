@@ -312,7 +312,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     };
     let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
     let (mut peer, peer_out) = spawn(qemu_with(k, smp, &format!("{boot} name=beta link=listen"), free_port(), None, None, &fwd));
-    let mut ok = wait(&peer_out, "bridge: listening on tcp port 4433", Duration::from_secs(60));
+    let mut ok = wait(&peer_out, "accepts links on tcp port 4433", Duration::from_secs(60));
     let (mut a, a_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), free_port(), None, None));
     let start = Instant::now();
     let limit = Duration::from_secs(t.secs);
@@ -1312,7 +1312,7 @@ fn main() {
             let mut extra = String::new();
             if o.args.split(' ').any(|a| a == "link=listen") {
                 extra = format!(",hostfwd=tcp:127.0.0.1:{}-:4433", net_port() + 4);
-                println!("link: host port {} reaches the bridge (link=connect:{} on the other instance)", net_port() + 4, net_port() + 4);
+                println!("link: host port {} reaches this instance's links (link connect {} in another instance's shell)", net_port() + 4, net_port() + 4);
             }
             let disk = (!linked).then(working_disk);
             let st = qemu_with(&k, o.smp, &o.args, net_port(), raw.as_ref(), disk.as_deref(), &extra).status().expect("run qemu");

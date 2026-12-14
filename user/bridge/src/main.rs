@@ -45,7 +45,7 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, CONNECT, CONTROL, LISTEN};
+use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, CONNECT, CONTROL};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use rt::protocols::names;
@@ -55,8 +55,6 @@ use rt::protocols::Code;
 // for a reply badge. The creator's is `CONTROL`.
 /// The TCP connection's events (`#route` holder and `#connect`).
 const EVENTS: u64 = 1 << 63 | 2 << 48;
-/// The listener, until a connection arrives.
-const LISTENER: u64 = 1 << 63 | 3 << 48;
 /// A proxy's forward capability, | its index.
 const FWD: u64 = 1 << 63 | 4 << 48;
 /// A proxy's report capability, | its index.
@@ -124,6 +122,9 @@ struct Bridge {
     conn: CapSlot,
     init: CapSlot,
     peer_ask: CapSlot,
+    /// The creator's `WaitLost`, and why the link went.
+    wait_lost: CapSlot,
+    why: &'static str,
     up: bool,
     lost: bool,
     /// This instance's name, and the peer's from its `Hello`.
@@ -182,6 +183,8 @@ static mut B: Bridge = Bridge {
     conn: NO_CAP,
     init: NO_CAP,
     peer_ask: NO_CAP,
+    wait_lost: NO_CAP,
+    why: "",
     up: false,
     lost: false,
     name: [0; 2],
@@ -848,7 +851,7 @@ fn tick() {
 
 /// The link is gone: break every question, kill every proxy, drop every
 /// export. Later requests are refused with `Dead`.
-fn lose(why: &str) {
+fn lose(why: &'static str) {
     let s = b();
     if s.lost {
         return;
@@ -878,6 +881,10 @@ fn lose(why: &str) {
         let _ = rt::send(s.conn, NO_CAP, &Message::new(tag!("close")));
     }
     println!("bridge: link lost ({}): {} question(s) broken, {} proxy(ies) killed, {} export(s) dropped", why, q, p, e);
+    s.why = why;
+    if s.wait_lost != NO_CAP {
+        let _ = rt::send_buf(core::mem::replace(&mut s.wait_lost, NO_CAP), NO_CAP, &Response::Ok.encode().message, why.as_bytes());
+    }
     if s.init != NO_CAP {
         refuse(core::mem::replace(&mut s.init, NO_CAP), Error::Dead);
     }
@@ -893,13 +900,17 @@ fn open() {
         return;
     }
     match s.mode {
-        LISTEN => {
-            let Ok(l) = rt::mint(s.me, LISTENER, rights::SEND | rights::GRANT) else { return };
-            let mut m = Message::with(tag!("listen"), [s.addr & 0xffff, 0]);
-            m.caps[0] = l;
-            let _ = rt::send(s.stack, REPLY_NEW, &m);
-            let _ = rt::drop_cap(l);
-            println!("bridge: listening on tcp port {}", s.addr & 0xffff);
+        ACCEPT => {
+            // The creator accepted the connection: its events come here
+            // from now on, with route credit; the stack held them back.
+            let conn = s.stack;
+            if let Ok(h) = rt::mint(s.me, EVENTS, rights::SEND) {
+                let mut m = Message::new(tag!("route"));
+                m.caps[0] = h;
+                let _ = rt::send(conn, NO_CAP, &m);
+                let _ = rt::drop_cap(h);
+            }
+            connected(conn);
         }
         CONNECT => {
             let Ok(h) = rt::mint(s.me, EVENTS, rights::SEND | rights::GRANT) else { return };
@@ -973,6 +984,24 @@ fn control(d: &Delivery) {
         Request::Stats => {
             let _ = rt::send(d.reply, NO_CAP, &stats());
         }
+        Request::Close => {
+            if !s.lost {
+                queue(&Frame::Bye { reason: 0 });
+                pump();
+                lose("closed by this side");
+            }
+            let _ = rt::respond(d.reply, Response::Ok);
+        }
+        Request::WaitLost => {
+            if s.lost {
+                let _ = rt::send_buf(d.reply, NO_CAP, &Response::Ok.encode().message, s.why.as_bytes());
+            } else if let Ok(k) = rt::keep(d.reply) {
+                if s.wait_lost != NO_CAP {
+                    let _ = rt::drop_cap(s.wait_lost);
+                }
+                s.wait_lost = k;
+            }
+        }
     }
 }
 
@@ -1003,24 +1032,6 @@ fn tcp_event(d: &Delivery) {
         }
     }
     match d.tag {
-        t if t == tag!("accepted") && d.badge == LISTENER => {
-            let Ok(c) = rt::keep(d.caps[0]) else { return };
-            if s.conn != NO_CAP || s.lost {
-                // One link per bridge.
-                let _ = rt::send(c, NO_CAP, &Message::new(tag!("close")));
-                let _ = rt::drop_cap(c);
-                return;
-            }
-            println!("bridge: the peer connected from {}:{}", Ip(d.data[1]), d.data[2]);
-            // Its events to a capability of their own, with route credit.
-            if let Ok(h) = rt::mint(s.me, EVENTS, rights::SEND) {
-                let mut m = Message::new(tag!("route"));
-                m.caps[0] = h;
-                let _ = rt::send(c, NO_CAP, &m);
-                let _ = rt::drop_cap(h);
-            }
-            connected(c);
-        }
         t if t == tag!("data") => {
             // SAFETY: the payload belongs to this delivery.
             data(unsafe { d.payload() });
@@ -1106,7 +1117,7 @@ fn handle(_state: usize, d: &Delivery) {
             }
         }
         b if b == CONTROL & KIND => control(d),
-        b if b == EVENTS & KIND || b == LISTENER & KIND => tcp_event(d),
+        b if b == EVENTS & KIND => tcp_event(d),
         _ if d.badge == 0 && d.tag == tag!("more") => {
             s.more_pending = false;
             if s.wait == Wait::None {

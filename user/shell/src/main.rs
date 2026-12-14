@@ -15,7 +15,9 @@
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
 //! `ls [HOST:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
-//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
+//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`,
+//! `links`, `link connect [IP:]PORT`, `exit`. `links` and `link` ask the
+//! root actor, which keeps the links to other instances.
 //! `push` asks every web server worker to send `text` as an event to its
 //! `/events` subscribers.
 //!
@@ -503,6 +505,29 @@ async fn names() {
     write(&o.buf[..o.len]);
 }
 
+/// `links`: root's table of links to other instances.
+async fn links() {
+    match call(cap(tag!("root")), &Message::new(tag!("links"))).await {
+        Ok(d) => d.with_payload(|p| {
+            for line in p.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                write(b"links: ");
+                write(line);
+                write(b"\r\n");
+            }
+        }),
+        Err(_) => say!("links: no answer"),
+    }
+}
+
+/// `link connect [IP:]PORT`: root links to the instance there (by
+/// default on the host, 10.0.2.2, which QEMU forwards on).
+async fn link_to(ip: u32, port: u16) {
+    match call(cap(tag!("root")), &Message::with(tag!("linkto"), [ip as u64, port as u64])).await {
+        Ok(d) => say!("link: {}", d.payload_str(&mut [0; 128], "no answer")),
+        Err(_) => say!("link: no answer"),
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -695,7 +720,7 @@ async fn exit() {
 fn needs(word: &str, rest: &str) -> Option<u64> {
     Some(match word {
         "ls" | "write" | "cat" | "rm" | "cp" | "sum" => tag!("fs"),
-        "run" | "revoke" => tag!("root"),
+        "run" | "revoke" | "links" | "link" => tag!("root"),
         "crash" if !rest.trim().is_empty() => tag!("root"),
         "crash" | "spin" => tag!("spawn"),
         "trace" => tag!("tracer"),
@@ -740,7 +765,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
-            say!("linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
+            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
@@ -767,6 +792,21 @@ fn run(cmd: &str) {
             };
         }
         "revoke" => return start(revoke(), After::Prompt),
+        "links" => return start(links(), After::Prompt),
+        "link" => {
+            let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");
+            let (ip, port) = match arg.rsplit_once(':') {
+                Some((ip, port)) => (parse_ip(ip), port.parse::<u16>().ok()),
+                None => (Some(0x0a00_0202), arg.parse::<u16>().ok()),
+            };
+            match (ip, port) {
+                (Some(ip), Some(port)) if port != 0 => {
+                    say!("link: connecting to {}:{}", Ip(ip), port);
+                    return start(link_to(ip, port), After::Prompt);
+                }
+                _ => say!("usage: link connect [IP:]PORT (the host, 10.0.2.2, by default)"),
+            }
+        }
         "run" => {
             let name = rest.trim().as_bytes();
             let mut buf = [0u8; 128];

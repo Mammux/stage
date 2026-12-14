@@ -10,10 +10,11 @@ pub use crate::{Code, DecodeError, Incoming, Outbound};
 /// it can never pass for a reply badge).
 pub const CONTROL: u64 = 1 << 63 | 1 << 48;
 
-/// `Start`'s `mode`: wait for the peer on a TCP port.
-pub const LISTEN: u64 = 1;
-/// `Start`'s `mode`: open the TCP connection to the peer.
+/// `Start`'s `mode`: open the TCP connection to the peer at `addr`.
 pub const CONNECT: u64 = 2;
+/// `Start`'s `mode`: the creator accepted the connection; `stack` is its
+/// connection capability, whose events the bridge routes to itself.
+pub const ACCEPT: u64 = 3;
 
 /// `Start`'s `addr` for `CONNECT`: the peer's IPv4 address and port.
 pub const fn addr(ip: u32, port: u16) -> u64 {
@@ -40,9 +41,10 @@ pub fn unpack_name(w: [u64; 2]) -> ([u8; 16], usize) {
 crate::messages! {
     /// Requests from the bridge's creator, through its control capability.
     pub request enum Request {
-        /// First: the timebase, `LISTEN` on port `addr` or `CONNECT` to
-        /// `addr` ([`addr`]), the stack (shard 0), the timer, and this
-        /// instance's name ([`pack_name`]).
+        /// First: the timebase, `CONNECT` to `addr` ([`addr`]) through
+        /// the stack (shard 0) or `ACCEPT` with `stack` the accepted
+        /// connection, the timer, and this instance's name
+        /// ([`pack_name`]).
         Start("start") { word timebase @ 0, word mode @ 1, word addr @ 2, word name0 @ 3, word name1 @ 4, cap stack @ 0, cap timer @ 1 },
         /// The spawn actor, and the bridge's own domain with SPAWN, where
         /// its proxies live.
@@ -59,6 +61,11 @@ crate::messages! {
         Peer("peer") {},
         /// Answered `Stats`. Also understood by the registry, for the peer.
         Stats("linkstats") {},
+        /// End the link (a `Bye` to the peer); answered `Ok`.
+        Close("close") {},
+        /// Answered `Ok` once the link is lost or closed (at once if it
+        /// already is), with why as payload.
+        WaitLost("waitlost") {},
     }
 }
 
