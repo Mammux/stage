@@ -25,7 +25,7 @@ pub struct BootInfo {
     pub virtio: [Option<Region>; MAX_VIRTIO],
     /// PLIC source of each virtio-mmio slot.
     pub virtio_irq: [Option<usize>; MAX_VIRTIO],
-    pub bootargs: [u8; 128],
+    pub bootargs: [u8; 512],
     pub bootargs_len: usize,
 }
 
@@ -69,7 +69,7 @@ pub unsafe fn parse(dtb: usize) -> BootInfo {
         plic: reg(fdt.find_compatible(&["riscv,plic0", "sifive,plic-1.0.0"])),
         virtio: [None; MAX_VIRTIO],
         virtio_irq: [None; MAX_VIRTIO],
-        bootargs: [0; 128],
+        bootargs: [0; 512],
         bootargs_len: 0,
     };
 

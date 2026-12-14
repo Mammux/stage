@@ -160,3 +160,38 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
     fs::write(dir.join("authorized_keys"), &auth).unwrap();
     (host, auth.into_bytes())
 }
+
+/// Names that get a link host key at every build; `STAGE_LINK_NAMES`
+/// (comma-separated, which xtask sets for `name=`) adds more.
+const LINK_NAMES: &[&str] = &["alpha", "beta", "gamma", "delta"];
+
+/// Link host keys (named links, step 3), in `target/link/`: `NAME.seed`
+/// for each name, made once and kept, and `untrusted/mallory.seed`, a key
+/// no instance trusts, for the refusal test. Returns `peers` for the disk:
+/// a line `NAME HEX` (the Ed25519 public key) for every seed in
+/// `target/link/`, so every instance from this build trusts the others.
+/// xtask passes an instance its seed as `linkkey=HEX` at boot.
+pub fn make_link(target: &Path) -> Vec<u8> {
+    println!("cargo:rerun-if-env-changed=STAGE_LINK_NAMES");
+    let dir = target.join("link");
+    fs::create_dir_all(dir.join("untrusted")).unwrap();
+    let extra = std::env::var("STAGE_LINK_NAMES").unwrap_or_default();
+    let ok = |n: &str| !n.is_empty() && n.len() <= 16 && n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    for name in LINK_NAMES.iter().copied().chain(extra.split(',').map(str::trim).filter(|n| ok(n))) {
+        seed(&dir, name);
+    }
+    seed(&dir.join("untrusted"), "mallory");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".seed").map(String::from))
+        .filter(|n| ok(n))
+        .collect();
+    names.sort();
+    let mut peers = String::from("# Instances this one links with: name and Ed25519 public key (hex).\n");
+    for name in names {
+        let public = sshcrypto::ed25519::public(&seed(&dir, &name));
+        peers.push_str(&format!("{name} {}\n", public.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    }
+    peers.into_bytes()
+}

@@ -121,6 +121,9 @@ pub struct Boot {
     /// The host key's keeper (SSH design, step 5), and whether to test it
     /// and time the cryptography after boot (`demo=keys`).
     pub sshkeys: CapSlot,
+    /// This instance's name for links (`name=` at boot, else "stage").
+    pub name: [u8; 16],
+    pub name_len: usize,
     keys_test: bool,
     /// No telnet server (`telnet=off` at boot).
     telnet_off: bool,
@@ -168,6 +171,8 @@ static mut B: Boot = Boot {
     entropy: NO_CAP,
     entropy_test: false,
     sshkeys: NO_CAP,
+    name: [0; 16],
+    name_len: 0,
     keys_test: false,
     telnet_off: false,
     gpu: false,
@@ -779,9 +784,17 @@ fn rng_slots() -> (CapSlot, CapSlot) {
 /// The kernel put the key's seed in the secrets page; it goes to `sshkeys`
 /// and the page is wiped, so after boot only `sshkeys` holds the key.
 async fn start_sshkeys() -> Result<(), Error> {
-    let page = unsafe { core::slice::from_raw_parts_mut(rt::abi::layout::SECRETS_BASE as *mut u8, 32) };
+    use rt::abi::layout::{NAME_MAX, SECRETS_NAME};
+    let page = unsafe { core::slice::from_raw_parts_mut(rt::abi::layout::SECRETS_BASE as *mut u8, SECRETS_NAME + NAME_MAX) };
+    // The instance's name is no secret: keep it before the page goes.
+    let name = &page[SECRETS_NAME..];
+    let n = name.iter().position(|&c| c == 0).unwrap_or(NAME_MAX);
+    let (mine, len) = if n == 0 { (&b"stage"[..], 5) } else { (&name[..n], n) };
+    b().name[..len].copy_from_slice(mine);
+    b().name_len = len;
     let (_, keys) = load_program("sshkeys").await?;
-    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), page);
+    // The SSH host key's seed, then the link host key's (zero if none).
+    let sent = rt::send_buf(keys, NO_CAP, &Message::new(tag!("start")), &page[..64]);
     for b in page.iter_mut() {
         unsafe { core::ptr::write_volatile(b, 0) };
     }

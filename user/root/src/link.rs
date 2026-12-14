@@ -1,18 +1,27 @@
-//! Networked messages, step 4: a link to another Stage instance.
+//! Links to other Stage instances (networked messages; named links).
 //!
-//! With `link=listen` or `link=connect:PORT` at boot (`#boot`'s data
-//! word 4), root starts a bridge (`user/bridge`) in a domain of its own
-//! once the system is up, on shard 0 of the stack. Both ends also start a
-//! small echo service, `lecho`, in root's domain and register it with
-//! the name server; each bridge publishes `lecho` and `fs` to its peer.
+//! Root keeps a table of links, each a bridge (`user/bridge`) in a domain
+//! of its own on shard 0 of the stack:
 //!
-//! Once the link is up, both ends look the peer's `fs` up through its
-//! registry and register the proxy with our name server as `peerfs`: the
-//! shell's `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`)
-//! use it. With `demo=link` (the kernel adds `LINK_CHECKS` to the boot
-//! word) the connecting end instead checks, through the bridge and the
-//! peer's (see xtask):
+//! - with `link=listen` at boot, root listens on TCP port 4433 and starts
+//!   a bridge for every connection it accepts (`ACCEPT`), one at a time:
+//!   the listener has one message of credit, so the stack holds a new
+//!   connection's bytes back until its bridge has routed them;
+//! - with `link=connect:PORT` at boot, or the shell's `link connect`
+//!   (`#linkto(ip, port)`), it starts a bridge that connects (`CONNECT`).
 //!
+//! Each bridge publishes `lecho` (a small echo service in root's domain,
+//! started with the first link) and `fs`. Once a link is up, root looks
+//! the peer's `fs` up through its registry and registers the proxy with
+//! our name server as `fs@NAME`, after the name the peer gave in its
+//! `Hello`: the shell's `NAME:` names (`ls beta:`, `cat beta:FILE`,
+//! `cp beta:A B`) use it. A link to a name already linked, or to our own
+//! name, is closed. When a link is lost, root unregisters `fs@NAME` and
+//! ends the bridge's domain. `#links` lists the table for the shell.
+//!
+//! With `demo=link` (the kernel adds `LINK_CHECKS` to the boot word) the
+//! connecting end instead checks, through the bridge and the peer's (see
+//! xtask):
 //! 1. the peer's registry, and `lecho` and `fs` found through it with
 //!    `rt::nameserver::lookup`, unchanged;
 //! 2. 100 asks to the peer's `lecho`, answered in order with their
@@ -37,14 +46,15 @@ use rt::bridge::Bridge;
 use rt::exec::{call, call_buf, send_when_ready, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
-use rt::protocols::bridge::{addr, Request, CONNECT, CONTROL, LISTEN};
+use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
+use rt::protocols::domain::SpawnRequest;
 
-use crate::boot::{b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
+use crate::boot::{admin, b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
 
 /// In the boot word: run `demo=link`'s checks (kernel `LINK_CHECKS`).
 const CHECKS: u64 = 4;
-/// The bridge's TCP port on the listening end.
+/// The TCP port links are accepted on (`link=listen`).
 const PORT: u16 = 4433;
 /// The host, as the guest sees it on QEMU's user network.
 const HOST: u32 = 0x0a00_0202;
@@ -52,84 +62,516 @@ const HOST: u32 = 0x0a00_0202;
 /// flight before an ask.
 const TALLY: u64 = 5000;
 const WINDOW: u64 = 200;
+/// Links at once.
+const MAX_LINKS: usize = 8;
+/// Badge of root's listener capability (the stack's `#accepted`).
+const ACCEPTS: u64 = 1 << 63 | 0x6c69_6e6b;
 
+/// The checks (`demo=link`) need room for the clients' copy buffers; the
+/// links' own tasks less.
 static mut LX: Executor<1, 2048> = Executor::new();
+static mut CX: Executor<4, 128> = Executor::new();
 
 fn lx() -> &'static mut Executor<1, 2048> {
     unsafe { &mut *core::ptr::addr_of_mut!(LX) }
 }
 
-/// Answers for the link's task.
-pub fn deliver(d: &'static Delivery) -> bool {
-    lx().deliver(d)
+fn cx() -> &'static mut Executor<4, 128> {
+    unsafe { &mut *core::ptr::addr_of_mut!(CX) }
 }
 
-/// Start the link the boot word asks for, if any.
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Free,
+    Connecting,
+    Up,
+    Lost,
+}
+
+#[derive(Clone, Copy)]
+struct Link {
+    state: State,
+    /// Accepted (else we connected), and the other end's address.
+    inbound: bool,
+    ip: u32,
+    port: u16,
+    name: [u8; 16],
+    name_len: usize,
+    ctl: CapSlot,
+    dom: CapSlot,
+    /// Badge of our `WaitLost`, while the link is up.
+    lost_badge: u64,
+    why: [u8; 96],
+    why_len: usize,
+}
+
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0 };
+
+struct Links {
+    table: [Link; MAX_LINKS],
+    listening: bool,
+    /// A client capability to the stack, for listener credit.
+    stack: CapSlot,
+    lecho: CapSlot,
+    lecho_started: bool,
+    /// The disk's `peers` file as `Trust` entries, read once.
+    trust: [u8; MAX_TRUST * TRUST_ENTRY],
+    n_trust: usize,
+    trust_read: bool,
+    trust_done: bool,
+}
+
+static mut LINKS: Links = Links { table: [NO_LINK; MAX_LINKS], listening: false, stack: NO_CAP, lecho: NO_CAP, lecho_started: false, trust: [0; MAX_TRUST * TRUST_ENTRY], n_trust: 0, trust_read: false, trust_done: false };
+
+/// Instances in `peers` we keep.
+const MAX_TRUST: usize = 32;
+/// The key keeper's badge bit for links (`sshkeys`' `LINK_ONLY`).
+const LINK_ONLY: u64 = 1 << 40;
+
+/// Read the disk's `peers` (lines `NAME HEX`, `#` for comments) into
+/// `Trust` entries, once.
+async fn read_peers() {
+    let l = links();
+    if l.trust_read || !b().disk {
+        // Another link's task may be reading it.
+        while !links().trust_done && b().disk {
+            sleep_ms(10).await;
+        }
+        return;
+    }
+    l.trust_read = true;
+    let fs = Fs(crate::boot::sup().actor(crate::boot::FS_CHILD));
+    // Static, so the task stays small (a spawned task is built on the
+    // stack first).
+    static mut PEERS_TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(PEERS_TEXT) };
+    let mut len = 0;
+    if let Ok(f) = fs.open(b"peers").await {
+        while len < f.size.min(text.len() as u64) as usize {
+            match fs.read(f, len as u64, &mut text[len..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => len += n,
+            }
+        }
+    }
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    for line in text[..len].split(|&c| c == b'\n') {
+        let mut words = line.split(|&c| c == b' ').filter(|w| !w.is_empty());
+        let (Some(name), Some(key)) = (words.next(), words.next()) else { continue };
+        if name.starts_with(b"#") || name.len() > 16 || key.len() != 64 || l.n_trust == MAX_TRUST {
+            continue;
+        }
+        let e = &mut l.trust[l.n_trust * TRUST_ENTRY..(l.n_trust + 1) * TRUST_ENTRY];
+        e[..name.len()].copy_from_slice(name);
+        let mut ok = true;
+        for (i, pair) in key.chunks(2).enumerate() {
+            match (hex(pair[0]), hex(pair[1])) {
+                (Some(a), Some(b)) => e[16 + i] = a << 4 | b,
+                _ => ok = false,
+            }
+        }
+        if ok {
+            l.n_trust += 1;
+        } else {
+            e.fill(0);
+        }
+    }
+    l.trust_done = true;
+    println!("link: {} instance(s) in peers", l.n_trust);
+}
+
+fn links() -> &'static mut Links {
+    unsafe { &mut *core::ptr::addr_of_mut!(LINKS) }
+}
+
+fn text(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("?")
+}
+
+impl Link {
+    fn name(&self) -> &str {
+        text(&self.name[..self.name_len])
+    }
+    fn set_why(&mut self, why: &[u8]) {
+        let n = why.len().min(self.why.len());
+        self.why[..n].copy_from_slice(&why[..n]);
+        self.why_len = n;
+    }
+}
+
+/// Answers for the links' tasks, the stack's `#accepted`, a link's
+/// `WaitLost` answer, and the shell's `#links` and `#linkto`.
+pub fn deliver(d: &'static Delivery) -> bool {
+    if lx().deliver(d) || cx().deliver(d) {
+        return true;
+    }
+    if d.kind == kind::REPLY || d.kind == kind::BROKEN {
+        let Some(i) = links().table.iter().position(|l| l.lost_badge != 0 && l.lost_badge == d.badge) else { return false };
+        // SAFETY: the payload belongs to this delivery.
+        lost(i, unsafe { d.payload() });
+        return true;
+    }
+    if !d.is_request() {
+        return false;
+    }
+    if d.badge == ACCEPTS {
+        if d.tag == tag!("accepted") {
+            accepted(d);
+        }
+        return true;
+    }
+    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
+        let refuse = |why: &[u8]| {
+            let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
+        };
+        if !admin(d.badge) {
+            refuse(b"not permitted");
+        } else if !b().net {
+            refuse(b"no network");
+        } else if let Ok(k) = rt::keep(d.reply) {
+            let started = match d.tag {
+                t if t == tag!("links") => cx().spawn(list(k)).is_ok(),
+                t if t == tag!("linkto") => cx().spawn(connect(d.data[0] as u32, d.data[1] as u16, k)).is_ok(),
+                _ => {
+                    // SAFETY: the payload belongs to this delivery.
+                    tamper(unsafe { d.payload() }, k);
+                    true
+                }
+            };
+            if !started {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"busy, try again");
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Start what the boot word asks for, if anything: listen, or connect
+/// (and with `CHECKS`, check the link).
 pub fn start(word: u64) {
-    let (mode, a) = match word & 3 {
-        1 => (LISTEN, PORT as u64),
-        2 => (CONNECT, addr(HOST, (word >> 8) as u16)),
-        _ => return,
+    let ok = match word & 3 {
+        1 => cx().spawn(listen()).is_ok(),
+        2 if word & CHECKS != 0 => lx().spawn(checks((word >> 8) as u16)).is_ok(),
+        2 => cx().spawn(connect(HOST, (word >> 8) as u16, NO_CAP)).is_ok(),
+        _ => true,
     };
-    if lx().spawn(run(mode, a, word & CHECKS != 0)).is_err() {
+    if !ok {
         println!("link: no room for the link's task");
     }
 }
 
-async fn run(mode: u64, a: u64, checks: bool) {
-    let lecho = match start_lecho().await {
-        Ok(c) => c,
-        Err(e) => return println!("link: could not start lecho: {:?}", e),
-    };
-    let ctl = match start_bridge(mode, a).await {
-        Ok(c) => c,
-        Err(e) => return println!("link: could not start the bridge: {:?}", e),
-    };
-    println!("link: up");
-    if mode == CONNECT && checks {
-        if let Err(what) = test(ctl, lecho).await {
-            println!("link: check failed: {}", what);
+/// Accept links on `PORT`, one message of credit at a time.
+async fn listen() {
+    let l = links();
+    l.stack = client(b().net_stack(), 16);
+    let Ok(me) = rt::mint(crate::boot::SELF, ACCEPTS, rights::SEND | rights::GRANT) else { return };
+    let mut m = Message::with(tag!("listen"), [PORT as u64, 1]);
+    m.caps[0] = me;
+    let r = call(l.stack, &m).await;
+    let _ = rt::drop_cap(me);
+    match r {
+        Ok(d) if d.tag != tag!("error") => {
+            l.listening = true;
+            println!("link: {} accepts links on tcp port {}", text(&b().name[..b().name_len]), PORT);
         }
-        return;
-    }
-    match share_peer_fs(ctl).await {
-        Ok(()) => println!("link: the peer's file system is peerfs (try ls peer: in the shell)"),
-        Err(what) => println!("link: no peerfs: {}", what),
+        _ => println!("link: could not listen on tcp port {}", PORT),
     }
 }
 
+/// A free slot in the table (a lost link's is reused).
+fn slot() -> Option<usize> {
+    let t = &mut links().table;
+    let i = t.iter().position(|l| l.state == State::Free).or_else(|| t.iter().position(|l| l.state == State::Lost))?;
+    t[i] = NO_LINK;
+    t[i].state = State::Connecting;
+    Some(i)
+}
+
+/// The stack offered a connection on `PORT`: start its bridge.
+fn accepted(d: &Delivery) {
+    let Ok(conn) = rt::keep(d.caps[0]) else { return };
+    let i = slot();
+    let spawned = i.map(|i| {
+        let l = &mut links().table[i];
+        (l.inbound, l.ip, l.port) = (true, d.data[1] as u32, d.data[2] as u16);
+        cx().spawn(async move {
+            establish(i, ACCEPT, 0, conn, NO_CAP, true).await;
+        })
+        .is_ok()
+    });
+    if spawned != Some(true) {
+        println!("link: refused a link from {}: no room", Ip(d.data[1] as u32));
+        if let Some(i) = i {
+            links().table[i] = NO_LINK;
+        }
+        let _ = rt::send(conn, NO_CAP, &Message::new(tag!("close")));
+        let _ = rt::drop_cap(conn);
+        credit();
+    }
+}
+
+/// The listener's message of credit back: the next connection may come.
+fn credit() {
+    let _ = rt::send(links().stack, NO_CAP, &Message::with(tag!("credit"), [PORT as u64, 1]));
+}
+
+/// `#linkto(ip, port)` from the shell (`cont` answers it), or the boot
+/// word's `link=connect:PORT`.
+async fn connect(ip: u32, port: u16, cont: CapSlot) {
+    let Some(i) = slot() else {
+        return answer(cont, false, b"no room for another link");
+    };
+    (links().table[i].ip, links().table[i].port) = (ip, port);
+    establish(i, CONNECT, addr(ip, port), NO_CAP, cont, true).await;
+}
+
+fn answer(cont: CapSlot, ok: bool, text: &[u8]) {
+    if cont != NO_CAP {
+        let _ = rt::send_buf(cont, NO_CAP, &Message::new(if ok { tag!("ok") } else { tag!("failed") }), text);
+    }
+}
+
+/// Start link `i`'s bridge and wait for the link; then share the peer's
+/// file system. Answers `cont`, if any, with what became of it.
+async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, share: bool) -> Option<CapSlot> {
+    let l = links();
+    if !l.lecho_started {
+        l.lecho_started = true;
+        match start_lecho().await {
+            Ok(c) => links().lecho = c,
+            Err(e) => println!("link: could not start lecho: {:?}", e),
+        }
+    }
+    read_peers().await;
+    let started = start_bridge(i, mode, a, conn).await;
+    if mode == ACCEPT {
+        credit();
+    }
+    let mut why = [0u8; 96];
+    let mut w = Cursor { buf: &mut why, len: 0 };
+    let peer = match started {
+        Ok(ctl) => match Bridge(ctl).init().await {
+            Ok(p) => Ok(p),
+            Err(_) => {
+                // The bridge says why.
+                let mut lost = [0u8; 96];
+                let n = Bridge(ctl).why(&mut lost).await;
+                let _ = core::fmt::Write::write_str(&mut w, text(&lost[..n]));
+                Err("")
+            }
+        },
+        Err(_) => Err("could not start a bridge"),
+    };
+    let up = match peer {
+        Ok((full, n)) => {
+            let name = &full[..n];
+            {
+                let l = &mut links().table[i];
+                l.name[..n].copy_from_slice(name);
+                l.name_len = n;
+            }
+            let me = &b().name[..b().name_len];
+            let twice = links().table.iter().enumerate().any(|(j, o)| j != i && o.state == State::Up && &o.name[..o.name_len] == name);
+            if name == me || twice {
+                let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} is {}", text(name), if twice { "linked already" } else { "this instance's own name" }));
+                let _ = call(links().table[i].ctl, &Request::Close.encode().message).await;
+                None
+            } else {
+                Some((full, n))
+            }
+        }
+        Err(e) => {
+            let _ = core::fmt::Write::write_str(&mut w, e);
+            None
+        }
+    };
+    let Some((name, n)) = up else {
+        let len = w.len;
+        let l = &mut links().table[i];
+        l.set_why(&why[..len]);
+        println!("link: no link {} {}:{}: {}", if l.inbound { "from" } else { "to" }, Ip(l.ip), l.port, text(&why[..len]));
+        end(i);
+        answer(cont, false, &why[..len]);
+        return None;
+    };
+    let ctl = links().table[i].ctl;
+    {
+        let l = &mut links().table[i];
+        l.name[..n].copy_from_slice(&name[..n]);
+        l.name_len = n;
+        l.state = State::Up;
+        l.lost_badge = rt::send(ctl, rt::abi::REPLY_NEW, &Request::WaitLost.encode().message).unwrap_or(0);
+    }
+    let peer = &links().table[i].name[..n];
+    println!("link: up with {}", text(peer));
+    let mut label = [0u8; 19];
+    if share {
+        match share_peer_fs(ctl, peer, &mut label).await {
+            Ok(()) => println!("link: {}'s file system is {} (try ls {}: in the shell)", text(peer), text(&label[..3 + n]), text(peer)),
+            Err(what) => println!("link: no file system from {}: {}", text(peer), what),
+        }
+    }
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("up with {}: its files are {}:NAME", text(peer), text(peer)));
+    let len = w.len;
+    answer(cont, true, &why[..len]);
+    Some(ctl)
+}
+
+/// Link `i` is lost (its bridge answered `WaitLost`), or could not be
+/// made: unregister its file system and end the bridge's domain.
+fn lost(i: usize, why: &[u8]) {
+    let l = &mut links().table[i];
+    l.lost_badge = 0;
+    l.set_why(why);
+    println!("link: lost {} ({})", l.name(), text(why));
+    if let Some(names) = b().names() {
+        let mut label = [0u8; 19];
+        let _ = rt::nameserver::unregister(names.register, fs_label(&l.name[..l.name_len], &mut label));
+    }
+    end(i);
+}
+
+fn end(i: usize) {
+    let l = &mut links().table[i];
+    l.state = State::Lost;
+    if l.dom != NO_CAP {
+        let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: l.dom }.encode().message);
+        let _ = rt::drop_cap(core::mem::replace(&mut l.dom, NO_CAP));
+    }
+    if l.ctl != NO_CAP {
+        let _ = rt::drop_cap(core::mem::replace(&mut l.ctl, NO_CAP));
+    }
+}
+
+/// `#linktamper` with a name (a test hook): the link to that instance
+/// flips a bit of the next frame it seals, so the peer ends the link.
+fn tamper(name: &[u8], cont: CapSlot) {
+    let Some(l) = links().table.iter().find(|l| l.state == State::Up && &l.name[..l.name_len] == name) else {
+        return answer(cont, false, b"no link to that instance");
+    };
+    let _ = rt::send(l.ctl, NO_CAP, &Request::Tamper.encode().message);
+    answer(cont, true, b"the next frame to it is tampered with");
+}
+
+/// `#links`: the table, as text.
+async fn list(cont: CapSlot) {
+    static mut LIST: [u8; 1536] = [0; 1536];
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(LIST) };
+    let mut w = Cursor { buf: out, len: 0 };
+    let _ = core::fmt::Write::write_fmt(&mut w, format_args!("this instance is {}", text(&b().name[..b().name_len])));
+    if links().listening {
+        let _ = core::fmt::Write::write_fmt(&mut w, format_args!(", accepting links on tcp port {}", PORT));
+    }
+    let _ = core::fmt::Write::write_str(&mut w, "\n");
+    let mut any = false;
+    for i in 0..MAX_LINKS {
+        let l = links().table[i];
+        if l.state == State::Free {
+            continue;
+        }
+        any = true;
+        let dir = if l.inbound { "from" } else { "to" };
+        let name = if l.name_len > 0 { l.name() } else { "?" };
+        let _ = match l.state {
+            State::Up => match Bridge::stats(l.ctl).await {
+                Ok(s) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, {} frames in, {} out, {} import(s), {} export(s)\n", name, dir, Ip(l.ip), l.port, s.frames_in, s.frames_out, s.imports, s.exports)),
+                Err(_) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+            },
+            State::Connecting => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} linking {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+            _ => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} lost    {} {}:{}: {}\n", name, dir, Ip(l.ip), l.port, text(&l.why[..l.why_len]))),
+        };
+    }
+    if !any {
+        let _ = core::fmt::Write::write_str(&mut w, "  no links (link connect [IP:]PORT)\n");
+    }
+    let len = w.len;
+    answer(cont, true, &out[..len]);
+}
+
+struct Ip(u32);
+impl core::fmt::Display for Ip {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let x = self.0.to_be_bytes();
+        write!(f, "{}.{}.{}.{}", x[0], x[1], x[2], x[3])
+    }
+}
+
+/// `demo=link`: connect, then check the link.
+async fn checks(port: u16) {
+    let Some(i) = slot() else { return };
+    (links().table[i].ip, links().table[i].port) = (HOST, port);
+    // Without sharing the peer's file system: the checks count the
+    // peer's exports.
+    let Some(ctl) = establish(i, CONNECT, addr(HOST, port), NO_CAP, NO_CAP, false).await else { return };
+    if let Err(what) = test(ctl, links().lecho).await {
+        println!("link: check failed: {}", what);
+    }
+}
+
+/// `fs@NAME` into `out`: the name server's name for the file system of
+/// the linked instance `NAME`, which the shell's `NAME:` names use.
+pub fn fs_label<'a>(name: &[u8], out: &'a mut [u8; 19]) -> &'a str {
+    out[..3].copy_from_slice(b"fs@");
+    let n = name.len().min(16);
+    out[3..3 + n].copy_from_slice(&name[..n]);
+    core::str::from_utf8(&out[..3 + n]).unwrap_or("fs@")
+}
+
 /// The peer's `fs`, found through its registry, registered with our name
-/// server as `peerfs` for the shell's `peer:` names. The name server
-/// keeps a copy; the registry proxy stays with us for the link's life.
-async fn share_peer_fs(ctl: CapSlot) -> Result<(), &'static str> {
+/// server as `fs@NAME`. The name server keeps a copy; the registry proxy
+/// stays with us for the link's life.
+async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Result<(), &'static str> {
     let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
     let fs = rt::nameserver::lookup(registry, tag!("fs"), false).await.map_err(|_| "the peer publishes no fs")?;
     let names = b().names().ok_or("no name server")?;
-    let r = rt::nameserver::register(names.register, "peerfs", fs, NO_CAP).map_err(|_| "could not register it");
+    let r = rt::nameserver::register(names.register, fs_label(peer, label), fs, NO_CAP).map_err(|_| "could not register it");
     // With GRANT, so copied: ours goes.
     let _ = rt::drop_cap(fs);
     r.map(|_| ())
 }
 
-/// The bridge in a domain of its own, set up and with the link up: its
-/// control capability.
-async fn start_bridge(mode: u64, a: u64) -> Result<CapSlot, Error> {
-    let (dom, br) = load_program_with("bridge", NET_KMEM, 0).await?;
+/// Link `i`'s bridge in a domain of its own, set up: its control
+/// capability (also in the table). `conn` is the accepted connection for
+/// `ACCEPT`. Returns once the bridge has taken everything (and, for
+/// `ACCEPT`, routed the connection's events to itself).
+async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapSlot, Error> {
+    let (dom, br) = match load_program_with("bridge", NET_KMEM, 0).await {
+        Ok(x) => x,
+        Err(e) => {
+            if conn != NO_CAP {
+                let _ = rt::drop_cap(conn);
+            }
+            return Err(e);
+        }
+    };
     let ctl = rt::mint(br, CONTROL, rights::SEND)?;
+    (links().table[i].ctl, links().table[i].dom) = (ctl, dom);
     let names = b().names().ok_or(Error::BadCap)?;
     let send = |m: Message| rt::send(ctl, NO_CAP, &m).map(|_| ());
-    send(Request::Start { timebase: b().timebase, mode, addr: a, stack: client(b().net_stack(), 16), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    let [name0, name1] = pack_name(&b().name[..b().name_len]);
+    let stack = if mode == ACCEPT { conn } else { client(b().net_stack(), 16) };
+    send(Request::Start { timebase: b().timebase, mode, addr: a, name0, name1, stack, timer: only(TIMER, rights::SEND) }.encode().message)?;
     // With GRANT, so copied: ours go after.
     let (spawn, own) = (only(SPAWN, rights::SEND), only(dom, rights::SPAWN | rights::GRANT));
     send(Request::Grant { spawn, domain: own }.encode().message)?;
+    // The link key and whom to trust, before `Names` starts the link.
+    let keys = rt::mint(b().sshkeys, crate::boot::CLIENT | LINK_ONLY | 21, rights::SEND)?;
+    let entropy = if b().entropy != NO_CAP { client(b().entropy, 21) } else { NO_CAP };
+    send(Request::Keys { keys, entropy }.encode().message)?;
+    let l = links();
+    let w = Request::Trust { peers: &l.trust[..l.n_trust * TRUST_ENTRY] }.encode();
+    rt::send_buf(ctl, NO_CAP, &w.message, w.payload)?;
     let me = only(br, rights::SEND | rights::GRANT);
     send(Request::Names { names: names.client()?, me }.encode().message)?;
     let _ = rt::drop_cap(own);
     let _ = rt::drop_cap(me);
+    let _ = rt::drop_cap(br);
     for name in [tag!("lecho"), tag!("fs")] {
         send(Request::Publish { name }.encode().message)?;
     }
-    Bridge(ctl).init().await?;
+    // Answered once the bridge has handled all of the above.
+    Bridge::stats(ctl).await?;
     Ok(ctl)
 }
 

@@ -172,7 +172,9 @@ it one at a time and are answered in order.
 A bridge (`user/bridge`, see [subsystems/link.md](../subsystems/link.md))
 links two Stage instances. Its creator holds a control capability and
 uses the client `rt::bridge::Bridge(cap)`: `init().await` waits until
-the link is up, `peer().await` gives a proxy for the peer's registry,
+the link is up and answers the peer's name, `why(&mut buf).await` waits
+until it is lost and says why, `peer().await` gives a proxy for the
+peer's registry,
 on which `rt::nameserver::lookup` finds what the peer published, and
 `Bridge::stats(cap).await` reads the counters of this bridge or, through
 the registry, the peer's. What a lookup returns is a proxy: use it like

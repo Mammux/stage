@@ -130,7 +130,18 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         kprintln!("plic:   @ {:#x}", p.base);
     }
     let virtio = info.virtio.iter().flatten().count();
-    kprintln!("virtio: {virtio} mmio slot(s); bootargs: \"{}\"", info.bootargs());
+    // The link key's seed stays out of the log.
+    struct Args<'a>(&'a str);
+    impl core::fmt::Display for Args<'_> {
+        fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+            for (i, w) in self.0.split_ascii_whitespace().enumerate() {
+                let w = if w.starts_with("linkkey=") { "linkkey=..." } else { w };
+                write!(f, "{}{}", if i > 0 { " " } else { "" }, w)?;
+            }
+            Ok(())
+        }
+    }
+    kprintln!("virtio: {virtio} mmio slot(s); bootargs: \"{}\"", Args(info.bootargs()));
     if let Some(ms) = info.arg("slice").and_then(|v| v.parse::<u64>().ok()) {
         let ms = ms.clamp(abi::bank::SLICE_MIN_MS, abi::bank::SLICE_MAX_MS);
         domain::DEFAULT_SLICE_MS.store(ms, core::sync::atomic::Ordering::Relaxed);
@@ -152,6 +163,20 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     let link = demos::link_arg(info.arg("link"));
     let link = if link != 0 && demo == "link" { link | demos::LINK_CHECKS } else { link };
     demos::LINK.store(link, core::sync::atomic::Ordering::Relaxed);
+    match (info.arg("name"), demos::name_arg(info.arg("name"))) {
+        (_, Some(n)) => {
+            demos::NAME.call_once(|| n);
+        }
+        (Some(bad), None) => kprintln!("name={}: a name is 1 to 16 of a-z, 0-9 and -; ignored", bad),
+        _ => {}
+    }
+    match demos::key_arg(info.arg("linkkey")) {
+        Some(k) => {
+            demos::LINK_KEY.call_once(|| k);
+        }
+        None if info.arg("linkkey").is_some() => kprintln!("linkkey=: not 64 hex digits; ignored"),
+        None => {}
+    }
     // demo=shell runs the console driver in user mode instead.
     let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed");
     let mut console = None;

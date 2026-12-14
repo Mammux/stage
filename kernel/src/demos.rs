@@ -444,6 +444,39 @@ pub static LINK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// instead of only offering the peer's file system to the shell.
 pub const LINK_CHECKS: u64 = 4;
 
+/// `name=NAME` at boot: the instance's name for links, 1 to 16 bytes of
+/// `a-z`, `0-9` and `-`. Root finds it in the secrets page.
+pub static NAME: spin::Once<([u8; abi::layout::NAME_MAX], usize)> = spin::Once::new();
+
+/// `linkkey=HEX` at boot: the seed of the instance's link host key, 64
+/// hex digits. Root finds it in the secrets page and hands it to the key
+/// keeper.
+pub static LINK_KEY: spin::Once<[u8; 32]> = spin::Once::new();
+
+pub fn key_arg(arg: Option<&str>) -> Option<[u8; 32]> {
+    let a = arg?.as_bytes();
+    if a.len() != 64 {
+        return None;
+    }
+    let mut k = [0u8; 32];
+    for (i, pair) in a.chunks(2).enumerate() {
+        let hex = |c: u8| (c as char).to_digit(16);
+        k[i] = (hex(pair[0])? * 16 + hex(pair[1])?) as u8;
+    }
+    Some(k)
+}
+
+/// A valid instance name, or `None`.
+pub fn name_arg(arg: Option<&str>) -> Option<([u8; abi::layout::NAME_MAX], usize)> {
+    let a = arg?.as_bytes();
+    if a.is_empty() || a.len() > abi::layout::NAME_MAX || !a.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-') {
+        return None;
+    }
+    let mut n = [0u8; abi::layout::NAME_MAX];
+    n[..a.len()].copy_from_slice(a);
+    Some((n, a.len()))
+}
+
 pub fn link_arg(arg: Option<&str>) -> u64 {
     match arg {
         Some("listen") => 1,
@@ -477,6 +510,12 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     // One writable page with the host key's seed, for the root actor only.
     dom.alloc_page(abi::layout::SECRETS_BASE, PTE_R | PTE_W).expect("secrets page");
     dom.write_user(abi::layout::SECRETS_BASE, SECRETS).expect("secrets");
+    if let Some(k) = LINK_KEY.get() {
+        dom.write_user(abi::layout::SECRETS_BASE + abi::layout::SECRETS_LINK_KEY, k).expect("link key");
+    }
+    if let Some((name, len)) = NAME.get() {
+        dom.write_user(abi::layout::SECRETS_BASE + abi::layout::SECRETS_NAME, &name[..*len]).expect("name");
+    }
     let root = user::spawn(&dom, h.entries[0] as usize, h.states[0] as usize);
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {

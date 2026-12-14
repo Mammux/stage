@@ -81,7 +81,11 @@ leaves something out.
 * One-way sends have no backpressure across a link: a send the bridge
   has no room for is dropped and counted. Streams must take credit from
   their receiver.
-* No reconnection, no encryption or authentication of the peer, two
-  instances only (no three-party handoff), no buffer capabilities across
-  a link, and a capability that comes home arrives as a proxy for a
-  proxy.
+* No reconnection, no three-party handoff (a capability passed on goes
+  through every instance on its way), no buffer capabilities across a
+  link, and a capability that comes home arrives as a proxy for a proxy.
+* Trust is a `peers` file made at build time: every instance of a build
+  trusts every name in its `target/link/`, and anyone holding that
+  directory can be any of those names. No signing key (CA), no key
+  revocation short of a new build, and no rekeying of a long link.
+* At most 8 links per instance, and one listener (port 4433).

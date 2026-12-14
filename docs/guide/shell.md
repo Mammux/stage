@@ -14,7 +14,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `echo <text>` | prints the text | |
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
-| `ls [peer:]` | lists the disk and its free space; `ls peer:` the linked instance's | file system |
+| `ls [NAME:]` | lists the disk and its free space; `ls beta:` the linked instance beta's | file system |
 | `run <program> [args]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
@@ -32,14 +32,17 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `netstat` | frames, connections, retransmissions and rings, summed over the stack shards | network |
 | `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
 | `push <text>` | sends an event to every `/events` subscriber of the web server | admin |
+| `links` | this instance's name and its links to other instances: up, linking or lost (and why), with counters | console or admin |
+| `link connect [IP:]PORT` | links to the instance there (default IP 10.0.2.2, the host) and says with whom | console or admin |
+| `link tamper NAME` | test hook: the next frame to NAME goes out with a bit flipped, so NAME ends the link | console or admin |
 | `exit` | ends the shell (and a remote session) | |
 
-With a link to another instance (`link=`, see
-[networking.md](networking.md#linking-two-instances)), a file name that
-starts with `peer:` is on the other instance's disk: `ls peer:`,
-`cat peer:readme`, `sum peer:hello`, and `cp peer:readme mine` to copy a
-file here. The other instance publishes its read-only file system, so
-`write`, `rm` and `cp` to a `peer:` name answer "not permitted". These
+With links to other instances (see
+[networking.md](networking.md#linking-instances)), a file name
+`NAME:FILE` is on the instance `NAME`'s disk: `ls beta:`,
+`cat beta:readme`, `sum beta:hello`, and `cp beta:readme mine` to copy a
+file here. Other instances publish their read-only file system, so
+`write`, `rm` and `cp` to a `NAME:` file answer "not permitted". These
 need the `names` capability (the console shell has it).
 
 ## Programs on the disk

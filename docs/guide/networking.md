@@ -10,7 +10,7 @@ ports on 127.0.0.1 to the guest:
 | 5556 | 80 | web server |
 | 5557 | 22 | SSH (`cargo xtask run` only) |
 | 5558 | 23 | telnet |
-| 5559 | 4433 | link bridge (with `link=listen` only) |
+| 5559 | 4433 | links from other instances (with `link=listen` only) |
 
 `STAGE_NET_PORT` moves the base port (the others follow at +1, +2, +3).
 `cargo run` forwards all but SSH.
@@ -60,46 +60,64 @@ cargo xtask rawload --conns 2000 --requests 160
 cargo xtask rawload --conns 10000 --events 60       # then `push hello` in the guest
 ```
 
-## Linking two instances
+## Linking instances
 
-Two Stage instances can send each other messages through a link: a
-bridge on each side, one TCP connection between them. A capability to an
-actor on the other instance works like a local one. Start one instance
-with `link=listen` (its bridge listens on guest port 4433) and the other
-with `link=connect:PORT`, which connects to the host's port `PORT`
-(10.0.2.2 from the guest). On QEMU's user network both guests are
-10.0.2.15, so `cargo xtask run` forwards host port base+4 (5559) to a
-listening instance's 4433. The second instance needs other host ports:
+Stage instances can send each other messages through links: a bridge on
+each side of one TCP connection. A capability to an actor on another
+instance works like a local one, and each shell can use the other
+instances' disks. Every instance has a name and an Ed25519 link host
+key; a link is refused unless both sides find the other's name and key
+in their `peers` file, and everything after the handshake is encrypted.
+
+Give each instance a `name=` (1 to 16 of `a-z`, `0-9` and `-`) and its
+own `STAGE_NET_PORT`. On QEMU's user network every guest is 10.0.2.15,
+so instances reach each other through host ports: with `link=listen` an
+instance accepts links on guest port 4433, which `cargo xtask run`
+forwards from host port base+4. The others connect to that host port
+(10.0.2.2 from the guest) from the shell:
 
 ```sh
-cargo xtask run --args "demo=shell link=listen"                          # terminal 1
-STAGE_NET_PORT=6555 cargo xtask run --args "demo=shell link=connect:5559" # terminal 2
+cargo xtask run --args "demo=shell name=alpha link=listen"   # terminal 1: links on host port 5559
+STAGE_NET_PORT=6555 cargo xtask run --args "demo=shell name=beta"   # terminal 2
+STAGE_NET_PORT=7555 cargo xtask run --args "demo=shell name=gamma"  # terminal 3
 ```
 
-Once both print "link: the peer's file system is peerfs", each shell
-can use the other instance's disk through `peer:` names:
-
 ```
-stage> ls peer:
-stage> cat peer:readme
-stage> cp peer:readme mine
+stage> link connect 5559        (or IP:PORT; prints "link: up with alpha: its files are alpha:NAME")
+stage> links                    (this instance, and each link: up, linking or lost, and why)
+stage> ls alpha:
+stage> cat alpha:readme
+stage> cp alpha:readme mine
 ```
 
-The peer's file system is read-only from here, so `write peer:x` and
-`rm peer:x` answer "not permitted". When the link goes (end the other
-QEMU with Ctrl-A x), `peer:` names fail with `Dead` or `#broken`; reboot
-both to link again. A linked instance boots from the build's disk image
-without keeping writes, so two can run at once.
+Any number of instances can link to one that listens, and an instance
+can link to several (up to 8 links). Two links to the same name, or a
+link to an instance's own name, are refused. The other instances' file
+systems are read-only from here, so `write alpha:x` and `rm alpha:x`
+answer "not permitted". When a link goes (end the other QEMU with
+Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail; link
+again with `link connect`. Named instances boot from the build's disk
+image without keeping writes, so several can run at once.
 
-`cargo xtask test --args demo=link` does this with two QEMUs: the
-connecting instance runs root's checks of the link and prints `link:`
-lines, the listening one's shell lists, reads and copies the other's
-files, and at "link: freeze the peer now" the test freezes the listening
-QEMU to see the link break. Each side publishes `lecho` (a small echo
+**Keys.** The build makes a link key for alpha, beta, gamma and delta in
+`target/link/NAME.seed`; `cargo xtask run` with another `name=` has the
+build make one for it too. The disk's `peers` file lists every name in
+`target/link/` with its public key, so instances from one build trust
+each other. xtask passes an instance its seed as `linkkey=HEX` at boot;
+the kernel keeps it out of its log and only the key keeper holds it
+after boot. An instance without a key (no `name=`, or not started
+through xtask) cannot link. Anyone with your build's `target/link/` can
+be any of its names: keep it private, as you would `target/ssh/`.
+
+`cargo xtask test --args demo=link` runs four instances: gamma links to
+beta from its shell, an impostor with gamma's name and another key is
+refused, beta lists its links, reads gamma's disk and tampers with a
+frame (`link tamper gamma`, a test hook) so the link ends; then alpha
+connects at boot and runs root's checks of the link (`link:` lines)
+while beta's shell reads alpha's disk, and the test freezes beta's QEMU
+to see the link break. Each side publishes `lecho` (a small echo
 service) and its read-only file system `fs` to the other; nothing else
-can be looked up. The link
-has no encryption or authentication, so use it only between instances
-you trust, on a network you trust. How it works is in
+can be looked up. How it works is in
 [subsystems/link.md](../subsystems/link.md).
 
 How the stack works inside is in

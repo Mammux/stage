@@ -13,9 +13,11 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
-//! `ls [peer:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
+//! `ls [HOST:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
-//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`, `exit`.
+//! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`,
+//! `links`, `link connect [IP:]PORT`, `exit`. `links` and `link` ask the
+//! root actor, which keeps the links to other instances.
 //! `push` asks every web server worker to send `text` as an event to its
 //! `/events` subscribers.
 //!
@@ -38,11 +40,11 @@
 //! system actor; a program started by `run` answers the shell
 //! itself with `#exited(code)`. `trace` drives the kernel event trace;
 //! `trace dump` waits until the console has written everything, so the
-//! dump does not mix with shell output. A file name that starts with
-//! `peer:` is on the linked instance's disk (`link=`): the file commands
-//! look `peerfs` up in the name server, where root registered the
-//! bridge's proxy for the peer's file system, and use it as they use
-//! `fs`. `crash` spawns a helper actor in
+//! dump does not mix with shell output. A file name `HOST:NAME` is on
+//! the linked instance `HOST`'s disk (`link=`): the file commands look
+//! `fs@HOST` up in the name server, where root registered the bridge's
+//! proxy for that instance's file system, and use it as they use `fs`.
+//! `crash` spawns a helper actor in
 //! the shell's own domain, monitors it and asks it to fault: the shell
 //! gets `#broken(HolderDead)` and `#down(faulted)` and keeps running.
 #![no_std]
@@ -239,20 +241,26 @@ fn fs() -> Fs {
     Fs(cap(tag!("fs")))
 }
 
-/// Names that start with this are on the linked instance's disk.
-const PEER: &[u8] = b"peer:";
-
-/// The file system `name` is on, and the name without `peer:`. The
-/// peer's comes from the name server, as a capability of our own to the
-/// bridge's proxy: give it back with [`release`].
+/// The file system `name` is on, and the name without its `HOST:`. A
+/// linked instance's (`HOST:` before the name) comes from the name
+/// server, where root registered it as `fs@HOST`, as a capability of our
+/// own to the bridge's proxy: give it back with [`release`].
 async fn locate(name: &[u8]) -> Result<(Fs, &[u8]), &'static str> {
-    let Some(rest) = name.strip_prefix(PEER) else { return Ok((fs(), name)) };
+    let Some(i) = name.iter().position(|&c| c == b':') else { return Ok((fs(), name)) };
+    let (host, rest) = (&name[..i], &name[i + 1..]);
+    if host.is_empty() || host.len() > 16 {
+        return Err("not an instance name");
+    }
     if !sh().caps.has(tag!("names")) {
         return Err("not permitted");
     }
-    match rt::nameserver::lookup(cap(tag!("names")), tag!("peerfs"), false).await {
+    let mut label = [0u8; 19];
+    label[..3].copy_from_slice(b"fs@");
+    label[3..3 + host.len()].copy_from_slice(host);
+    let label = core::str::from_utf8(&label[..3 + host.len()]).map_err(|_| "not an instance name")?;
+    match rt::nameserver::lookup(cap(tag!("names")), rt::abi::tag_of(label), false).await {
         Ok(c) => Ok((Fs(c), rest)),
-        Err(_) => Err("no linked instance (boot with link=listen or link=connect:PORT)"),
+        Err(_) => Err("no link to that instance (see links)"),
     }
 }
 
@@ -262,7 +270,7 @@ fn release(f: Fs) {
     }
 }
 
-/// `ls` or `ls peer:`.
+/// `ls`, or `ls HOST:` for a linked instance's disk.
 async fn ls(line: [u8; 128], len: usize) {
     let arg = core::str::from_utf8(&line[..len]).unwrap_or("?");
     let (fs, rest) = match locate(&line[..len]).await {
@@ -271,7 +279,7 @@ async fn ls(line: [u8; 128], len: usize) {
     };
     if !rest.is_empty() {
         release(fs);
-        return say!("usage: ls [peer:]");
+        return say!("usage: ls [HOST:]");
     }
     let mut out = [0u8; PAYLOAD_MAX];
     let r = fs.list(&mut out).await;
@@ -368,7 +376,7 @@ fn two(line: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// `cp <from> <to>` (direction 13): read one file and write a new version
-/// of the other, 2 KiB at a time, then commit. Either may be `peer:`.
+/// of the other, 2 KiB at a time, then commit. Either may be on a linked instance (`HOST:`).
 async fn cp(line: [u8; 128], len: usize) {
     let Some((from, to)) = two(&line[..len]) else { return say!("usage: cp <from> <to>") };
     let (f, t) = (core::str::from_utf8(from).unwrap_or("?"), core::str::from_utf8(to).unwrap_or("?"));
@@ -495,6 +503,41 @@ async fn names() {
     });
     let _ = o.write_str("\r\n");
     write(&o.buf[..o.len]);
+}
+
+/// `links`: root's table of links to other instances.
+async fn links() {
+    match call(cap(tag!("root")), &Message::new(tag!("links"))).await {
+        Ok(d) => d.with_payload(|p| {
+            for line in p.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                write(b"links: ");
+                write(line);
+                write(b"\r\n");
+            }
+        }),
+        Err(_) => say!("links: no answer"),
+    }
+}
+
+/// `link connect [IP:]PORT`: root links to the instance there (by
+/// default on the host, 10.0.2.2, which QEMU forwards on).
+async fn link_to(ip: u32, port: u16) {
+    match call(cap(tag!("root")), &Message::with(tag!("linkto"), [ip as u64, port as u64])).await {
+        Ok(d) => say!("link: {}", d.payload_str(&mut [0; 128], "no answer")),
+        Err(_) => say!("link: no answer"),
+    }
+}
+
+/// `link tamper NAME` (a test hook): the link to NAME sends its next
+/// frame with a bit flipped, and the other side must end the link.
+async fn link_tamper(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linktamper")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            say!("link: {}", d.payload_str(&mut [0; 128], "no answer"))
+        }
+        Err(_) => say!("link: no answer"),
+    }
 }
 
 async fn revoke() {
@@ -689,7 +732,7 @@ async fn exit() {
 fn needs(word: &str, rest: &str) -> Option<u64> {
     Some(match word {
         "ls" | "write" | "cat" | "rm" | "cp" | "sum" => tag!("fs"),
-        "run" | "revoke" => tag!("root"),
+        "run" | "revoke" | "links" | "link" => tag!("root"),
         "crash" if !rest.trim().is_empty() => tag!("root"),
         "crash" | "spin" => tag!("spawn"),
         "trace" => tag!("tracer"),
@@ -734,7 +777,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
-            say!("with a link to another instance, peer:<file> is on its disk: ls peer:, cat peer:readme, cp peer:readme mine");
+            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {
@@ -761,6 +804,28 @@ fn run(cmd: &str) {
             };
         }
         "revoke" => return start(revoke(), After::Prompt),
+        "links" => return start(links(), After::Prompt),
+        "link" if rest.trim().starts_with("tamper ") => {
+            let name = rest.trim()["tamper ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_tamper(buf, n), After::Prompt);
+        }
+        "link" => {
+            let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");
+            let (ip, port) = match arg.rsplit_once(':') {
+                Some((ip, port)) => (parse_ip(ip), port.parse::<u16>().ok()),
+                None => (Some(0x0a00_0202), arg.parse::<u16>().ok()),
+            };
+            match (ip, port) {
+                (Some(ip), Some(port)) if port != 0 => {
+                    say!("link: connecting to {}:{}", Ip(ip), port);
+                    return start(link_to(ip, port), After::Prompt);
+                }
+                _ => say!("usage: link connect [IP:]PORT (the host, 10.0.2.2, by default)"),
+            }
+        }
         "run" => {
             let name = rest.trim().as_bytes();
             let mut buf = [0u8; 128];
