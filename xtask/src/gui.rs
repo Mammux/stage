@@ -20,7 +20,11 @@ pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 7] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed"];
+const DEMOS: [&str; 8] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock"];
+
+/// Where `demo=clock`'s real-time clock starts (it runs on from there in
+/// real time), so the host knows what the hands should show.
+pub const CLOCK_BASE: &str = "2026-12-15T10:08:00";
 
 /// Whether a boot with these arguments needs the GUI devices, and whether
 /// it shows them in a window.
@@ -51,11 +55,16 @@ pub fn add_devices(c: &mut Command, args: &str, port: u16) {
         Some(true) => {
             let display = std::env::var("STAGE_DISPLAY").unwrap_or_else(|_| "default".into());
             c.args(["-display", &display, "-serial", "mon:stdio"]);
+            // The clock app shows the host's local time.
+            c.args(["-rtc", "base=localtime"]);
         }
         Some(false) => {
             let sock = qmp_socket(port);
             let _ = std::fs::remove_file(&sock);
             c.arg("-nographic").arg("-qmp").arg(format!("unix:{},server=on,wait=off", sock.display()));
+            if args.split_whitespace().any(|w| w == "demo=clock") {
+                c.args(["-rtc", &format!("base={CLOCK_BASE}")]);
+            }
         }
     }
     c.args(["-device", &format!("virtio-gpu-device,xres={WIDTH},yres={HEIGHT}")])
@@ -151,11 +160,22 @@ impl Qmp {
         Ok(())
     }
 
-    /// Type text: lower-case letters, digits and spaces.
+    /// A key pressed with shift held.
+    pub fn shifted(&mut self, qcode: &str) -> Result<(), String> {
+        let ev = |key: &str, down: bool| format!(r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{key}"}}}}}}"#);
+        for events in [[ev("shift", true), ev(qcode, true)], [ev(qcode, false), ev("shift", false)]] {
+            self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{}]}}}}"#, events.join(",")))?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Type text: lower-case letters, digits, spaces and `&`.
     pub fn type_text(&mut self, s: &str) -> Result<(), String> {
         for ch in s.chars() {
             match ch {
                 ' ' => self.key("spc")?,
+                '&' => self.shifted("7")?,
                 '\n' => self.key("ret")?,
                 c => self.key(&c.to_string())?,
             }
@@ -220,6 +240,13 @@ impl Image {
         let (width, height): (usize, usize) = (fields[1].parse().map_err(|_| "PPM width")?, fields[2].parse().map_err(|_| "PPM height")?);
         let rgb = b.get(i + 1..i + 1 + width * height * 3).ok_or("short PPM data")?.to_vec();
         Ok(Image { width, height, rgb })
+    }
+
+    /// The image as a binary PPM.
+    pub fn to_ppm(&self) -> Vec<u8> {
+        let mut v = format!("P6\n{} {}\n255\n", self.width, self.height).into_bytes();
+        v.extend_from_slice(&self.rgb);
+        v
     }
 
     /// The pixel at `x, y` as `0xRRGGBB` (0 outside the image).
@@ -378,5 +405,115 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
+    Ok(())
+}
+
+/// `demo=clock` (the clock app): type `run clock &` into the terminal;
+/// the clock opens as the second window (surface at 112,104, 220 × 248,
+/// the dial's centre at 110,110 in it and its readout at 78,226). Read
+/// the time off the readout, check that it is the real-time clock's
+/// (`CLOCK_BASE` plus the seconds since boot), that the hands point where
+/// that time says, and that a second later the readout and the second
+/// hand have moved. Then click the close box and read the shell's
+/// `run: clock exited with code 0` in the terminal. The last screendump
+/// with the clock is kept as `target/clock.ppm`.
+pub fn clock_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut r = Report::new("clock");
+    if let Err(e) = clock_steps(port, &mut r) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+/// The clock's colours (`user/clock`).
+const CLOCK_HAND: u32 = 0x1c1e24;
+const CLOCK_SECOND: u32 = 0xd03028;
+const CLOCK_RIM: u32 = 0x181a20;
+const CLOCK_TEXT: u32 = 0xdcdcdc;
+/// The clock's surface on screen, and its dial's centre.
+const CLOCK_X: usize = 112;
+const CLOCK_Y: usize = 104;
+const DIAL_C: f64 = 110.0;
+
+/// The time on the clock's readout, as seconds since midnight.
+fn clock_readout(img: &Image) -> Option<u32> {
+    let t = read_text(img, CLOCK_X + 78, CLOCK_Y + 226, 8, 1, CLOCK_TEXT);
+    let t = t.trim();
+    let mut p = t.split(':').map(|v| v.parse::<u32>().ok());
+    let (h, m, s) = (p.next()??, p.next()??, p.next()??);
+    (t.len() == 8 && h < 24 && m < 60 && s < 60).then_some(h * 3600 + m * 60 + s)
+}
+
+/// The pixel `radius` from the dial's centre at `degrees` clockwise from
+/// 12 o'clock.
+fn on_dial(img: &Image, degrees: f64, radius: f64) -> u32 {
+    let a = degrees.to_radians();
+    let x = CLOCK_X as f64 + DIAL_C + radius * a.sin();
+    let y = CLOCK_Y as f64 + DIAL_C - radius * a.cos();
+    img.at(x.floor() as usize, y.floor() as usize)
+}
+
+/// Whether a pixel of colour `c` is there or next to it (a thin hand's
+/// fully covered pixels need not be the one nearest the exact point).
+fn near_dial(img: &Image, degrees: f64, radius: f64, c: impl Fn(u32) -> bool) -> bool {
+    let a = degrees.to_radians();
+    let x = (CLOCK_X as f64 + DIAL_C + radius * a.sin()).floor() as usize;
+    let y = (CLOCK_Y as f64 + DIAL_C - radius * a.cos()).floor() as usize;
+    (y - 1..=y + 1).any(|yy| (x - 1..=x + 1).any(|xx| c(img.at(xx, yy))))
+}
+
+fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
+    const FG: u32 = 0xdcdcdc;
+    let term = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    let mut q = Qmp::connect(port)?;
+    q.wait_screen(20, |i| term(i).contains("stage>"))?;
+    q.type_text("run clock &\n")?;
+    let img = q.wait_screen(30, |i| clock_readout(i).is_some())?;
+    let Some(t) = clock_readout(&img) else {
+        r.check("the clock's window shows a time", false);
+        return Ok(());
+    };
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    r.check(&format!("the clock's window shows {h:02}:{m:02}:{s:02}"), true);
+    let base = 10 * 3600 + 8 * 60;
+    r.check(&format!("that is the real-time clock's time ({CLOCK_BASE} plus at most 5 minutes)"), (base..base + 300).contains(&t));
+    // Hands: the hour hand turns 0.5 degrees a minute, the minute hand
+    // 6 degrees a minute and 0.1 a second (in steps of 5 seconds), the
+    // second hand 6 degrees a second. The second hand is drawn last, so
+    // it may cover the others where they cross.
+    let hour = (h % 12) as f64 * 30.0 + m as f64 * 0.5;
+    let minute = m as f64 * 6.0 + (s / 5) as f64 * 0.5;
+    let second = s as f64 * 6.0;
+    let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
+    let red = |c: u32| c == CLOCK_SECOND;
+    r.check(&format!("the hour hand points at {hour} degrees"), dark(on_dial(&img, hour, 30.0)) && dark(on_dial(&img, hour, 45.0)));
+    r.check(&format!("the minute hand points at {minute} degrees"), dark(on_dial(&img, minute, 50.0)) && dark(on_dial(&img, minute, 70.0)));
+    r.check(&format!("the second hand points at {second} degrees"), near_dial(&img, second, 60.0, red) && near_dial(&img, second, 80.0, red));
+    r.check("the dial has its rim", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
+    // Antialiased edges: the hands' sides blend into the face.
+    let mut blended = 0;
+    for k in 0..40 {
+        let px = on_dial(&img, minute + 1.0 + k as f64 * 0.1, 60.0);
+        if px != CLOCK_HAND && px != 0xf8f6ee && px != CLOCK_SECOND {
+            blended += 1;
+        }
+    }
+    r.check(&format!("the minute hand's edge is antialiased ({blended} blended pixels beside it)"), blended > 0);
+    let later = q.wait_screen(5, |i| clock_readout(i).is_some_and(|u| u != t))?;
+    let _ = std::fs::write(super::root().join("target/clock.ppm"), later.to_ppm());
+    let moved = clock_readout(&later).unwrap_or(t);
+    let second = (moved % 60) as f64 * 6.0;
+    r.check(&format!("a moment later it shows {:02}:{:02}:{:02}", moved / 3600, moved / 60 % 60, moved % 60), moved != t);
+    r.check("and the second hand moved with it", near_dial(&later, second, 80.0, red));
+    // The close box: 17 pixels in from the outer right edge, in the
+    // title bar (the surface is 220 wide).
+    let (cx, cy) = (CLOCK_X + 220 + 2 - 2 - 17 + 7, CLOCK_Y - 20 - 2 + 2 + 3 + 7);
+    q.pointer(cx, cy)?;
+    std::thread::sleep(Duration::from_millis(100));
+    q.button(true)?;
+    std::thread::sleep(Duration::from_millis(50));
+    q.button(false)?;
+    let img = q.wait_screen(20, |i| term(i).contains("run: clock exited with code 0"))?;
+    r.check("its close box ends it, and the shell says so", term(&img).contains("run: clock exited with code 0"));
     Ok(())
 }

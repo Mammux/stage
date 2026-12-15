@@ -23,6 +23,10 @@
 //!
 //! Failures answer the shell with `#failed` and a reason as payload. One
 //! `#run` at a time; another while one is in progress fails with "busy".
+//! A desktop shell's `#run` (badge `ROOT_DESKTOP`, the terminal
+//! window's shell) also gives the program a display before `#start`
+//! (`gui::setup_app`, the clock app).
+//!
 //! `#revoke` (and `#crash`, in `boot.rs`) answer `#failed("not
 //! permitted")` unless they come through an admin client badge.
 
@@ -56,6 +60,9 @@ static mut NAME: ([u8; NAME_MAX], usize) = ([0; NAME_MAX], 0);
 
 /// For a peer's `#run`, its link's slot.
 static mut REMOTE: Option<usize> = None;
+
+/// The `#run` came from a desktop shell (the terminal window).
+static mut DESKTOP: bool = false;
 
 fn failed(k: CapSlot, why: &str) {
     let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
@@ -119,6 +126,8 @@ pub fn start(d: &Delivery, remote: Option<usize>) {
         name.1 = n.len();
         *core::ptr::addr_of_mut!(ARGS) = Some(args);
         *core::ptr::addr_of_mut!(REMOTE) = remote;
+        // The clock app: a desktop shell's programs get a display.
+        *core::ptr::addr_of_mut!(DESKTOP) = remote.is_none() && d.badge == crate::boot::ROOT_DESKTOP;
     }
     let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
     // A peer's domain capability would mean nothing here.
@@ -202,6 +211,14 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
                 println!("root: run {}: {} bytes read, started for {}", label, size, crate::link::peer_name(i));
             }
             return r.map_err(|_| "");
+        }
+        // The clock app: a desktop shell's programs get a display first.
+        if unsafe { *core::ptr::addr_of!(DESKTOP) } {
+            if crate::gui::setup_app(actor, dom, label).await.is_err() {
+                let _ = rt::drop_cap(actor);
+                let _ = rt::drop_cap(dom);
+                return Err("no display for it");
+            }
         }
         // A SEND-only console capability of its own (it moves), or the
         // console the caller gave (taken over by the send).

@@ -258,4 +258,124 @@ impl Canvas {
         }
         d
     }
+
+    /// A filled disc, antialiased: centre `cx, cy` and radius `r` in
+    /// [`SUB`]ths of a pixel, blended over what is there. The damage.
+    pub fn disc(&mut self, cx: i32, cy: i32, r: i32, c: u32) -> Rect {
+        let b = Rect::new((cx - r) / SUB - 1, (cy - r) / SUB - 1, 2 * r / SUB + 3, 2 * r / SUB + 3).intersect(&self.bounds());
+        let (inner, outer) = (sq(r - SUB / 2), sq(r + SUB / 2));
+        for y in b.y..b.bottom() {
+            let dy = (y * SUB + SUB / 2 - cy) as i64;
+            for x in b.x..b.right() {
+                let dx = (x * SUB + SUB / 2 - cx) as i64;
+                let d2 = dx * dx + dy * dy;
+                self.cover(x, y, d2, inner, outer, r, c);
+            }
+        }
+        b
+    }
+
+    /// A line segment with round ends (a capsule), antialiased: from
+    /// `x0, y0` to `x1, y1`, `width` wide, all in [`SUB`]ths of a pixel.
+    /// The damage.
+    pub fn capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: u32) -> Rect {
+        let hw = width / 2;
+        let (lx, ly) = (x0.min(x1) - hw, y0.min(y1) - hw);
+        let (hx, hy) = (x0.max(x1) + hw, y0.max(y1) + hw);
+        let b = Rect::new(lx / SUB - 1, ly / SUB - 1, (hx - lx) / SUB + 3, (hy - ly) / SUB + 3).intersect(&self.bounds());
+        let (vx, vy) = ((x1 - x0) as i64, (y1 - y0) as i64);
+        let vv = (vx * vx + vy * vy).max(1);
+        let (inner, outer) = (sq(hw - SUB / 2), sq(hw + SUB / 2));
+        // Pixels this far across the line (times its length) miss it.
+        let reject = (hw as u64 + SUB as u64) * ((vv as u64).isqrt() + 1);
+        for y in b.y..b.bottom() {
+            let wy = (y * SUB + SUB / 2 - y0) as i64;
+            for x in b.x..b.right() {
+                let wx = (x * SUB + SUB / 2 - x0) as i64;
+                // The squared distance to the segment: to an end beyond
+                // it, else across it.
+                let t = wx * vx + wy * vy;
+                let d2 = if t <= 0 {
+                    wx * wx + wy * wy
+                } else if t >= vv {
+                    let (ex, ey) = (wx - vx, wy - vy);
+                    ex * ex + ey * ey
+                } else {
+                    let cross = wx * vy - wy * vx;
+                    // Cheap rejection before the division.
+                    if cross.unsigned_abs() >= reject {
+                        continue;
+                    }
+                    cross * cross / vv
+                };
+                self.cover(x, y, d2, inner, outer, hw, c);
+            }
+        }
+        b
+    }
+
+    /// Blend `c` into pixel `x, y` by how much of it lies within `r` of a
+    /// shape, given its squared distance `d2` from the shape's edge
+    /// centre (all in [`SUB`]ths).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn cover(&mut self, x: i32, y: i32, d2: i64, inner: i64, outer: i64, r: i32, c: u32) {
+        if d2 >= outer {
+            return;
+        }
+        let p = unsafe { self.row(y).add(x as usize) };
+        if d2 <= inner {
+            unsafe { p.write_volatile(c) };
+            return;
+        }
+        let d = (d2 as u64).isqrt() as i32;
+        let a = ((r + SUB / 2 - d).clamp(0, SUB) * 255 / SUB) as u32;
+        unsafe { p.write_volatile(blend(p.read_volatile(), c, a)) };
+    }
 }
+
+/// Coordinates of the antialiased shapes ([`Canvas::disc`],
+/// [`Canvas::capsule`]) are in 256ths of a pixel.
+pub const SUB: i32 = 256;
+
+const fn sq(v: i32) -> i64 {
+    let v = if v < 0 { 0 } else { v as i64 };
+    v * v
+}
+
+/// `sin` of `a` half-degrees (0 to 719, clockwise from 12 o'clock for a
+/// dial), scaled by 16384.
+pub fn sin_half_deg(a: i32) -> i32 {
+    let a = a.rem_euclid(720);
+    match a {
+        0..=180 => SIN[a as usize] as i32,
+        181..=360 => SIN[(360 - a) as usize] as i32,
+        361..=540 => -(SIN[(a - 360) as usize] as i32),
+        _ => -(SIN[(720 - a) as usize] as i32),
+    }
+}
+
+/// `cos` of `a` half-degrees, scaled by 16384.
+pub fn cos_half_deg(a: i32) -> i32 {
+    sin_half_deg(a + 180)
+}
+
+/// `sin` at every half degree from 0 to 90, scaled by 16384.
+const SIN: [u16; 181] = [
+    0, 143, 286, 429, 572, 715, 857, 1000, 1143, 1285, 1428, 1570,
+    1713, 1855, 1997, 2139, 2280, 2422, 2563, 2704, 2845, 2986, 3126, 3266,
+    3406, 3546, 3686, 3825, 3964, 4102, 4240, 4378, 4516, 4653, 4790, 4927,
+    5063, 5199, 5334, 5469, 5604, 5738, 5872, 6005, 6138, 6270, 6402, 6533,
+    6664, 6794, 6924, 7053, 7182, 7311, 7438, 7565, 7692, 7818, 7943, 8068,
+    8192, 8316, 8438, 8561, 8682, 8803, 8923, 9043, 9162, 9280, 9397, 9514,
+    9630, 9746, 9860, 9974, 10087, 10199, 10311, 10422, 10531, 10641, 10749, 10856,
+    10963, 11069, 11174, 11278, 11381, 11484, 11585, 11686, 11786, 11885, 11982, 12080,
+    12176, 12271, 12365, 12458, 12551, 12642, 12733, 12822, 12911, 12998, 13085, 13170,
+    13255, 13338, 13421, 13502, 13583, 13662, 13741, 13818, 13894, 13970, 14044, 14117,
+    14189, 14260, 14330, 14399, 14466, 14533, 14598, 14663, 14726, 14788, 14849, 14909,
+    14968, 15025, 15082, 15137, 15191, 15244, 15296, 15346, 15396, 15444, 15491, 15537,
+    15582, 15626, 15668, 15709, 15749, 15788, 15826, 15862, 15897, 15931, 15964, 15996,
+    16026, 16055, 16083, 16110, 16135, 16159, 16182, 16204, 16225, 16244, 16262, 16279,
+    16294, 16309, 16322, 16333, 16344, 16353, 16362, 16368, 16374, 16378, 16382, 16383,
+    16384,
+];

@@ -57,7 +57,8 @@ www/          files the web server serves (copied onto the disk)
 ```
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
-              nameserver.rs, proxy.rs, gfx.rs (drawing) and font.rs, and the
+              nameserver.rs, proxy.rs, gfx.rs (drawing, antialiased discs and
+              capsules) and font.rs, calendar.rs (dates from Unix time), and the
               typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
@@ -69,7 +70,8 @@ root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (ru
               banker for linked instances' programs), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs,
               link.rs = the table of links, runners, #runon, the demo=link checks and lecho), gui.rs (the GPU driver at
-              boot, the GUI demos' checks)
+              boot, the GUI demos' checks, setup_app for programs a desktop shell runs),
+              wall.rs (the real-time clock, read once at boot)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
 blk/          virtio-blk driver
@@ -85,6 +87,7 @@ compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
 term/         a terminal window running a shell
 plugin/       a plugin an app embeds in its window (GUI step 5)
+clock/        disk program: an analog clock in a window (run clock & in the terminal)
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

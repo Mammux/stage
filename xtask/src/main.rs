@@ -385,9 +385,9 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             // Not before the peer's shell is done (the checks wait 15 s
             // for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            // The gamma part also printed "run: the program exited", so look
+            // The gamma part also printed " exited with code", so look
             // only after beta's own run of alpha:hello began.
-            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).split("root: run alpha:hello: reading").nth(1).is_some_and(|r| r.contains("run: the program exited"));
+            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).split("root: run alpha:hello: reading").nth(1).is_some_and(|r| r.contains(" exited with code"));
             if done || since.elapsed() > Duration::from_secs(8) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
@@ -428,7 +428,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("beta's links lists gamma up", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" up ")));
     check("beta's shell listed gamma's disk with ls gamma:", peer_text.split("stage> ls gamma:").nth(1).and_then(|r| r.split("link tamper").next()).is_some_and(|r| r.contains("  readme ")));
     let on_gamma = peer_text.split("stage> ls gamma:").nth(1).and_then(|r| r.split("gamma:run burn").next()).unwrap_or("");
-    check("beta ran hello on gamma, and gamma ran beta:hello read from beta, both writing to beta's console", on_gamma.matches("hello: I was loaded from the disk image").count() == 2 && on_gamma.matches("run: the program exited with code 0").count() == 2 && gamma_text.contains("root: run beta:hello for beta") && gamma_text.matches("relay: beta's program answered #exited").count() == 2);
+    check("beta ran hello on gamma, and gamma ran beta:hello read from beta, both writing to beta's console", on_gamma.matches("hello: I was loaded from the disk image").count() == 2 && on_gamma.matches(" exited with code 0").count() == 2 && gamma_text.contains("root: run beta:hello for beta") && gamma_text.matches("relay: beta's program answered #exited").count() == 2);
     check("burn on gamma for beta was killed by its 10 s CPU budget", peer_text.contains("run: it used its CPU budget (10 s)") && gamma_text.contains("relay: beta's program ended: it used its CPU budget (10 s)"));
     let lost = gamma_text.split("beta:run burn").nth(1).unwrap_or("");
     // The relay may notice first, when a forward to gamma's console fails;
@@ -446,7 +446,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     // Root's log line and the shell's echo of the command can come in
     // either order.
     let ran = peer_text.split("root: run alpha:hello: reading it from a linked instance's disk").nth(1).unwrap_or("");
-    check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: the program exited with code 0"));
+    check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: alpha:hello exited with code 0"));
     // The relay reports any output it could not keep; 17389 is the
     // 2,000th prime, on the last line.
     check("primes 2000 on beta showed its output on alpha through the console relay, none lost", a_text.contains("17377 17383 17387 17389") && peer_text.contains("relay: alpha's program answered #exited") && !peer_text.contains("output lost"));
@@ -1353,6 +1353,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=winrestart", secs: 120, input: enter, expect: "winrestart: all|compositor is back|winapp: window reopened", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
+    Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

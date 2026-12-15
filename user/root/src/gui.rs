@@ -227,7 +227,9 @@ fn labels() -> &'static mut [Label; MAX_LABELS] {
 
 /// A display capability for a program the root actor starts: SEND only,
 /// to a caretaker in front of the compositor, badged with a new label
-/// that the compositor shows as `name` on every window opened through it.
+/// that the compositor shows as `name` on every window opened through it
+/// (the label of that name, if there is one and it was not revoked: all
+/// of its holders lose their windows when it is revoked).
 /// The root actor keeps the caretaker's revoke capability: it can take
 /// the display away (`revoke_display`) and point it at a restarted
 /// compositor. Returns the capability and the label.
@@ -235,6 +237,16 @@ pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
     let comp = unsafe { COMP };
     if comp == NO_CAP {
         return Err(Error::Dead);
+    }
+    // A label of that name that is not revoked serves again (each run of
+    // the same program): another forward capability to its caretaker,
+    // minted from the revoke capability, which has GRANT.
+    let n = name.len().min(NAME_MAX);
+    for id in 1..=unsafe { LABELS } as usize {
+        let l = labels()[id];
+        if l.len == n && l.name[..n] == name.as_bytes()[..n] && l.revoke != NO_CAP {
+            return Ok((rt::mint(l.revoke, rt::caretaker::FORWARD, rights::SEND)?, id as u64));
+        }
     }
     let id = unsafe {
         if LABELS as usize + 1 >= MAX_LABELS {
@@ -273,6 +285,23 @@ pub async fn revoke_display(id: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// A program that a desktop shell runs (the clock app), between loading
+/// and `#start`: a display labelled with its name, the memory actor, its
+/// own domain and actor, the timer and the wall-clock epoch. Nothing if
+/// there is no compositor.
+pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str) -> Result<(), Error> {
+    use rt::program::Setup;
+    if unsafe { COMP } == NO_CAP {
+        return Ok(());
+    }
+    let (display, _) = display_for(name).await?;
+    rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
+    let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
+    rt::send(actor, NO_CAP, &own.encode().message)?;
+    rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    Ok(())
+}
+
 /// Give a program the root actor started the timer, so it can retry
 /// opening its window while the compositor restarts.
 fn give_timer(app: CapSlot) -> Result<u64, Error> {
@@ -298,6 +327,8 @@ pub async fn test() {
         winrestart_test().await
     } else if t & boot::EMBED_TEST != 0 {
         embed_test().await
+    } else if t & boot::CLOCK_TEST != 0 {
+        clock_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -484,7 +515,7 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     let mint = |badge: u64, r: u8| rt::mint(term, badge, r).unwrap_or(NO_CAP);
     let tty = [mint(TERM_TTY, rights::SEND), mint(TERM_TTY, rights::SEND | rights::GRANT), mint(TERM_BYE, rights::SEND)];
     grant(term, tag!("shell"), 0, [only(shell, rights::SEND), NO_CAP]).map_err(|_| "grant the shell")?;
-    crate::sessions::user_shell(shell, sdom, tty)?;
+    crate::sessions::profile_shell(shell, sdom, tty, crate::boot::ROOT_DESKTOP)?;
     for c in [dom, sdom, shell] {
         let _ = rt::drop_cap(c);
     }
@@ -702,4 +733,57 @@ async fn embed_test() -> Result<(), &'static str> {
     c.check(stats.data[1] == 1, "the app's window stays open");
     let _ = rt::drop_cap(m.framebuffer);
     c.finish()
+}
+
+/// `demo=clock` (the clock app): a terminal; the host types `run clock &`
+/// into it, checks the clock's face, hands and readout on two
+/// screendumps a second apart, and clicks the clock's close box. The root
+/// actor follows through the compositor's `#stats` and the terminal's
+/// `#screen`, then has the console shell (no display) try `run clock`.
+async fn clock_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let t = start_terminal().await?;
+    println!("clock: ready, terminal at {},{}", t.x, t.y);
+    let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
+    let mut c = Checks::new("clock");
+    let mut n = 0;
+    for _ in 0..600 {
+        n = windows().await;
+        if n == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(n == 2, "run clock & in the terminal opens a second window");
+    for _ in 0..600 {
+        n = windows().await;
+        if n == 1 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(n == 1, "its close box closes it (the app exits)");
+    // A static buffer keeps the task small enough for root's executor.
+    static mut TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    let mut said = false;
+    for _ in 0..50 {
+        let (len, _) = screen_text(t.actor, text).await.ok_or("#screen")?;
+        said = core::str::from_utf8(&text[..len]).unwrap_or("").contains("run: clock exited with code 0");
+        if said {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(said, "the terminal's shell says the clock exited with code 0, and kept its prompt meanwhile");
+    c.check(crate::wall::epoch_ns() > 1_700_000_000_000_000_000, "the wall clock comes from the real-time clock");
+    if c.failed > 0 {
+        return c.finish();
+    }
+    println!("clock: all {} checks passed", c.ok);
+    // The console shell has no display: the clock says so and exits 1.
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run clock\rexit\r");
+    Ok(())
 }

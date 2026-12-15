@@ -15,7 +15,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
 | `ls [NAME:]` | lists the disk and its free space; `ls beta:` the linked instance beta's | file system |
-| `run <program> [args]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments; `run beta:hello` reads it from the linked instance beta's disk and runs it here | |
+| `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window. `run beta:hello` reads the program from the linked instance beta's disk and runs it here | |
 | `NAME:run <program> [args]` | runs the program on the linked instance `NAME`, writing to this terminal: `beta:run hello`; names in the command are `NAME`'s (`beta:run alpha:hello` has beta read alpha's `hello`) | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
@@ -64,6 +64,7 @@ Each instance runs one program at a time for each linked instance.
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
 | `burn [SECONDS]` | uses the CPU, a dot every 5 ms round, for SECONDS or until stopped (for budgets) |
+| `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 
 `ls` shows everything else on the disk: the web server's `www/` files,
 `authorized_keys`, and whatever you have written.

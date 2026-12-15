@@ -519,6 +519,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-clock"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-compositor"
 version = "0.1.0"
 dependencies = [

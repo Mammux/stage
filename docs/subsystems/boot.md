@@ -25,7 +25,11 @@ in its module comment.
 The root actor's boot capabilities are the timer, spawn and memory actors,
 the tracer, the UART's register range and line, and for each device found
 its registers and line, plus a DMA capability (`#phys`) when there is a
-DMA-capable device.
+DMA-capable device. Last come the registers of the Goldfish real-time
+clock (`google,goldfish-rtc` in the device tree, boot bit `RTC`), with no
+line: the root actor maps them into its own domain, reads the time once
+(`wall.rs`) and keeps the Unix time at timer tick 0, which it gives to
+graphical programs in `#clock`.
 
 ## The root actor
 
