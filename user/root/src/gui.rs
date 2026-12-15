@@ -327,6 +327,8 @@ pub async fn test() {
         winrestart_test().await
     } else if t & boot::EMBED_TEST != 0 {
         embed_test().await
+    } else if t & boot::CLOCK_TEST != 0 {
+        clock_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -731,4 +733,57 @@ async fn embed_test() -> Result<(), &'static str> {
     c.check(stats.data[1] == 1, "the app's window stays open");
     let _ = rt::drop_cap(m.framebuffer);
     c.finish()
+}
+
+/// `demo=clock` (the clock app): a terminal; the host types `run clock &`
+/// into it, checks the clock's face, hands and readout on two
+/// screendumps a second apart, and clicks the clock's close box. The root
+/// actor follows through the compositor's `#stats` and the terminal's
+/// `#screen`, then has the console shell (no display) try `run clock`.
+async fn clock_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let t = start_terminal().await?;
+    println!("clock: ready, terminal at {},{}", t.x, t.y);
+    let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
+    let mut c = Checks::new("clock");
+    let mut n = 0;
+    for _ in 0..600 {
+        n = windows().await;
+        if n == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(n == 2, "run clock & in the terminal opens a second window");
+    for _ in 0..600 {
+        n = windows().await;
+        if n == 1 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(n == 1, "its close box closes it (the app exits)");
+    // A static buffer keeps the task small enough for root's executor.
+    static mut TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    let mut said = false;
+    for _ in 0..50 {
+        let (len, _) = screen_text(t.actor, text).await.ok_or("#screen")?;
+        said = core::str::from_utf8(&text[..len]).unwrap_or("").contains("run: clock exited with code 0");
+        if said {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(said, "the terminal's shell says the clock exited with code 0, and kept its prompt meanwhile");
+    c.check(crate::wall::epoch_ns() > 1_700_000_000_000_000_000, "the wall clock comes from the real-time clock");
+    if c.failed > 0 {
+        return c.finish();
+    }
+    println!("clock: all {} checks passed", c.ok);
+    // The console shell has no display: the clock says so and exits 1.
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run clock\rexit\r");
+    Ok(())
 }
