@@ -84,6 +84,23 @@ when the answer comes. Use the same pattern for any long computation.
 3. Build and boot: `cargo xtask run --args demo=shell`, then
    `run yourprogram`.
 
+## A graphical program
+
+A program run from the terminal window's shell also gets what it needs
+for a window, in three messages before `#start`: collect them with
+`rt::program::Gui::take` in the handler, as `user/clock` does.
+`gui.display` is a display capability labelled with the program's name,
+`gui.memory` and `gui.domain` make its `rt::display::Surface`, `gui.me`
+mints its event capability (`rt::display::events_cap`), and `gui.timer`
+with `gui.epoch_ns` give it the wall-clock time
+(`rt::calendar::now_ns`). Draw with `rt::gfx`, present with
+`Window::present`, and keep each handler short: the clock draws its dial
+a band of rows at a time. When the window's close box sends `#close`,
+close the window, drop the capabilities (they belong to the domain, not
+the actor, so `rt::exit` alone leaves them, and the window, open), answer
+`#exited` and exit. [subsystems/gui.md](../subsystems/gui.md) has the
+details.
+
 ## Talking to services
 
 Programs get only their terminal. A service such as the file system is

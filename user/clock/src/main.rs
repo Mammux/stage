@@ -15,7 +15,7 @@
 //! on screen, draws the hands (antialiased capsules from `rt::gfx`) and
 //! the time as text, and presents it with the hands' old and new
 //! rectangles as damage; then it sleeps until the next whole second. The
-//! hour hand moves every minute, the minute hand every 12 seconds, and
+//! hour hand moves every minute, the minute hand every 5 seconds, and
 //! the second hand ticks. The title is the date.
 //!
 //! The close box ends it: it closes the window, drops every capability

@@ -44,7 +44,7 @@ services already used, so typed and raw clients interoperate.
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
 | `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
-| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)` | `Started`, `Args` |
+| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)`; before `start`, for graphical programs (`Setup`): `display` (display, memory), `own` (domain, actor), `clock` (timer, Unix nanoseconds at tick 0) | `Started`, `Args`, `Gui` |
 | `names` | name server: `take`, `register`, `unregister`, `lookup`, `list`; `ok`, `found`, `none`, `names` | `rt::nameserver` (`register`, `lookup`) |
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
