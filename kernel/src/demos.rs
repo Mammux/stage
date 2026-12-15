@@ -90,6 +90,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "winrevoke" => shell_demo(cx, done, tb, abi::boot::WINREVOKE_TEST),
         "winrestart" => shell_demo(cx, done, tb, abi::boot::WINRESTART_TEST),
         "embed" => shell_demo(cx, done, tb, abi::boot::EMBED_TEST),
+        "clock" => shell_demo(cx, done, tb, abi::boot::CLOCK_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
@@ -547,12 +548,18 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
             let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
         }
+        // The clock app: the real-time clock's registers, after the input
+        // devices', for the root actor to read the wall-clock time.
+        if let Some(rtc) = svc.rtc {
+            let _ = t.insert(Cap::Mmio { base: rtc.base, len: rtc.size.max(PAGE_SIZE) });
+        }
     }
     let devices = svc.blk.is_some() as u64
         | (svc.net.is_some() as u64) << 1
         | (svc.rng.is_some() as u64) << 3
         | if svc.gpu.is_some() { abi::boot::GPU } else { 0 }
         | (svc.input.iter().flatten().count() as u64) << abi::boot::INPUT_SHIFT
+        | if svc.rtc.is_some() { abi::boot::RTC } else { 0 }
         | test;
     let harts = crate::sched::harts().len() as u64;
     let link = LINK.load(core::sync::atomic::Ordering::Relaxed);

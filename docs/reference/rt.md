@@ -18,6 +18,9 @@ in [protocols.md](protocols.md).
   `Console` client instead.
 * `rt::time()` reads the timebase; `rt::unreferenced(d)` tells an actor
   that wants to clean up first that it is unreachable.
+* `rt::calendar::civil(unix_seconds)` breaks a time down into date, weekday
+  and time of day; `now_ns(epoch_ns, timebase)` is the wall clock for a
+  program given the epoch in `#clock` (`rt::program::Gui`).
 
 ## The executor (`rt::exec`)
 

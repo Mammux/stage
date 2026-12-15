@@ -26,6 +26,23 @@ crate::messages! {
     }
 }
 
+crate::messages! {
+    /// To a graphical program, before `#start` (the clock app): what it
+    /// needs besides a console. Sent by the root actor to programs that
+    /// a desktop shell (the terminal's) runs.
+    pub request enum Setup {
+        /// A display capability, labelled with the program's name, and the
+        /// memory actor, for its surface.
+        Display("display") { cap display @ 0, cap memory @ 1 },
+        /// Its own domain (MAP and GRANT, to map its surface) and itself
+        /// (SEND and GRANT, to mint its event capability).
+        Own("own") { cap domain @ 0, cap actor @ 1 },
+        /// The timer, and the Unix time in nanoseconds at timer tick 0 (0
+        /// without a real-time clock).
+        Clock("clock") { word epoch_ns @ 0, cap timer @ 0 },
+    }
+}
+
 /// Decode `#start`; `Ok(None)` for any other message.
 pub fn decode_start<'a>(d: &Delivery, payload: &'a [u8]) -> Result<Option<Incoming<Request<'a>>>, DecodeError> {
     Ok(Request::decode(d, payload)?.map(|r| Incoming::new(d, r)))
@@ -47,5 +64,20 @@ mod tests {
         page.delivery_mut().caps[0] = CapSlot(7);
         let s = decode_start(page.delivery(), page.payload()).unwrap().unwrap();
         assert_eq!((s.request, s.reply), (Request::Start { console: CapSlot(7), timebase: 42, args: b"7 8" }, CapSlot(3)));
+    }
+
+    #[test]
+    fn keeps_setup_layout() {
+        let m = Setup::Display { display: CapSlot(4), memory: CapSlot(5) }.encode().message;
+        assert_eq!((m.tag, m.caps), (tag!("display"), [CapSlot(4), CapSlot(5)]));
+        let m = Setup::Own { domain: CapSlot(6), actor: CapSlot(7) }.encode().message;
+        assert_eq!((m.tag, m.caps), (tag!("own"), [CapSlot(6), CapSlot(7)]));
+        let m = Setup::Clock { epoch_ns: 1_765_000_000_000_000_000, timer: CapSlot(8) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps[0]), (tag!("clock"), 1_765_000_000_000_000_000, CapSlot(8)));
+        let mut page = delivery(tag!("clock"), kind::REQUEST, [99, 0, 0, 0, 0], b"");
+        page.delivery_mut().caps[0] = CapSlot(9);
+        assert_eq!(Setup::decode(page.delivery(), page.payload()).unwrap(), Some(Setup::Clock { epoch_ns: 99, timer: CapSlot(9) }));
+        let page = delivery(tag!("start"), kind::REQUEST, [0; 5], b"");
+        assert_eq!(Setup::decode(page.delivery(), page.payload()).unwrap(), None);
     }
 }

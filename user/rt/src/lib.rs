@@ -12,6 +12,7 @@ pub use abi;
 pub use protocols;
 
 pub mod bridge;
+pub mod calendar;
 pub mod caretaker;
 pub mod console;
 pub mod display;

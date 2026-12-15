@@ -13,7 +13,7 @@
 //! typed input queues; when its task ends, the prompt comes back.
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
-//! `ls [HOST:]`, `run <program>`, `write <file> <text>`, `cat <file>`,
+//! `ls [HOST:]`, `run <program> [&]`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`,
 //! `links`, `link connect [IP:]PORT`, `exit`. `links` and `link` ask the
@@ -79,6 +79,9 @@ struct Shell {
     network: bool,
     caps: Names<24>,
     exec: Executor<2, 256>,
+    /// Programs run in the background (`run NAME &`, the clock app): their
+    /// tasks wait for `#exited` without keeping the prompt.
+    bg: Executor<2, 256>,
     /// A task is running; typed input queues in `ahead` meanwhile.
     busy: bool,
     after: After,
@@ -100,6 +103,7 @@ static mut SH: Shell = Shell {
     network: false,
     caps: Names::new(),
     exec: Executor::new(),
+    bg: Executor::new(),
     busy: false,
     after: After::Nothing,
     replaying: false,
@@ -559,7 +563,8 @@ async fn run_program(name: [u8; 128], len: usize) {
     let Ok(a) = ask_buf(cap(tag!("root")), &m, &name[..len]) else { return };
     let d = a.await;
     if let Ok(rt::program::Response::Exited { code }) = rt::program::Response::decode(&d, &[]) {
-        return say!("run: the program exited with code {}", code);
+        let line = core::str::from_utf8(&name[..len]).unwrap_or("");
+        return say!("run: {} exited with code {}", line.split(' ').next().unwrap_or("the program"), code);
     }
     match d.tag {
         t if t == tag!("failed") => say!("run: {}", d.payload_str(&mut [0; 128], "failed")),
@@ -775,7 +780,7 @@ fn run(cmd: &str) {
     }
     match word {
         "help" => {
-            say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program>, revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
             say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
         }
@@ -827,11 +832,23 @@ fn run(cmd: &str) {
             }
         }
         "run" => {
-            let name = rest.trim().as_bytes();
+            // `run NAME &`: the prompt comes back at once, and the shell
+            // says when the program exits (a window, such as the clock).
+            let rest = rest.trim();
+            let (line, bg) = match rest.strip_suffix('&') {
+                Some(l) => (l.trim_end(), true),
+                None => (rest, false),
+            };
+            let name = line.as_bytes();
             let mut buf = [0u8; 128];
             let n = name.len().min(buf.len());
             buf[..n].copy_from_slice(&name[..n]);
-            return start(run_program(buf, n), After::Prompt);
+            if !bg {
+                return start(run_program(buf, n), After::Prompt);
+            }
+            if s.bg.spawn(run_program(buf, n)).is_err() {
+                say!("run: already two programs in the background");
+            }
         }
         "ping" | "netstat" | "netloss" if !net => say!("{}: no network", word),
         "ping" => {
@@ -938,7 +955,7 @@ fn shell(state: usize, d: &'static Delivery) {
 
 fn handle(_state: usize, d: &'static Delivery) {
     let s = sh();
-    if s.exec.deliver(d) {
+    if s.exec.deliver(d) || s.bg.deliver(d) {
         return;
     }
     if s.caps.grant(d) {

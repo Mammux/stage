@@ -15,7 +15,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
 | `ls [NAME:]` | lists the disk and its free space; `ls beta:` the linked instance beta's | file system |
-| `run <program> [args]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments | |
+| `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
 | `cp <from> <to>` | copies a file | writable file system |
@@ -52,6 +52,7 @@ need the `names` capability (the console shell has it).
 | `hello` | prints a greeting and the first primes |
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
+| `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 
 `ls` shows everything else on the disk: the web server's `www/` files,
 `authorized_keys`, and whatever you have written.

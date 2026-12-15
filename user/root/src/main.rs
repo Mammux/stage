@@ -20,6 +20,7 @@ mod link;
 mod sessions;
 mod supervise;
 mod unref;
+mod wall;
 
 // The image header the kernel reads: handler entries by role, then state
 // pointers, then the end of the image's memory.

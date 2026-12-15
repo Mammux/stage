@@ -4,7 +4,7 @@ pub use protocols::program::*;
 
 use core::fmt;
 
-use abi::{CapSlot, Delivery, Error};
+use abi::{CapSlot, Delivery, Error, NO_CAP};
 
 use crate::console::Console;
 
@@ -73,5 +73,42 @@ impl Started {
     /// Answer `#exited(code)`.
     pub fn exit(self, code: u64) -> Result<u64, Error> {
         crate::respond(self.reply, Response::Exited { code })
+    }
+}
+
+/// What a graphical program gets before `#start` ([`Setup`]): collect it
+/// with [`take`](Gui::take) from the program's handler.
+#[derive(Clone, Copy, Debug)]
+pub struct Gui {
+    pub display: CapSlot,
+    pub memory: CapSlot,
+    pub domain: CapSlot,
+    pub me: CapSlot,
+    pub timer: CapSlot,
+    /// Unix time in nanoseconds at timer tick 0 (0 without a real-time
+    /// clock); see [`crate::calendar::now_ns`].
+    pub epoch_ns: u64,
+}
+
+impl Gui {
+    pub const fn new() -> Gui {
+        Gui { display: NO_CAP, memory: NO_CAP, domain: NO_CAP, me: NO_CAP, timer: NO_CAP, epoch_ns: 0 }
+    }
+
+    /// Keep the capabilities of a [`Setup`] message; false if `d` is none.
+    pub fn take(&mut self, d: &Delivery) -> bool {
+        let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { crate::keep(c).unwrap_or(NO_CAP) };
+        match Setup::decode(d, &[]) {
+            Ok(Some(Setup::Display { display, memory })) => (self.display, self.memory) = (keep(display), keep(memory)),
+            Ok(Some(Setup::Own { domain, actor })) => (self.domain, self.me) = (keep(domain), keep(actor)),
+            Ok(Some(Setup::Clock { epoch_ns, timer })) => (self.epoch_ns, self.timer) = (epoch_ns, keep(timer)),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Everything a window needs is there.
+    pub fn ready(&self) -> bool {
+        self.display != NO_CAP && self.memory != NO_CAP && self.domain != NO_CAP && self.me != NO_CAP
     }
 }

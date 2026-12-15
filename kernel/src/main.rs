@@ -61,6 +61,9 @@ pub struct Services {
     pub input: [Option<(dtb::Region, actor::ActorId)>; 2],
     /// The trace service (milestone 8).
     pub trace: Option<actor::ActorId>,
+    /// The real-time clock's registers (the clock app): read, never
+    /// written, so it needs no line.
+    pub rtc: Option<dtb::Region>,
 }
 
 /// Find the first virtio-mmio slot with device `id` behind it (magic
@@ -178,7 +181,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         None => {}
     }
     // demo=shell runs the console driver in user mode instead.
-    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed");
+    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed" | "clock");
     let mut console = None;
     let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {
@@ -219,10 +222,13 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
             *slot = Some((r, actor::spawn(irq::line(irq))));
         }
     }
+    if let Some(r) = info.rtc {
+        kprintln!("rtc: goldfish real-time clock @ {:#x}", r.base);
+    }
     let tracer = actor::spawn(trace::behaviour());
     let spawn = actor::spawn(services::spawn_behaviour());
     let memory = actor::spawn(services::memory_behaviour());
-    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, rng, gpu, input, trace: Some(tracer) });
+    SERVICES.call_once(|| Services { timer: timer_actor, console, spawn, memory, uart_line, uart: info.uart, blk, net, rng, gpu, input, trace: Some(tracer), rtc: info.rtc });
 
     demos::start(hart, demo, info.timebase_hz);
 

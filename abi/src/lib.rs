@@ -208,8 +208,14 @@ pub mod boot {
     pub const WINRESTART_TEST: u64 = 1 << 15;
     /// `demo=embed`: a plugin's sub-surface in another app (step 5).
     pub const EMBED_TEST: u64 = 1 << 16;
+    /// `demo=clock`: the analog clock, started from a terminal (the clock
+    /// app).
+    pub const CLOCK_TEST: u64 = 1 << 17;
     /// Every GUI test bit.
-    pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST;
+    pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST | CLOCK_TEST;
+    /// A real-time clock is there: its registers follow the input
+    /// devices' in the root actor's capability table.
+    pub const RTC: u64 = 1 << 18;
 }
 
 /// Why a monitored actor went down (`#down(reason)`, badge of the monitor).

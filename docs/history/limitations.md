@@ -66,6 +66,12 @@ leaves something out.
 * The display mode is read once at boot: resizing QEMU's window later
   does not resize the screen or the terminal.
 * An embedded plugin gets no input events, and an app embeds at most one.
+* No time zones: the clock shows what the real-time clock holds (local
+  time under `cargo xtask run --gui`, UTC under a plain `cargo xtask
+  run`). The wall clock is read once at boot and then follows the timer.
+* Only the terminal window's shell gives the programs it runs a display.
+  A label is kept per program name: every running copy of `clock` shares
+  one, so revoking it closes them all.
 
 ## Network
 

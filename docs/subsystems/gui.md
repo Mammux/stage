@@ -147,6 +147,46 @@ gets a capability to the shell with `#shell`.
 
 `cargo xtask run --gui` opens one terminal at boot.
 
+## Graphical programs from the terminal (`user/clock`)
+
+The terminal's shell holds a root capability badged `ROOT_DESKTOP`
+(`sessions::profile_shell`); otherwise it has the `user` profile. When
+the root actor's `run` sees that badge, it gives the program what a
+window needs before `#start` (`gui::setup_app`, the `program::Setup`
+table): `#display` with a display capability labelled with the
+program's name and the memory actor, `#own` with the program's own
+domain (MAP, GRANT) and actor (SEND, GRANT), and `#clock` with the timer
+and the Unix time at timer tick 0. `rt::program::Gui` collects them. A
+label is looked up by name first, and one that was not revoked is reused
+(another forward capability to its caretaker, minted from the revoke
+capability), so running a program again does not use up the
+compositor's 16 labels. The program's domain is under the shell's, so it
+ends with the terminal. The console shell and remote sessions give no
+display.
+
+`run NAME &` keeps the prompt: the shell runs the ask on a second
+executor and prints `run: NAME exited with code N` when the program
+answers.
+
+**The clock** is a 220 × 248 window: a dial and a digital readout, with
+the date as its title. Its surface has three frames; frame 2 holds the
+dial (rim, face, minute and hour marks, numerals), drawn once, 32 rows
+per handler run. Every second it copies the dial into the frame not on
+screen, draws the hands and the readout, and presents the union of the
+hands' old and new rectangles and the readout; then it sleeps until just
+after the next whole second. The hour hand moves each minute, the minute
+hand every 5 seconds, the second hand ticks. A frame takes about 1 ms
+under TCG. The close box closes the window, drops every capability the
+domain holds (they outlive the actor otherwise, and the window with
+them), answers `#exited(0)` and exits. A window closed under it (a
+compositor restart) is reopened with `rt::display::reopen`.
+
+**Time.** The root actor reads QEMU `virt`'s Goldfish real-time clock
+once at boot (`user/root/src/wall.rs`, see [boot.md](boot.md)); the
+wall clock is then that epoch plus the timer (`rt::calendar::now_ns`).
+`cargo xtask run --gui` starts the RTC at the host's local time
+(`-rtc base=localtime`).
+
 ## Capability features (step 5)
 
 ### Display capabilities behind caretakers; revoking a display
@@ -216,6 +256,13 @@ from an 8 × 8 public-domain bitmap font with its rows doubled into 8 × 16
 cells (`rt::font`). Every call clips and returns the rectangle it
 changed, which is what a client flushes or presents.
 
+`disc` and `capsule` (a line with round ends) are antialiased, with
+coordinates in 256ths of a pixel (`SUB`) and integer arithmetic only
+(user programs have no floating point): a pixel is covered by how far
+its centre is inside the edge, within half a pixel, and blended over
+what is there. A square root is taken only on the edge. `sin_half_deg`
+and `cos_half_deg` read a table at every half degree.
+
 ## Testing
 
 `cargo xtask test` gives the GUI demos a virtio-gpu (1024 × 768), a
@@ -255,3 +302,14 @@ show the cursor plane.
   that rectangle, kills the plugin's domain, and checks that a
   placeholder replaces it while the rest of the window and the window
   itself stay.
+* `demo=clock`: a terminal, and the RTC started at 10:08:00
+  (`xtask::gui::CLOCK_BASE`). The host types `run clock &` (`&` with
+  shift) and reads the clock's readout off the screendump with the
+  terminal's font, checks that it is the RTC's time, that the three
+  hands point where it says (sampled along their angles), the rim, that
+  the hands' edges blend into the face, and that a second later the
+  readout and second hand have moved; it keeps that screendump as
+  `target/clock.ppm`. Then it clicks the close box and reads
+  `run: clock exited with code 0` in the terminal. The root actor follows
+  the window count through `#stats` and the grid through `#screen`, then
+  has the console shell `run clock`, which has no display.

@@ -22,6 +22,9 @@ pub struct BootInfo {
     pub uart_irq: Option<usize>,
     pub test_device: Option<Region>,
     pub plic: Option<Region>,
+    /// The Goldfish real-time clock (`google,goldfish-rtc`), QEMU `virt`'s
+    /// wall clock.
+    pub rtc: Option<Region>,
     pub virtio: [Option<Region>; MAX_VIRTIO],
     /// PLIC source of each virtio-mmio slot.
     pub virtio_irq: [Option<usize>; MAX_VIRTIO],
@@ -67,6 +70,7 @@ pub unsafe fn parse(dtb: usize) -> BootInfo {
         test_device: reg(fdt.find_compatible(&["sifive,test1", "sifive,test0"])),
         uart_irq: fdt.find_compatible(&["ns16550a"]).and_then(|n| n.interrupts()).and_then(|mut i| i.next()),
         plic: reg(fdt.find_compatible(&["riscv,plic0", "sifive,plic-1.0.0"])),
+        rtc: reg(fdt.find_compatible(&["google,goldfish-rtc"])),
         virtio: [None; MAX_VIRTIO],
         virtio_irq: [None; MAX_VIRTIO],
         bootargs: [0; 512],
