@@ -311,6 +311,10 @@ pub const CLIENT: u64 = 1 << 62;
 pub const ROOT_CONSOLE: u64 = CLIENT | 4;
 pub const ROOT_ADMIN: u64 = CLIENT | 6;
 pub const ROOT_USER: u64 = CLIENT | 7;
+/// A desktop shell's badge (the clock app): the terminal window's shell.
+/// Like `ROOT_USER`, and the programs it runs get a display (`#display`,
+/// `#own` and `#clock` before `#start`, see `gui::setup_app`).
+pub const ROOT_DESKTOP: u64 = CLIENT | 9;
 /// The remote shell servers' badge (SSH design, step 3): `#load` of a
 /// session's programs under the server's domain.
 pub const ROOT_SERVER: u64 = CLIENT | 8;

@@ -227,7 +227,9 @@ fn labels() -> &'static mut [Label; MAX_LABELS] {
 
 /// A display capability for a program the root actor starts: SEND only,
 /// to a caretaker in front of the compositor, badged with a new label
-/// that the compositor shows as `name` on every window opened through it.
+/// that the compositor shows as `name` on every window opened through it
+/// (the label of that name, if there is one and it was not revoked: all
+/// of its holders lose their windows when it is revoked).
 /// The root actor keeps the caretaker's revoke capability: it can take
 /// the display away (`revoke_display`) and point it at a restarted
 /// compositor. Returns the capability and the label.
@@ -235,6 +237,16 @@ pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
     let comp = unsafe { COMP };
     if comp == NO_CAP {
         return Err(Error::Dead);
+    }
+    // A label of that name that is not revoked serves again (each run of
+    // the same program): another forward capability to its caretaker,
+    // minted from the revoke capability, which has GRANT.
+    let n = name.len().min(NAME_MAX);
+    for id in 1..=unsafe { LABELS } as usize {
+        let l = labels()[id];
+        if l.len == n && l.name[..n] == name.as_bytes()[..n] && l.revoke != NO_CAP {
+            return Ok((rt::mint(l.revoke, rt::caretaker::FORWARD, rights::SEND)?, id as u64));
+        }
     }
     let id = unsafe {
         if LABELS as usize + 1 >= MAX_LABELS {
@@ -270,6 +282,23 @@ pub async fn revoke_display(id: u64) -> Result<(), Error> {
         return Err(Error::Dead);
     }
     call(unsafe { COMP }, &Message::with(tag!("revoke"), [id])).await?;
+    Ok(())
+}
+
+/// A program that a desktop shell runs (the clock app), between loading
+/// and `#start`: a display labelled with its name, the memory actor, its
+/// own domain and actor, the timer and the wall-clock epoch. Nothing if
+/// there is no compositor.
+pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str) -> Result<(), Error> {
+    use rt::program::Setup;
+    if unsafe { COMP } == NO_CAP {
+        return Ok(());
+    }
+    let (display, _) = display_for(name).await?;
+    rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
+    let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
+    rt::send(actor, NO_CAP, &own.encode().message)?;
+    rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
     Ok(())
 }
 
@@ -484,7 +513,7 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     let mint = |badge: u64, r: u8| rt::mint(term, badge, r).unwrap_or(NO_CAP);
     let tty = [mint(TERM_TTY, rights::SEND), mint(TERM_TTY, rights::SEND | rights::GRANT), mint(TERM_BYE, rights::SEND)];
     grant(term, tag!("shell"), 0, [only(shell, rights::SEND), NO_CAP]).map_err(|_| "grant the shell")?;
-    crate::sessions::user_shell(shell, sdom, tty)?;
+    crate::sessions::profile_shell(shell, sdom, tty, crate::boot::ROOT_DESKTOP)?;
     for c in [dom, sdom, shell] {
         let _ = rt::drop_cap(c);
     }

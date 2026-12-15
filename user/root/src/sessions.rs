@@ -138,6 +138,12 @@ async fn session(server: CapSlot, i: usize) -> Option<(CapSlot, CapSlot)> {
 /// root actor's user badge and the file system. Takes the `tty`
 /// capabilities; tells the shell it is ready.
 pub fn user_shell(shell: CapSlot, dom: CapSlot, tty: [CapSlot; 3]) -> Result<(), &'static str> {
+    profile_shell(shell, dom, tty, ROOT_USER)
+}
+
+/// [`user_shell`] with another root badge: `ROOT_DESKTOP` for the
+/// terminal window's shell, whose programs get a display.
+pub fn profile_shell(shell: CapSlot, dom: CapSlot, tty: [CapSlot; 3], root_badge: u64) -> Result<(), &'static str> {
     // Capabilities with GRANT are copied when sent, not moved: drop ours
     // afterwards, or the session's domain could never be freed.
     let own = only(dom, rights::SPAWN | rights::GRANT);
@@ -146,7 +152,7 @@ pub fn user_shell(shell: CapSlot, dom: CapSlot, tty: [CapSlot; 3]) -> Result<(),
         named(shell, [(tag!("console"), tty[0]), (tag!("tty"), tty[1])])?;
         named(shell, [(tag!("report"), tty[2]), (tag!("timer"), only(TIMER, rights::SEND))])?;
         named(shell, [(tag!("spawn"), only(SPAWN, rights::SEND)), (tag!("domain"), own)])?;
-        named(shell, [(tag!("memory"), only(MEMORY, rights::SEND)), (tag!("root"), client(SELF, ROOT_USER & !CLIENT))])?;
+        named(shell, [(tag!("memory"), only(MEMORY, rights::SEND)), (tag!("root"), client(SELF, root_badge & !CLIENT))])?;
         if b().disk {
             named(shell, [(tag!("fs"), client(sup().actor(crate::boot::FS_CHILD), 12)), (0, NO_CAP)])?;
         }

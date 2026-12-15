@@ -20,6 +20,10 @@
 //!
 //! Failures answer the shell with `#failed` and a reason as payload. One
 //! `#run` at a time; another while one is in progress fails with "busy".
+//! A desktop shell's `#run` (badge `ROOT_DESKTOP`, the terminal
+//! window's shell) also gives the program a display before `#start`
+//! (`gui::setup_app`, the clock app).
+//!
 //! `#revoke` (and `#crash`, in `boot.rs`) answer `#failed("not
 //! permitted")` unless they come through an admin client badge.
 
@@ -85,7 +89,8 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
             let (given, parent) = (keep(d.caps[0]), keep(d.caps[1]));
             *running = true;
             unsafe { *core::ptr::addr_of_mut!(ARGS) = Some(args) };
-            if crate::boot::exec().spawn(run(Fs(fs), name, len, cont, given, parent, console)).is_err() {
+            let desktop = d.badge == crate::boot::ROOT_DESKTOP;
+            if crate::boot::exec().spawn(run(Fs(fs), name, len, cont, given, parent, console, desktop)).is_err() {
                 *running = false;
                 failed(cont, "busy");
             }
@@ -96,13 +101,17 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
 
 /// One `#run`: read `name`, load it, start it with the caller's
 /// continuation `cont`.
-async fn run(fs: Fs, name: [u8; 16], len: usize, cont: CapSlot, given: CapSlot, parent: CapSlot, console: CapSlot) {
+async fn run(fs: Fs, name: [u8; 16], len: usize, cont: CapSlot, given: CapSlot, parent: CapSlot, console: CapSlot, desktop: bool) {
     let label = core::str::from_utf8(&name[..len]).unwrap_or("?");
     println!("root: run {}: reading it from disk", label);
     let r = async {
         let size = read(fs, &name[..len]).await?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
         let (dom, actor) = crate::boot::load_elf(elf, label, parent, 0, 0, None).await.map_err(|_| "could not load it")?;
+        // The clock app: a desktop shell's programs get a display first.
+        if desktop {
+            crate::gui::setup_app(actor, dom, label).await.map_err(|_| "no display for it")?;
+        }
         // A SEND-only console capability of its own (it moves), or the
         // console the caller gave (taken over by the send).
         let console = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
