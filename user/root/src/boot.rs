@@ -131,6 +131,8 @@ pub struct Boot {
     /// GUI test to run after boot (`abi::boot::*_TEST` bits).
     pub gpu: bool,
     pub inputs: u64,
+    /// A real-time clock (the clock app), read by `wall::start`.
+    pub rtc: bool,
     pub gui_test: u64,
     /// A link to another Stage instance (`link=` at boot, `link.rs`).
     link: u64,
@@ -177,6 +179,7 @@ static mut B: Boot = Boot {
     telnet_off: false,
     gpu: false,
     inputs: 0,
+    rtc: false,
     gui_test: 0,
     link: 0,
 };
@@ -511,6 +514,7 @@ fn restarted(which: usize, i: usize, r: Result<(), Error>, label: &str, n: u64) 
 /// Start the console driver and the shell, then the services, and connect
 /// the shell to them.
 async fn boot() -> Result<(), &'static str> {
+    crate::wall::start().await;
     let (console_dom, console) = load_program("console").await.map_err(|_| "load console")?;
     let (shell_dom, shell) = load_program("shell").await.map_err(|_| "load shell")?;
     b().console = console;
@@ -1100,6 +1104,7 @@ pub fn handle(d: &'static Delivery) {
         b.gpu = d.data[2] & rt::abi::boot::GPU != 0;
         b.inputs = (d.data[2] >> rt::abi::boot::INPUT_SHIFT) & 3;
         b.gui_test = d.data[2] & rt::abi::boot::GUI_TESTS;
+        b.rtc = d.data[2] & rt::abi::boot::RTC != 0;
         b.harts = d.data[3].max(1);
         b.link = d.data[4];
         println!(
