@@ -181,7 +181,13 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
             Some(i) => crate::link::guest(i).await.ok_or("the link is gone")?,
             None => parent,
         };
-        let opts = DomainOpts { parent: Some(parent), ..Default::default() };
+        let mut opts = DomainOpts { parent: Some(parent), ..Default::default() };
+        if let Some(i) = remote {
+            // A peer's program has budgets, with the link's relay as its
+            // banker (`relay.rs`).
+            let banker = crate::relay::banker(i).await?;
+            opts = DomainOpts { cpu_ms: crate::relay::CPU_MS, pages: crate::relay::PAGES, kmem: crate::relay::KMEM, banker: Some(banker), ..opts };
+        }
         let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
         // SAFETY: set by `handle` for this run, which is the only one.
         let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.copied().unwrap_or(Args::empty());
@@ -189,7 +195,7 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
             // The relay takes the peer's console, its continuation and the
             // domain, and starts the program (`relay.rs`).
             let peer = crate::link::peer_name(i).as_bytes();
-            let r = crate::relay::begin(i, peer, actor, dom, given, cont, crate::boot::b().timebase, args).await;
+            let r = crate::relay::begin(i, peer, actor, dom, given, cont, crate::boot::b().timebase, args);
             let _ = rt::drop_cap(actor);
             (given, cont) = (NO_CAP, NO_CAP);
             if r.is_ok() {

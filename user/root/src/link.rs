@@ -477,6 +477,14 @@ fn end(i: usize) {
     if l.ctl != NO_CAP {
         let _ = rt::drop_cap(core::mem::replace(&mut l.ctl, NO_CAP));
     }
+    // The peer's programs end with the link (decision 4 of the design).
+    if l.guest != NO_CAP {
+        if crate::relay::busy(i) {
+            println!("link: ending {}'s program here: the link is gone", l.name());
+        }
+        crate::relay::link_lost(i);
+        let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: l.guest }.encode().message);
+    }
     for c in [&mut l.run, &mut l.guest] {
         if *c != NO_CAP {
             let _ = rt::drop_cap(core::mem::replace(c, NO_CAP));

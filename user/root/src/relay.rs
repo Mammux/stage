@@ -22,6 +22,14 @@
 //!
 //! When the program has answered and its output is out, the relay answers
 //! the peer and kills the program's domain.
+//!
+//! Each link's relay is an actor of its own (its state is the link's
+//! slot), and is also the banker of that link's programs (step 5): the
+//! kernel's `#exhausted` carries no badge, so the actor it reaches says
+//! which link it is about. A program that runs out of its CPU budget,
+//! page budget or kernel-memory quota is killed, and the peer hears
+//! `#failed` with the reason. When the link is lost, root tells the
+//! relay before it kills the link's guest domain.
 
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::console::Request as Console;
@@ -37,12 +45,19 @@ const SLOTS: usize = 8;
 /// up to about 11 KiB in its first round.
 const BUF: usize = 16384;
 
-/// Badges of the relay's capabilities: the program's console
-/// (`CON | slot`) and root's `#begin` (`CTL | slot`).
-const RELAY: u64 = 1 << 63 | 0x72_6c79 << 16;
-const CON: u64 = RELAY | 0x100;
-const CTL: u64 = RELAY | 0x200;
-const KIND: u64 = !0xff;
+/// Budgets of a peer's program (decision 3 of the design): 10 s of CPU,
+/// 1,024 pages (4 MiB) and 256 KiB of kernel memory.
+pub const CPU_MS: u64 = 10_000;
+pub const PAGES: u64 = 1024;
+pub const KMEM: u64 = 256 << 10;
+
+/// Badges of the relay's capabilities: the program's console and root's
+/// `#begin` and `#ending`. The banker's notices come unbadged.
+const CON: u64 = 1 << 63 | 0x72_6c79 << 16 | 0x100;
+const CTL: u64 = 1 << 63 | 0x72_6c79 << 16 | 0x200;
+
+/// Why root ends a program (`#ending(why)`).
+pub const LINK_LOST: u64 = 1;
 
 struct Slot {
     busy: bool,
@@ -99,11 +114,11 @@ const FREE: Slot = Slot {
     flushes: [NO_CAP; 4],
 };
 
-/// Only the relay actor touches a busy slot; root fills a free one and
-/// then sends `#begin`.
+/// Only the slot's relay actor touches a busy slot; root fills a free one
+/// and then sends `#begin`.
 static mut SLOTS_: [Slot; SLOTS] = [FREE; SLOTS];
-/// The relay actor (all rights), once spawned.
-static mut ACTOR: CapSlot = NO_CAP;
+/// Each slot's relay actor (all rights), once spawned.
+static mut ACTORS: [CapSlot; SLOTS] = [NO_CAP; SLOTS];
 
 fn slot(i: usize) -> &'static mut Slot {
     unsafe { &mut (*core::ptr::addr_of_mut!(SLOTS_))[i] }
@@ -114,34 +129,35 @@ pub fn busy(i: usize) -> bool {
     slot(i).busy
 }
 
+/// Link `i`'s relay actor, spawned the first time; a banker capability
+/// to it for the program's domain (SEND only: it moves).
+pub async fn banker(i: usize) -> Result<CapSlot, &'static str> {
+    let relay = actor(i).await?;
+    rt::mint(relay, 0, rt::abi::rights::SEND).map_err(|_| "no console relay")
+}
+
+async fn actor(i: usize) -> Result<CapSlot, &'static str> {
+    let actors = unsafe { &mut *core::ptr::addr_of_mut!(ACTORS) };
+    if actors[i] == NO_CAP {
+        actors[i] = rt::domain::Spawn(SPAWN).actor(ROOT_DOMAIN, relay_main as *const () as u64, i as u64).await.map_err(|_| "no console relay")?;
+    }
+    Ok(actors[i])
+}
+
 /// Start `actor` (the program's first actor, in domain `dom`) for link
 /// `i`'s peer, `name`: its console is the relay, writing to the peer's
 /// `console`; `cont` hears its answer. Takes `console`, `cont` and `dom`
 /// (also on failure); `actor` stays the caller's.
-pub async fn begin(i: usize, name: &[u8], actor: CapSlot, dom: CapSlot, console: CapSlot, cont: CapSlot, timebase: u64, args: Args) -> Result<(), &'static str> {
-    let give_back = |why| {
+pub fn begin(i: usize, name: &[u8], actor: CapSlot, dom: CapSlot, console: CapSlot, cont: CapSlot, timebase: u64, args: Args) -> Result<(), &'static str> {
+    let give_back = || {
         for c in [console, dom] {
             let _ = rt::drop_cap(c);
         }
-        let _ = rt::send_buf(cont, NO_CAP, &Message::new(tag!("failed")), why);
+        let _ = rt::send_buf(cont, NO_CAP, &Message::new(tag!("failed")), b"no console relay");
     };
-    let relay = unsafe { *core::ptr::addr_of!(ACTOR) };
-    let relay = if relay != NO_CAP {
-        relay
-    } else {
-        match rt::domain::Spawn(SPAWN).actor(ROOT_DOMAIN, relay_main as *const () as u64, 0).await {
-            Ok(a) => {
-                unsafe { *core::ptr::addr_of_mut!(ACTOR) = a };
-                a
-            }
-            Err(_) => {
-                give_back(b"no console relay".as_slice());
-                return Err("");
-            }
-        }
-    };
-    let (Ok(mine), Ok(ctl)) = (rt::mint(relay, CON | i as u64, rt::abi::rights::SEND), rt::mint(relay, CTL | i as u64, rt::abi::rights::SEND)) else {
-        give_back(b"no console relay".as_slice());
+    let relay = unsafe { (*core::ptr::addr_of!(ACTORS))[i] };
+    let (Ok(mine), Ok(ctl)) = (rt::mint(relay, CON, rt::abi::rights::SEND), rt::mint(relay, CTL, rt::abi::rights::SEND)) else {
+        give_back();
         return Err("");
     };
     let s = slot(i);
@@ -153,23 +169,41 @@ pub async fn begin(i: usize, name: &[u8], actor: CapSlot, dom: CapSlot, console:
     let mut m = Message::new(tag!("begin"));
     m.caps[0] = actor;
     let sent = rt::send(ctl, NO_CAP, &m);
-    let _ = rt::drop_cap(ctl);
     if sent.is_err() {
         // The relay never saw the slot.
         let _ = rt::drop_cap(mine);
+        let _ = rt::drop_cap(ctl);
         *s = FREE;
-        give_back(b"no console relay".as_slice());
+        give_back();
         return Err("");
     }
     Ok(())
 }
 
+/// Link `i` is lost: its relay ends the program (root kills the guest
+/// domain next), and says why.
+pub fn link_lost(i: usize) {
+    let relay = unsafe { (*core::ptr::addr_of!(ACTORS))[i] };
+    if relay == NO_CAP || !busy(i) {
+        return;
+    }
+    if let Ok(ctl) = rt::mint(relay, CTL, rt::abi::rights::SEND) {
+        let _ = rt::send(ctl, NO_CAP, &Message::with(tag!("ending"), [LINK_LOST]));
+        let _ = rt::drop_cap(ctl);
+    }
+}
+
 rt::entry!(relay_main, relay);
 
-fn relay(_state: usize, d: &Delivery) {
+fn relay(i: usize, d: &Delivery) {
+    if i >= SLOTS || !slot(i).busy {
+        return;
+    }
+    let s = slot(i);
     if d.kind == kind::REPLY || d.kind == kind::BROKEN {
-        let Some(i) = (0..SLOTS).find(|&i| slot(i).busy && d.badge != 0 && (slot(i).fwd == d.badge || slot(i).exit == d.badge)) else { return };
-        let s = slot(i);
+        if d.badge == 0 || (s.fwd != d.badge && s.exit != d.badge) {
+            return;
+        }
         if s.fwd == d.badge {
             s.fwd = 0;
             if d.kind == kind::BROKEN || d.tag != tag!("ok") {
@@ -187,15 +221,28 @@ fn relay(_state: usize, d: &Delivery) {
         }
         return pump(i);
     }
+    if d.badge == 0 && d.tag == tag!("exhausted") {
+        // The banker's notice for the program's domain, with a BANK
+        // capability to it: end it.
+        if s.why.is_empty() {
+            s.why = match d.data[0] {
+                rt::abi::bank::CPU => "it used its CPU budget (10 s)",
+                rt::abi::bank::PAGES => "it used its page budget (4 MiB)",
+                _ => "it used its kernel memory quota (256 KiB)",
+            };
+        }
+        let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: d.caps[0] }.encode().message);
+        return;
+    }
     if !d.is_request() {
         return;
     }
-    let i = (d.badge & 0xff) as usize;
-    if i >= SLOTS || !slot(i).busy {
-        return;
-    }
-    let s = slot(i);
-    match d.badge & KIND {
+    match d.badge {
+        CTL if d.tag == tag!("ending") => {
+            if s.why.is_empty() && d.data[0] == LINK_LOST {
+                s.why = "the link was lost";
+            }
+        }
         CTL if d.tag == tag!("begin") => {
             let Ok(actor) = rt::keep(d.caps[0]) else { return };
             let start = Program::Start { console: s.mine, timebase: s.timebase, args: s.args.as_str().as_bytes() }.encode();
