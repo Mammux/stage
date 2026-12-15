@@ -87,7 +87,7 @@ pub struct Boot {
     archive_len: usize,
     pub disk: bool,
     pub(crate) net: bool,
-    console: CapSlot,
+    pub(crate) console: CapSlot,
     blk_mmio: CapSlot,
     names: Option<Names>,
     net_stack: CapSlot,
@@ -396,7 +396,12 @@ async fn load_full(name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: 
 /// Load `elf` (called `name` in messages) into a new domain as
 /// [`load_full`] does: its domain and first actor.
 pub async fn load_elf(elf: &[u8], name: &str, parent: CapSlot, kmem: u64, slice_ms: u64, home: Option<u64>) -> Result<(CapSlot, CapSlot), Error> {
-    let dom = Spawn(SPAWN).domain(DomainOpts { kmem, slice_ms, home, parent: Some(parent), ..Default::default() }).await?;
+    load_elf_with(elf, name, DomainOpts { kmem, slice_ms, home, parent: Some(parent), ..Default::default() }).await
+}
+
+/// [`load_elf`] into a domain made with `opts` (budgets, a banker).
+pub async fn load_elf_with(elf: &[u8], name: &str, opts: DomainOpts) -> Result<(CapSlot, CapSlot), Error> {
+    let dom = Spawn(SPAWN).domain(opts).await?;
     let started = async {
         let entry = load(elf, dom).map_err(|e| {
             println!("root: {}: {}", name, e);
@@ -1173,6 +1178,14 @@ pub fn handle(d: &'static Delivery) {
     if d.tag == tag!("load") && d.is_request() {
         return load_for(d);
     }
-    let fs = if b.disk { sup().actor(FS) } else { NO_CAP };
-    crate::run::handle(d, b.console, fs)
+    crate::run::handle(d)
+}
+
+/// Root's own capability to the file system, if there is a disk.
+pub fn disk_fs() -> CapSlot {
+    if b().disk {
+        sup().actor(FS)
+    } else {
+        NO_CAP
+    }
 }

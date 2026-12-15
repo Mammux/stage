@@ -27,6 +27,7 @@
 //! permitted")` unless they come through an admin client badge.
 
 use rt::fs::{Fs, FsError};
+use rt::domain::DomainOpts;
 use rt::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::println;
@@ -53,11 +54,14 @@ const NAME_MAX: usize = 40;
 /// The file name of the `#run` in progress, and its length.
 static mut NAME: ([u8; NAME_MAX], usize) = ([0; NAME_MAX], 0);
 
+/// For a peer's `#run`, its link's slot.
+static mut REMOTE: Option<usize> = None;
+
 fn failed(k: CapSlot, why: &str) {
     let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
 }
 
-pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
+pub fn handle(d: &Delivery) {
     match d.tag {
         t if t == tag!("revoke") && !crate::boot::admin(d.badge) => failed(d.reply, "not permitted"),
         t if t == tag!("revoke") => {
@@ -76,37 +80,56 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
                 None => failed(d.reply, "nothing to revoke"),
             }
         }
-        t if t == tag!("run") => {
-            let running = unsafe { &mut *core::ptr::addr_of_mut!(RUNNING) };
-            if *running {
-                return failed(d.reply, "busy");
-            }
-            let Ok(cont) = rt::keep(d.reply) else { return };
-            // SAFETY: the payload belongs to this delivery.
-            let line = unsafe { d.payload() };
-            let (n, args) = match line.iter().position(|&c| c == b' ') {
-                Some(i) => (&line[..i], Args::new(line[i + 1..].trim_ascii())),
-                None => (line, Args::new(&[])),
-            };
-            if n.len() > NAME_MAX {
-                return failed(cont, "name too long");
-            }
-            // SAFETY: only one `#run` at a time (`RUNNING`).
-            unsafe {
-                let name = &mut *core::ptr::addr_of_mut!(NAME);
-                name.0[..n.len()].copy_from_slice(n);
-                name.1 = n.len();
-            }
-            let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
-            let (given, parent) = (keep(d.caps[0]), keep(d.caps[1]));
-            *running = true;
-            unsafe { *core::ptr::addr_of_mut!(ARGS) = Some(args) };
-            if crate::boot::exec().spawn(run(Fs(fs), cont, given, parent, console)).is_err() {
-                *running = false;
-                failed(cont, "busy");
+        t if t == tag!("run") => start(d, None),
+        _ => {}
+    }
+}
+
+/// `#run` from a client of ours, or (`remote`, the link's slot) from a
+/// linked instance's peer through the runner capability root offered
+/// it (`link.rs`). A peer's program is created under that link's guest
+/// domain and gets the console the peer sent (caps[0]) and nothing of
+/// ours; names in its command line are resolved here, so `HOST:FILE` is
+/// read through our own `fs@HOST`.
+pub fn start(d: &Delivery, remote: Option<usize>) {
+    let running = unsafe { &mut *core::ptr::addr_of_mut!(RUNNING) };
+    if *running {
+        return failed(d.reply, "busy");
+    }
+    // SAFETY: the payload belongs to this delivery.
+    let line = unsafe { d.payload() };
+    let (n, args) = match line.iter().position(|&c| c == b' ') {
+        Some(i) => (&line[..i], Args::new(line[i + 1..].trim_ascii())),
+        None => (line, Args::new(&[])),
+    };
+    if n.len() > NAME_MAX || n.is_empty() {
+        return failed(d.reply, "no such file");
+    }
+    if remote.is_some() && d.caps[0] == NO_CAP {
+        return failed(d.reply, "a program from another instance needs a console");
+    }
+    let Ok(cont) = rt::keep(d.reply) else { return };
+    // SAFETY: only one `#run` at a time (`RUNNING`).
+    unsafe {
+        let name = &mut *core::ptr::addr_of_mut!(NAME);
+        name.0[..n.len()].copy_from_slice(n);
+        name.1 = n.len();
+        *core::ptr::addr_of_mut!(ARGS) = Some(args);
+        *core::ptr::addr_of_mut!(REMOTE) = remote;
+    }
+    let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
+    // A peer's domain capability would mean nothing here.
+    let (given, parent) = (keep(d.caps[0]), if remote.is_some() { NO_CAP } else { keep(d.caps[1]) });
+    *running = true;
+    let (fs, console) = (Fs(crate::boot::disk_fs()), crate::boot::b().console);
+    if crate::boot::exec().spawn(run(fs, cont, given, parent, console)).is_err() {
+        *running = false;
+        failed(cont, "busy");
+        for c in [given, parent] {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
             }
         }
-        _ => {}
     }
 }
 
@@ -135,6 +158,11 @@ async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: Ca
     let (buf, len) = unsafe { &*core::ptr::addr_of!(NAME) };
     let name = &buf[..*len];
     let label = core::str::from_utf8(name).unwrap_or("?");
+    // SAFETY: as above.
+    let remote = unsafe { *core::ptr::addr_of!(REMOTE) };
+    if let Some(i) = remote {
+        println!("root: run {} for {}, a linked instance", label, crate::link::peer_name(i));
+    }
     println!("root: run {}: reading it from {}", label, if name.contains(&b':') { "a linked instance's disk" } else { "disk" });
     let r = async {
         let (from, file, linked) = locate(fs, name).await?;
@@ -144,7 +172,13 @@ async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: Ca
         }
         let size = size?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
-        let (dom, actor) = crate::boot::load_elf(elf, label, parent, 0, 0, None).await.map_err(|_| "could not load it")?;
+        let parent = match remote {
+            // Under the link's guest domain, so that it ends with the link.
+            Some(i) => crate::link::guest(i).await.ok_or("the link is gone")?,
+            None => parent,
+        };
+        let opts = DomainOpts { parent: Some(parent), ..Default::default() };
+        let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
         // A SEND-only console capability of its own (it moves), or the
         // console the caller gave (taken over by the send).
         let console = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
@@ -163,6 +197,7 @@ async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: Ca
         println!("root: run {}: {}", label, why);
         failed(cont, why);
     }
+    // `parent` is the caller's; a link's guest domain stays with the link.
     for c in [given, parent] {
         if c != NO_CAP {
             let _ = rt::drop_cap(c);

@@ -103,9 +103,28 @@ struct Link {
     lost_badge: u64,
     why: [u8; 96],
     why_len: usize,
+    /// Our proxy for the peer's runner (`run`), while the link is up.
+    run: CapSlot,
+    /// The guest domain the peer's programs run under (`run.rs`), made
+    /// at its first `#run`.
+    guest: CapSlot,
 }
 
-const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0 };
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP };
+
+/// Badge of the runner capability root offers each link's peer as `run`
+/// (`RUNNER | generation << 8 | slot`): requests through it are the
+/// peer's, and name the link they came through.
+const RUNNER: u64 = 1 << 63 | 0x72_756e << 16;
+const RUNNER_MASK: u64 = !0xffff;
+
+/// Each slot's generation, bumped when it is reused, so a capability for
+/// a lost link never reaches the link that took its slot.
+static mut GENS: [u8; MAX_LINKS] = [0; MAX_LINKS];
+
+fn runner_badge(i: usize) -> u64 {
+    RUNNER | (unsafe { GENS[i] } as u64) << 8 | i as u64
+}
 
 struct Links {
     table: [Link; MAX_LINKS],
@@ -220,6 +239,10 @@ pub fn deliver(d: &'static Delivery) -> bool {
         }
         return true;
     }
+    if d.badge & RUNNER_MASK == RUNNER {
+        runner(d);
+        return true;
+    }
     if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
@@ -284,6 +307,7 @@ fn slot() -> Option<usize> {
     let t = &mut links().table;
     let i = t.iter().position(|l| l.state == State::Free).or_else(|| t.iter().position(|l| l.state == State::Lost))?;
     t[i] = NO_LINK;
+    unsafe { GENS[i] = GENS[i].wrapping_add(1) };
     t[i].state = State::Connecting;
     Some(i)
 }
@@ -408,7 +432,14 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     let mut label = [0u8; 19];
     if share {
         match share_peer_fs(ctl, peer, &mut label).await {
-            Ok(()) => println!("link: {}'s file system is {} (try ls {}: in the shell)", text(peer), text(&label[..3 + n]), text(peer)),
+            Ok(run) => {
+                println!("link: {}'s file system is {} (try ls {}: in the shell)", text(peer), text(&label[..3 + n]), text(peer));
+                if links().table[i].state == State::Up {
+                    links().table[i].run = run;
+                } else if run != NO_CAP {
+                    let _ = rt::drop_cap(run);
+                }
+            }
             Err(what) => println!("link: no file system from {}: {}", text(peer), what),
         }
     }
@@ -442,6 +473,48 @@ fn end(i: usize) {
     if l.ctl != NO_CAP {
         let _ = rt::drop_cap(core::mem::replace(&mut l.ctl, NO_CAP));
     }
+    for c in [&mut l.run, &mut l.guest] {
+        if *c != NO_CAP {
+            let _ = rt::drop_cap(core::mem::replace(c, NO_CAP));
+        }
+    }
+}
+
+/// A request through the runner capability offered to link `i`'s peer:
+/// `#run` with a command line, the program loaded and started here
+/// (`run.rs`). Anything else, or a request for a link that is gone, is
+/// refused.
+fn runner(d: &Delivery) {
+    let i = (d.badge & 0xff) as usize;
+    let current = i < MAX_LINKS && d.badge == runner_badge(i) && links().table[i].state == State::Up;
+    if !current {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the link is gone");
+    } else if d.tag != tag!("run") {
+        let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("error"), [Error::BadCap.code() as u64]));
+    } else {
+        crate::run::start(d, Some(i));
+    }
+}
+
+/// Link `i`'s peer's name, for messages.
+pub fn peer_name(i: usize) -> &'static str {
+    links().table[i].name()
+}
+
+/// The guest domain that link `i`'s peer's programs are created under,
+/// made at the first `#run`; `None` if the link is gone.
+pub async fn guest(i: usize) -> Option<CapSlot> {
+    if links().table[i].guest != NO_CAP {
+        return Some(links().table[i].guest);
+    }
+    let dom = rt::domain::Spawn(SPAWN).domain(rt::domain::DomainOpts::default()).await.ok()?;
+    if links().table[i].state != State::Up {
+        let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: dom }.encode().message);
+        let _ = rt::drop_cap(dom);
+        return None;
+    }
+    links().table[i].guest = dom;
+    Some(dom)
 }
 
 /// `#linktamper` with a name (a test hook): the link to that instance
@@ -520,15 +593,17 @@ pub fn fs_label<'a>(name: &[u8], out: &'a mut [u8; 19]) -> &'a str {
 
 /// The peer's `fs`, found through its registry, registered with our name
 /// server as `fs@NAME`. The name server keeps a copy; the registry proxy
-/// stays with us for the link's life.
-async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Result<(), &'static str> {
+/// stays with us for the link's life. Also the peer's runner (`run`),
+/// which root keeps for `#runon`, or `NO_CAP` if it offers none.
+async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Result<CapSlot, &'static str> {
     let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
     let fs = rt::nameserver::lookup(registry, tag!("fs"), false).await.map_err(|_| "the peer publishes no fs")?;
     let names = b().names().ok_or("no name server")?;
     let r = rt::nameserver::register(names.register, fs_label(peer, label), fs, NO_CAP).map_err(|_| "could not register it");
     // With GRANT, so copied: ours goes.
     let _ = rt::drop_cap(fs);
-    r.map(|_| ())
+    r?;
+    Ok(rt::nameserver::lookup(registry, tag!("run"), false).await.unwrap_or(NO_CAP))
 }
 
 /// Link `i`'s bridge in a domain of its own, set up: its control
@@ -570,6 +645,12 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     for name in [tag!("lecho"), tag!("fs")] {
         send(Request::Publish { name }.encode().message)?;
     }
+    // The runner, for this link alone. With GRANT, so the bridge can mint
+    // SEND-only copies for the peer; the send copies it, so ours goes.
+    let runner = rt::mint(crate::boot::SELF, runner_badge(i), rights::SEND | rights::GRANT)?;
+    let offered = send(Request::Offer { name: tag!("run"), actor: runner }.encode().message);
+    let _ = rt::drop_cap(runner);
+    offered?;
     // Answered once the bridge has handled all of the above.
     Bridge::stats(ctl).await?;
     Ok(ctl)
@@ -710,6 +791,19 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
         exports = Bridge::stats(registry).await.map(|s| s.exports).unwrap_or(u64::MAX);
     }
     println!("link: after we dropped our proxies the peer holds {} export(s)", exports);
+    // 6b. The peer's runner: a program it does not have is refused, and
+    // `hello` runs there, writing to our console, and answers us.
+    let run = rt::nameserver::lookup(registry, tag!("run"), false).await.map_err(|_| "run not found")?;
+    let missing = call_buf(run, &Message::new(tag!("run")), b"nosuch").await.map_err(|_| "run nosuch failed")?;
+    let refused = missing.tag == tag!("failed");
+    let console = rt::mint(b().console, crate::boot::CLIENT | 22, rights::SEND | rights::GRANT).map_err(|_| "no console to give")?;
+    let mut m = Message::new(tag!("run"));
+    m.caps[0] = console;
+    let ran = call_buf(run, &m, b"hello").await;
+    let _ = rt::drop_cap(console);
+    let ran = matches!(ran.as_ref().map(|d| rt::program::Response::decode(d, &[])), Ok(Ok(rt::program::Response::Exited { code: 0 })));
+    let _ = rt::drop_cap(run);
+    println!("link: the peer's runner refused a program it does not have: {}; ran hello there for us: {}", refused, ran);
     let st = Bridge::stats(ctl).await.map_err(|_| "no stats")?;
     println!("link: our bridge: {} import(s), {} question(s) waiting, {} frames in, {} out, {} refused", st.imports, st.asked, st.frames_in, st.frames_out, st.refused);
 
@@ -738,7 +832,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
         sleep_ms(50).await;
     }
     println!("link: sends to the dead link's proxies fail with Dead: {}", dead);
-    if ok == 100 && hello && exports == 0 && broken && dead && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
+    if ok == 100 && hello && exports == 0 && refused && ran && broken && dead && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
         println!("link: all checks passed");
     }
     Ok(())

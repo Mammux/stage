@@ -9,7 +9,8 @@
 //!   peer names them with. A `Deliver` frame for an export is sent to the
 //!   capability as it was received, badge and all. Export 0 is the
 //!   registry: a name server lookup that answers only for the names the
-//!   creator published (`#publish`), and `#linkstats`.
+//!   creator published (`#publish`) or offered with a capability of its
+//!   own (`#offer`), and `#linkstats`.
 //! - **imports**: the peer's exports, each stood in for by a proxy actor
 //!   (`rt::bridge::Proxy`) in this domain. A proxy forwards every request
 //!   through a capability to the bridge badged with its index, and says
@@ -189,6 +190,8 @@ struct Bridge {
     hello_sent: bool,
     published: [u64; 16],
     n_published: usize,
+    /// Names offered with a capability for this link (`Offer`).
+    offered: [(u64, CapSlot); 4],
     // Receive side (the bytes are in `RXBUF`).
     rx_len: usize,
     wait: Wait,
@@ -275,6 +278,7 @@ static mut B: Bridge = Bridge {
     hello_sent: false,
     published: [0; 16],
     n_published: 0,
+    offered: [(0, NO_CAP); 4],
     rx_len: 0,
     wait: Wait::None,
     held: [NO_CAP; 2],
@@ -347,6 +351,10 @@ fn refill() {
     for _ in s.pool_len + in_flight..POOL {
         let Some(k) = s.taken.iter().position(|t| !t) else { return };
         let Some(slot) = s.spawning.iter().position(|(b, _)| *b == 0) else { return };
+        // A slot whose proxy ended is used again: start it afresh, or the
+        // new proxy would ignore its `Take` and forward through the old
+        // proxy's (dropped) capability.
+        unsafe { *core::ptr::addr_of_mut!(PROXIES[k]) = Proxy::new() };
         let state = unsafe { core::ptr::addr_of_mut!(PROXIES[k]) } as u64;
         let m = SpawnRequest::Actor { entry: proxy_main as *const () as u64, state, bound: 0, domain: s.domain }.encode().message;
         // The domain capability has GRANT, so it is copied, not moved.
@@ -658,6 +666,33 @@ fn registry(question: u32, m: &Msg) -> Done {
         return Done::Next;
     }
     let name = m.data[0];
+    if let Some(&(_, c)) = s.offered.iter().find(|(n, c)| *n == name && *c != NO_CAP) {
+        if question != 0 {
+            // A copy of our own for the peer, under a new export id.
+            let id = rt::mint(c, 0, rights::SEND).and_then(|copy| {
+                let id = (1..MAX_EXPORTS).find(|&i| s.exports[i] == NO_CAP).ok_or(Error::Full);
+                match id {
+                    Ok(id) => {
+                        s.exports[id] = copy;
+                        Ok(id as u32)
+                    }
+                    Err(e) => {
+                        let _ = rt::drop_cap(copy);
+                        Err(e)
+                    }
+                }
+            });
+            match id {
+                Ok(id) => {
+                    let found = names::Response::Found { name, actor: NO_CAP }.encode().message;
+                    let caps = [CapDesc::Export(id), CapDesc::None];
+                    queue(&Frame::Answer { question, msg: Msg { tag: found.tag, data: found.data, caps, payload: &[] } });
+                }
+                Err(e) => answer_error(question, e),
+            }
+        }
+        return Done::Next;
+    }
     if !s.published[..s.n_published].contains(&name) {
         if question != 0 {
             let none = names::Response::None { name }.encode().message;
@@ -1239,6 +1274,16 @@ fn control(d: &Delivery) {
             if s.n_published < s.published.len() {
                 s.published[s.n_published] = name;
                 s.n_published += 1;
+            }
+        }
+        Request::Offer { name, actor } => {
+            let kept = rt::keep(actor).unwrap_or(NO_CAP);
+            match s.offered.iter_mut().find(|(_, c)| *c == NO_CAP) {
+                Some(o) if kept != NO_CAP => *o = (name, kept),
+                _ if kept != NO_CAP => {
+                    let _ = rt::drop_cap(kept);
+                }
+                _ => {}
             }
         }
         Request::Init => {
