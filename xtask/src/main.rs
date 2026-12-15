@@ -385,7 +385,10 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             // Not before the peer's shell is done (the checks wait 15 s
             // for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            if has(&peer_out, "run: the program exited") || since.elapsed() > Duration::from_secs(8) {
+            // The gamma part also printed "run: the program exited", so look
+            // only after beta's own run of alpha:hello began.
+            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).split("root: run alpha:hello: reading").nth(1).is_some_and(|r| r.contains("run: the program exited"));
+            if done || since.elapsed() > Duration::from_secs(8) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
             }
