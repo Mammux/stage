@@ -89,3 +89,9 @@ leaves something out.
   directory can be any of those names. No signing key (CA), no key
   revocation short of a new build, and no rekeying of a long link.
 * At most 8 links per instance, and one listener (port 4433).
+* Running programs across links: a program from a pinned peer is
+  trusted as a local file is (no signed binaries); every pinned peer may
+  run programs here, with the same fixed budgets (10 s of CPU, 4 MiB of
+  pages, 256 KiB of kernel memory) and only a console; one program at a
+  time for each link, and one load at a time in all. A program for a
+  peer may write 16 KiB between flushes; more is lost (and reported).

@@ -50,6 +50,7 @@ build log next to this file if the work had steps worth recording).
 | GUI step 5 | Capability features: revoking a display, restarting the compositor, embedding a plugin | #31 | |
 | Link | The shell uses the linked instance's disk through `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`); root registers the peer's `fs` as `peerfs` (three steps) | #33 | 2026-12-14 |
 | Link | Named, authenticated links: `name=`, many links, `link connect` and `links`, link host keys and `peers`, an X25519 and Ed25519 handshake with ChaCha20-Poly1305 frames (link wire v2), `NAME:` files in the shell (six steps) | #34 | |
+| Link | Running programs across instances: `run beta:hello` reads the program over the link; `beta:run hello` runs it there through a runner each link offers, with a console relay, budgets, and an end with the link (six steps) | | |
 
 ## Decisions worth remembering
 
@@ -83,3 +84,12 @@ build log next to this file if the work had steps worth recording).
   (counted as `refused`); streams take credit from their receiver. The
   design doc's "backpressure end to end, never drops" goal was revised
   to this.
+* **Running programs across links** (2026-12-15, Magnus's choices). A
+  binary from a pinned peer is trusted as a local file is: capabilities,
+  not where a binary came from, bound what a program can do. Any pinned
+  peer may run programs here, with only a console, fixed budgets (10 s
+  of CPU, 4 MiB, 256 KiB of kernel memory) and an end when the link
+  goes. Unlike the design doc's first draft, the peer's runner is not
+  registered as `run@NAME`: root keeps the proxy and the shell asks root
+  (`#runon`), which also lets the console shell's program get a console
+  with GRANT to pass across.
