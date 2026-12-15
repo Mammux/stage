@@ -243,6 +243,10 @@ pub fn deliver(d: &'static Delivery) -> bool {
         runner(d);
         return true;
     }
+    if d.tag == tag!("runon") && d.badge & crate::boot::CLIENT != 0 {
+        run_on(d);
+        return true;
+    }
     if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
@@ -494,6 +498,46 @@ fn runner(d: &Delivery) {
     } else {
         crate::run::start(d, Some(i));
     }
+}
+
+/// `#runon` from a shell: payload `HOST COMMAND`, caps[0] the console to
+/// give the program (a session's `tty`), or none for ours. The command
+/// goes to `HOST`'s runner as `#run`, with the shell's continuation, so
+/// the program's answer reaches the shell from there. Any client that
+/// may `#run` may run on a linked instance.
+fn run_on(d: &Delivery) {
+    // SAFETY: the payload belongs to this delivery.
+    let line = unsafe { d.payload() };
+    let (host, cmd) = match line.iter().position(|&c| c == b' ') {
+        Some(k) => (&line[..k], line[k + 1..].trim_ascii()),
+        None => (line, &[][..]),
+    };
+    let refuse = |why: &[u8]| {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
+    };
+    if cmd.is_empty() {
+        return refuse(b"usage: HOST:run PROGRAM [ARGS]");
+    }
+    let Some(l) = links().table.iter().find(|l| l.state == State::Up && &l.name[..l.name_len] == host) else {
+        return refuse(b"no link to that instance (see links)");
+    };
+    if l.run == NO_CAP {
+        return refuse(b"that instance runs no programs for us");
+    }
+    // A copy of the console with GRANT, so the bridge can export it.
+    let console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).ok() } else { rt::mint(b().console, crate::boot::CLIENT | 23, rights::SEND | rights::GRANT).ok() };
+    let Some(console) = console else { return refuse(b"no console to give it") };
+    let Ok(cont) = rt::keep(d.reply) else {
+        let _ = rt::drop_cap(console);
+        return;
+    };
+    let mut m = Message::new(tag!("run"));
+    m.caps[0] = console;
+    if rt::send_buf(l.run, cont, &m, cmd).is_err() {
+        let _ = rt::send_buf(cont, NO_CAP, &Message::new(tag!("failed")), b"the link is busy or gone");
+    }
+    // With GRANT, so copied: ours goes.
+    let _ = rt::drop_cap(console);
 }
 
 /// Link `i`'s peer's name, for messages.
