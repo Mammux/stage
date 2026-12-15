@@ -108,6 +108,9 @@ pub fn start(d: &Delivery, remote: Option<usize>) {
     if remote.is_some() && d.caps[0] == NO_CAP {
         return failed(d.reply, "a program from another instance needs a console");
     }
+    if remote.is_some_and(crate::relay::busy) {
+        return failed(d.reply, "busy: one program at a time for each linked instance");
+    }
     let Ok(cont) = rt::keep(d.reply) else { return };
     // SAFETY: only one `#run` at a time (`RUNNING`).
     unsafe {
@@ -153,7 +156,8 @@ async fn locate(fs: Fs, name: &[u8]) -> Result<(Fs, &[u8], bool), &'static str> 
 
 /// One `#run`: read `NAME`, load it, start it with the caller's
 /// continuation `cont`.
-async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: CapSlot) {
+async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console: CapSlot) {
+    let mut cont = cont;
     // SAFETY: set by `handle` for this run, which is the only one.
     let (buf, len) = unsafe { &*core::ptr::addr_of!(NAME) };
     let name = &buf[..*len];
@@ -179,12 +183,24 @@ async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: Ca
         };
         let opts = DomainOpts { parent: Some(parent), ..Default::default() };
         let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
+        // SAFETY: set by `handle` for this run, which is the only one.
+        let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.copied().unwrap_or(Args::empty());
+        if let Some(i) = remote {
+            // The relay takes the peer's console, its continuation and the
+            // domain, and starts the program (`relay.rs`).
+            let peer = crate::link::peer_name(i).as_bytes();
+            let r = crate::relay::begin(i, peer, actor, dom, given, cont, crate::boot::b().timebase, args).await;
+            let _ = rt::drop_cap(actor);
+            (given, cont) = (NO_CAP, NO_CAP);
+            if r.is_ok() {
+                println!("root: run {}: {} bytes read, started for {}", label, size, crate::link::peer_name(i));
+            }
+            return r.map_err(|_| "");
+        }
         // A SEND-only console capability of its own (it moves), or the
         // console the caller gave (taken over by the send).
         let console = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
-        // SAFETY: set by `handle` for this run, which is the only one.
-        let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.map_or("", Args::as_str);
-        let start = Program::Start { console, timebase: crate::boot::b().timebase, args: args.as_bytes() }.encode();
+        let start = Program::Start { console, timebase: crate::boot::b().timebase, args: args.as_str().as_bytes() }.encode();
         // The shell's continuation goes to the program.
         let started = rt::send_buf(actor, cont, &start.message, start.payload);
         let _ = rt::drop_cap(actor);
@@ -194,8 +210,11 @@ async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: Ca
         Ok(())
     };
     if let Err(why) = r.await {
-        println!("root: run {}: {}", label, why);
-        failed(cont, why);
+        // An empty reason: the caller has its answer already.
+        if !why.is_empty() {
+            println!("root: run {}: {}", label, why);
+            failed(cont, why);
+        }
     }
     // `parent` is the caller's; a link's guest domain stays with the link.
     for c in [given, parent] {

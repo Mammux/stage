@@ -799,11 +799,14 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let console = rt::mint(b().console, crate::boot::CLIENT | 22, rights::SEND | rights::GRANT).map_err(|_| "no console to give")?;
     let mut m = Message::new(tag!("run"));
     m.caps[0] = console;
-    let ran = call_buf(run, &m, b"hello").await;
+    let exited = |r: &Result<rt::exec::Reply, CallError>| matches!(r.as_ref().map(|d| rt::program::Response::decode(d, &[])), Ok(Ok(rt::program::Response::Exited { code: 0 })));
+    let ran = exited(&call_buf(run, &m, b"hello").await);
+    // Through the console relay (step 3): 2,000 primes, 200 lines, every
+    // one of them shown here (xtask counts them).
+    let ran_primes = exited(&call_buf(run, &m, b"primes 2000").await);
     let _ = rt::drop_cap(console);
-    let ran = matches!(ran.as_ref().map(|d| rt::program::Response::decode(d, &[])), Ok(Ok(rt::program::Response::Exited { code: 0 })));
     let _ = rt::drop_cap(run);
-    println!("link: the peer's runner refused a program it does not have: {}; ran hello there for us: {}", refused, ran);
+    println!("link: the peer's runner refused a program it does not have: {}; ran hello there for us: {}; ran primes 2000: {}", refused, ran, ran_primes);
     let st = Bridge::stats(ctl).await.map_err(|_| "no stats")?;
     println!("link: our bridge: {} import(s), {} question(s) waiting, {} frames in, {} out, {} refused", st.imports, st.asked, st.frames_in, st.frames_out, st.refused);
 
@@ -832,7 +835,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
         sleep_ms(50).await;
     }
     println!("link: sends to the dead link's proxies fail with Dead: {}", dead);
-    if ok == 100 && hello && exports == 0 && refused && ran && broken && dead && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
+    if ok == 100 && hello && exports == 0 && refused && ran && ran_primes && broken && dead && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
         println!("link: all checks passed");
     }
     Ok(())

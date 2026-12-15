@@ -430,6 +430,9 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     // either order.
     let ran = peer_text.split("root: run alpha:hello: reading it from a linked instance's disk").nth(1).unwrap_or("");
     check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: the program exited with code 0"));
+    // The relay reports any output it could not keep; 17389 is the
+    // 2,000th prime, on the last line.
+    check("primes 2000 on beta showed its output on alpha through the console relay, none lost", a_text.contains("17377 17383 17387 17389") && peer_text.contains("relay: alpha's program answered #exited") && !peer_text.contains("output lost"));
     (ok, format!("{a_text}\n----- beta -----\n{peer_text}\n----- gamma -----\n{gamma_text}\n----- the impostor -----\n{impostor_text}\n{report}"))
 }
 
