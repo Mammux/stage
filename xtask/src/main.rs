@@ -379,7 +379,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             // Not before the peer's shell is done (the checks wait 15 s
             // for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            if has(&peer_out, "sum: copied ") || since.elapsed() > Duration::from_secs(8) {
+            if has(&peer_out, "run: the program exited") || since.elapsed() > Duration::from_secs(8) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
             }
@@ -426,13 +426,17 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
     check("cp alpha:readme copied reads back the same", theirs.is_some() && theirs == copied);
     check("write alpha:fromb is refused: the published fs is read-only", peer_text.contains("write alpha:fromb: not permitted"));
+    // Root's log line and the shell's echo of the command can come in
+    // either order.
+    let ran = peer_text.split("root: run alpha:hello: reading it from a linked instance's disk").nth(1).unwrap_or("");
+    check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: the program exited with code 0"));
     (ok, format!("{a_text}\n----- beta -----\n{peer_text}\n----- gamma -----\n{gamma_text}\n----- the impostor -----\n{impostor_text}\n{report}"))
 }
 
 /// What the listening instance's shell (`beta`) types in `demo=link`:
 /// alpha's disk, through `alpha:` names. Root publishes the read-only
 /// `fs`, so the write is refused.
-const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\r";
+const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\rrun alpha:hello\r";
 
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));

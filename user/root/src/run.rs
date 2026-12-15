@@ -5,7 +5,10 @@
 //! The root actor runs one task for it on its executor:
 //!
 //! 1. opens and reads the file through the typed file-system client into
-//!    its load buffer (the block driver answers each read here);
+//!    its load buffer (the block driver answers each read here). A name
+//!    `HOST:FILE` is on the linked instance `HOST`'s disk: root looks up
+//!    `fs@HOST`, the bridge's proxy for that instance's file system
+//!    (`link.rs`), and reads through it instead, over the link;
 //! 2. loads the ELF into a fresh domain like the boot loader does
 //!    ([`crate::boot::load_elf`]);
 //! 3. sends the program `#start` ([`rt::program`]) with the console
@@ -43,6 +46,13 @@ static mut RUNNING: bool = false;
 /// must fit an executor slot).
 static mut ARGS: Option<Args> = None;
 
+/// The longest file name `#run` takes: `HOST:` (up to 16 bytes and the
+/// colon) and the name.
+const NAME_MAX: usize = 40;
+
+/// The file name of the `#run` in progress, and its length.
+static mut NAME: ([u8; NAME_MAX], usize) = ([0; NAME_MAX], 0);
+
 fn failed(k: CapSlot, why: &str) {
     let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
 }
@@ -78,14 +88,20 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
                 Some(i) => (&line[..i], Args::new(line[i + 1..].trim_ascii())),
                 None => (line, Args::new(&[])),
             };
-            let mut name = [0u8; 16];
-            let len = n.len().min(16);
-            name[..len].copy_from_slice(&n[..len]);
+            if n.len() > NAME_MAX {
+                return failed(cont, "name too long");
+            }
+            // SAFETY: only one `#run` at a time (`RUNNING`).
+            unsafe {
+                let name = &mut *core::ptr::addr_of_mut!(NAME);
+                name.0[..n.len()].copy_from_slice(n);
+                name.1 = n.len();
+            }
             let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
             let (given, parent) = (keep(d.caps[0]), keep(d.caps[1]));
             *running = true;
             unsafe { *core::ptr::addr_of_mut!(ARGS) = Some(args) };
-            if crate::boot::exec().spawn(run(Fs(fs), name, len, cont, given, parent, console)).is_err() {
+            if crate::boot::exec().spawn(run(Fs(fs), cont, given, parent, console)).is_err() {
                 *running = false;
                 failed(cont, "busy");
             }
@@ -94,13 +110,39 @@ pub fn handle(d: &Delivery, console: CapSlot, fs: CapSlot) {
     }
 }
 
-/// One `#run`: read `name`, load it, start it with the caller's
+/// The file system `name` is on, and the name without its `HOST:`: ours,
+/// or a linked instance's from the name server (`fs@HOST`), which the
+/// caller drops after use.
+async fn locate(fs: Fs, name: &[u8]) -> Result<(Fs, &[u8], bool), &'static str> {
+    let Some(i) = name.iter().position(|&c| c == b':') else { return Ok((fs, name, false)) };
+    let (host, rest) = (&name[..i], &name[i + 1..]);
+    if host.is_empty() || host.len() > 16 || rest.is_empty() {
+        return Err("not HOST:NAME");
+    }
+    let names = crate::boot::b().names().ok_or("no name server")?;
+    let mut label = [0u8; 19];
+    let label = crate::link::fs_label(host, &mut label);
+    match rt::nameserver::lookup(names.lookup, rt::abi::tag_of(label), false).await {
+        Ok(c) => Ok((Fs(c), rest, true)),
+        Err(_) => Err("no link to that instance"),
+    }
+}
+
+/// One `#run`: read `NAME`, load it, start it with the caller's
 /// continuation `cont`.
-async fn run(fs: Fs, name: [u8; 16], len: usize, cont: CapSlot, given: CapSlot, parent: CapSlot, console: CapSlot) {
-    let label = core::str::from_utf8(&name[..len]).unwrap_or("?");
-    println!("root: run {}: reading it from disk", label);
+async fn run(fs: Fs, cont: CapSlot, given: CapSlot, parent: CapSlot, console: CapSlot) {
+    // SAFETY: set by `handle` for this run, which is the only one.
+    let (buf, len) = unsafe { &*core::ptr::addr_of!(NAME) };
+    let name = &buf[..*len];
+    let label = core::str::from_utf8(name).unwrap_or("?");
+    println!("root: run {}: reading it from {}", label, if name.contains(&b':') { "a linked instance's disk" } else { "disk" });
     let r = async {
-        let size = read(fs, &name[..len]).await?;
+        let (from, file, linked) = locate(fs, name).await?;
+        let size = read(from, file).await;
+        if linked {
+            let _ = rt::drop_cap(from.0);
+        }
+        let size = size?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
         let (dom, actor) = crate::boot::load_elf(elf, label, parent, 0, 0, None).await.map_err(|_| "could not load it")?;
         // A SEND-only console capability of its own (it moves), or the
@@ -114,7 +156,7 @@ async fn run(fs: Fs, name: [u8; 16], len: usize, cont: CapSlot, given: CapSlot, 
         let _ = rt::drop_cap(actor);
         let _ = rt::drop_cap(dom);
         started.map_err(|_| "start")?;
-        println!("root: run {}: {} bytes from disk, started", label, size);
+        println!("root: run {}: {} bytes read, started", label, size);
         Ok(())
     };
     if let Err(why) = r.await {
@@ -151,7 +193,7 @@ async fn read(fs: Fs, name: &[u8]) -> Result<u64, &'static str> {
             Ok(n) if n > 0 => off += n,
             // The file system or the block driver died with our request
             // (direction 11: its supervisor restarts it; try again).
-            Err(FsError::Broken(_)) => return Err("a service died with the request"),
+            Err(FsError::Broken(_)) => return Err("a service died with the request (or the link was lost)"),
             _ => return Err("disk read failed"),
         }
     }
