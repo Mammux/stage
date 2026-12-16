@@ -374,17 +374,21 @@ pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
 #[allow(dead_code)]
 mod font;
 
-/// Text drawn in `fg` in a grid of 8 × 16 cells from `x, y`, one line per
-/// row with trailing spaces cut; `?` for a cell that is no glyph (such as
-/// the cursor).
+/// The guest's text cell, in pixels.
+pub const CW: usize = font::W;
+pub const CH: usize = font::H;
+
+/// Text drawn in `fg` in a grid of `CW` × `CH` cells from `x, y`, one
+/// line per row with trailing spaces cut; `?` for a cell that is no glyph
+/// (such as the cursor).
 pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: u32) -> String {
     let mut s = String::new();
     for r in 0..rows {
         let mut line = String::new();
         for c in 0..cols {
-            let (cx, cy) = (x + 8 * c, y + 16 * r);
+            let (cx, cy) = (x + CW * c, y + CH * r);
             let lit = |col: usize, row: usize| cx + col < img.width && cy + row < img.height && img.at(cx + col, cy + row) == fg;
-            let ch = font::GLYPHS.iter().position(|g| (0..16).all(|row| (0..8).all(|col| lit(col, row) == (g[row / 2] >> col & 1 != 0))));
+            let ch = font::GLYPHS.iter().position(|g| (0..CH).all(|row| (0..CW).all(|col| lit(col, row) == (g[row] >> col & 1 != 0))));
             line.push(ch.map_or('?', |i| (0x20 + i as u8) as char));
         }
         s.push_str(line.trim_end());

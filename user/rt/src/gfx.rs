@@ -212,9 +212,9 @@ impl Canvas {
     }
 }
 
-/// Text cells are 8 pixels wide and 16 high ([`crate::font`]).
-pub const CHAR_W: i32 = 8;
-pub const CHAR_H: i32 = 16;
+/// Text cells are 6 pixels wide and 13 high ([`crate::font`]).
+pub const CHAR_W: i32 = crate::font::W as i32;
+pub const CHAR_H: i32 = crate::font::H as i32;
 
 impl Canvas {
     /// Character `ch` with its cell's top left at `x, y`, in `fg` over
@@ -228,14 +228,12 @@ impl Canvas {
         let ch = if (0x20..0x7f).contains(&ch) { ch } else { b'?' };
         let g = &crate::font::GLYPHS[(ch - 0x20) as usize];
         for (r, bits) in g.iter().enumerate() {
-            for dy in 0..2 {
-                let py = y + 2 * r as i32 + dy;
-                for col in 0..8 {
-                    if bits >> col & 1 != 0 {
-                        self.put(x + col, py, fg);
-                    } else if let Some(b) = bg {
-                        self.put(x + col, py, b);
-                    }
+            let py = y + r as i32;
+            for col in 0..CHAR_W {
+                if bits >> col & 1 != 0 {
+                    self.put(x + col, py, fg);
+                } else if let Some(b) = bg {
+                    self.put(x + col, py, b);
                 }
             }
         }
