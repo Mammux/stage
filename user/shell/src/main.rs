@@ -1122,15 +1122,26 @@ fn input(b: u8) {
             s.len = 0;
             let mut copy = [0u8; 128];
             copy[..n].copy_from_slice(&s.line[..n]);
-            run(core::str::from_utf8(&copy[..n]).unwrap_or(""));
+            // A line cut off mid-character runs up to it.
+            let line = match core::str::from_utf8(&copy[..n]) {
+                Ok(l) => l,
+                Err(e) => core::str::from_utf8(&copy[..e.valid_up_to()]).unwrap_or(""),
+            };
+            run(line);
         }
         0x7f | 0x08 => {
             if s.len > 0 {
+                // A whole character: UTF-8 continuation bytes too.
                 s.len -= 1;
+                while s.len > 0 && s.line[s.len] & 0xc0 == 0x80 {
+                    s.len -= 1;
+                }
                 write(b"\x08 \x08");
             }
         }
-        b if (0x20..0x7f).contains(&b) && s.len < s.line.len() => {
+        // Printable ASCII and UTF-8 bytes (the terminal window sends
+        // characters beyond ASCII so).
+        b if (b >= 0x20 && b != 0x7f) && s.len < s.line.len() => {
             s.line[s.len] = b;
             s.len += 1;
             write(&[b]);

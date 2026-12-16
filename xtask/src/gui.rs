@@ -369,6 +369,12 @@ pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     r.finish()
 }
 
+/// The guest's UTF-8 helpers, here for their tests.
+#[cfg(test)]
+#[path = "../../user/rt/src/utf8.rs"]
+#[allow(dead_code)]
+mod utf8;
+
 /// The guest's font (`user/rt/src/font.rs`), to read text off the screen.
 #[path = "../../user/rt/src/font.rs"]
 #[allow(dead_code)]
@@ -388,7 +394,8 @@ const TERM_SPOT: (usize, usize) = (64 + 80 * CW - 40, 64 + 24 * CH - 24);
 
 /// Text drawn in `fg` in a grid of `CW` × `CH` cells from `x, y`, one
 /// line per row with trailing spaces cut; `?` for a cell that is no glyph
-/// (such as the cursor).
+/// (such as the cursor). Glyphs that look alike (a no-break space and a
+/// space) read as the first in the font.
 pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: u32) -> String {
     let mut s = String::new();
     for r in 0..rows {
@@ -396,8 +403,12 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
         for c in 0..cols {
             let (cx, cy) = (x + CW * c, y + CH * r);
             let lit = |col: usize, row: usize| cx + col < img.width && cy + row < img.height && img.at(cx + col, cy + row) == fg;
-            let ch = font::GLYPHS.iter().position(|g| (0..CH).all(|row| (0..CW).all(|col| lit(col, row) == (g[row] >> col & 1 != 0))));
-            line.push(ch.map_or('?', |i| (0x20 + i as u8) as char));
+            let fits = |g: &[u8; CH]| (0..CH).all(|row| (0..CW).all(|col| lit(col, row) == (g[row] >> col & 1 != 0)));
+            let ch = match font::GLYPHS.iter().position(fits) {
+                Some(i) => (0x20 + i as u8) as char,
+                None => font::MORE.iter().position(fits).and_then(|i| char::from_u32(font::CODES[i] as u32)).unwrap_or('?'),
+            };
+            line.push(ch);
         }
         s.push_str(line.trim_end());
         s.push('\n');

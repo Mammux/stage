@@ -427,13 +427,15 @@ impl Comp {
             v.fill(Rect::new(o.x, o.bottom() - BORDER, o.w, BORDER), frame);
             let (tx, ty) = (o.x + BORDER + 4, o.y + BORDER + (TITLE_H - CHAR_H) / 2);
             let label = &self.labels[w.label][..self.label_len[w.label]];
+            // In cells: titles are UTF-8, a character a cell.
             let room = ((o.w - 2 * BORDER - 28) / CHAR_W).max(0) as usize;
-            let label = &label[..label.len().min(room)];
+            let label = rt::utf8::prefix(label, room);
+            let cells = rt::utf8::count(label);
             v.text(tx, ty, label, LABEL_TEXT, None);
-            let left = room.saturating_sub(label.len() + 1);
+            let left = room.saturating_sub(cells + 1);
             if w.title_len > 0 && left > 0 {
-                let t = &w.title[..w.title_len.min(left)];
-                v.text(tx + (label.len() as i32 + 1) * CHAR_W, ty, t, TITLE_TEXT, None);
+                let t = rt::utf8::prefix(&w.title[..w.title_len], left);
+                v.text(tx + (cells as i32 + 1) * CHAR_W, ty, t, TITLE_TEXT, None);
             }
             let cb = w.close_box().offset(-ox, -oy);
             v.fill(cb, CLOSE_BOX);
@@ -868,8 +870,9 @@ fn core(_state: usize, d: &'static Delivery) {
             let i = d.data[0] as usize;
             if i < MAX_LABELS {
                 let p = unsafe { d.payload() };
-                let n = p.len().min(LABEL_MAX);
-                c.labels[i][..n].copy_from_slice(&p[..n]);
+                let p = rt::utf8::floor(p, LABEL_MAX);
+                let n = p.len();
+                c.labels[i][..n].copy_from_slice(p);
                 c.label_len[i] = n;
             }
             return;
@@ -985,8 +988,9 @@ fn window(i: usize, mine: bool, d: &'static Delivery) {
             let _ = rt::respond(r.reply, Response::Ok);
         }
         Request::Title { text } => {
-            let n = text.len().min(TITLE_MAX);
-            c.wins[i].title[..n].copy_from_slice(&text[..n]);
+            let text = rt::utf8::floor(text, TITLE_MAX);
+            let n = text.len();
+            c.wins[i].title[..n].copy_from_slice(text);
             c.wins[i].title_len = n;
             let o = w.outer();
             c.damage(Rect::new(o.x, o.y, o.w, TITLE_H + BORDER));

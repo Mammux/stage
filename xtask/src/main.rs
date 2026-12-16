@@ -14,12 +14,14 @@
 //! * `run --raw` puts the network card on a Unix socket instead of slirp,
 //!   and `rawload [--conns N] [--requests M] ...` speaks Ethernet frames to
 //!   it (`raw.rs`).
+//! * `font BDF` writes `user/rt/src/font.rs` from Cozette's BDF file (`font.rs`).
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod font;
 mod gui;
 mod load;
 mod raw;
@@ -1458,6 +1460,7 @@ fn main() {
     let cmd = argv.next().unwrap_or_else(|| "help".into());
     load::raise_fd_limit();
     match cmd.as_str() {
+        "font" => exit(font::main(argv)),
         "load" => exit(load::main(argv)),
         "rawload" => exit(raw::main(argv)),
         "run" => {

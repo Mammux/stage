@@ -13,13 +13,14 @@
 //! ends with the terminal.
 //!
 //! What the shell and the programs it runs `#write` goes into a grid of
-//! cells: printable ASCII, carriage return, newline (also returning to
-//! the first column, as a serial console would), backspace and tab;
-//! escape sequences are skipped. The grid scrolls at the bottom. Keys are
-//! turned into characters (`rt::display::ascii`) and sent to the shell as
-//! `#bytes`. The close box types `exit` into the shell; when the shell
-//! reports `#done`, the terminal shows `[shell exited]` and stops sending,
-//! and the close box then closes the window and ends the program.
+//! cells, a character a cell: UTF-8 text (a malformed sequence shows as
+//! U+FFFD), carriage return, newline (also returning to the first column,
+//! as a serial console would), backspace and tab; escape sequences are
+//! skipped. The grid scrolls at the bottom. Keys are turned into
+//! characters (`rt::display::ascii`) and sent to the shell as `#bytes`.
+//! The close box types `exit` into the shell; when the shell reports
+//! `#done`, the terminal shows `[shell exited]` and stops sending, and the
+//! close box then closes the window and ends the program.
 //!
 //! The surface has two frames. Each remembers which rows changed since it
 //! was last drawn, so a frame redraws only those rows before it is
@@ -35,7 +36,7 @@
 
 use core::fmt::Write as _;
 
-use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::display::{ascii, events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, SHIFT};
 use rt::exec::{call, Executor};
 use rt::gfx::{rgb, Draw, Rect, CHAR_H, CHAR_W};
@@ -69,13 +70,17 @@ struct Term {
     /// A list window, where the display is on another instance.
     list: Option<ListWindow>,
     window: Option<Window>,
-    grid: [[u8; COLS]; ROWS],
+    /// A character a cell.
+    grid: [[char; COLS]; ROWS],
     /// The grid in use: at most `COLS` × `ROWS`, fewer on a small screen.
     cols: usize,
     rows: usize,
     row: usize,
     col: usize,
     escape: Escape,
+    /// A UTF-8 sequence begun in one write and not yet ended.
+    partial: [u8; 4],
+    partial_len: usize,
     /// Rows each frame must redraw before it is presented.
     stale: [u32; 2],
     shown: u32,
@@ -97,12 +102,14 @@ static mut T: Term = Term {
     surface: None,
     list: None,
     window: None,
-    grid: [[b' '; COLS]; ROWS],
+    grid: [[' '; COLS]; ROWS],
     cols: COLS,
     rows: ROWS,
     row: 0,
     col: 0,
     escape: Escape::None,
+    partial: [0; 4],
+    partial_len: 0,
     stale: [ALL, ALL],
     shown: 0,
     dirty: false,
@@ -154,11 +161,11 @@ impl Term {
             return;
         }
         self.grid.copy_within(1..self.rows, 0);
-        self.grid[self.rows - 1] = [b' '; COLS];
+        self.grid[self.rows - 1] = [' '; COLS];
         self.stale = [ALL, ALL];
     }
 
-    fn put(&mut self, ch: u8) {
+    fn put(&mut self, ch: char) {
         if self.col >= self.cols {
             self.newline();
         }
@@ -167,9 +174,35 @@ impl Term {
         self.touch(self.row);
     }
 
+    /// A byte of a UTF-8 sequence: a cell once the sequence is whole.
+    fn utf8(&mut self, b: u8) {
+        if self.partial_len > 0 && b & 0xc0 != 0x80 {
+            self.partial_len = 0;
+            self.put(char::REPLACEMENT_CHARACTER);
+        }
+        self.partial[self.partial_len] = b;
+        self.partial_len += 1;
+        let want = match self.partial[0] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 1,
+        };
+        if self.partial_len >= want {
+            let (c, _) = rt::utf8::first(&self.partial[..self.partial_len]).unwrap_or((char::REPLACEMENT_CHARACTER, 1));
+            self.partial_len = 0;
+            self.put(c);
+        }
+    }
+
     /// Text from the shell or a program it runs.
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
+            if b < 0x80 && self.partial_len > 0 {
+                // A sequence cut short by an ASCII byte.
+                self.partial_len = 0;
+                self.put(char::REPLACEMENT_CHARACTER);
+            }
             match (self.escape, b) {
                 (Escape::None, 0x1b) => self.escape = Escape::Started,
                 (Escape::Started, b'[') => self.escape = Escape::Sequence,
@@ -189,10 +222,11 @@ impl Term {
                 (Escape::None, b'\t') => {
                     let to = ((self.col / 8 + 1) * 8).min(self.cols);
                     while self.col < to {
-                        self.put(b' ');
+                        self.put(' ');
                     }
                 }
-                (Escape::None, 0x20..=0x7e) => self.put(b),
+                (Escape::None, 0x20..=0x7e) => self.put(b as char),
+                (Escape::None, 0x80..=0xff) => self.utf8(b),
                 _ => {}
             }
         }
@@ -223,9 +257,11 @@ fn draw_on<D: Draw>(c: &mut D, k: u32) -> Rect {
         if stale != ALL {
             d = d.union(&c.fill(row_rect(r), BACKGROUND));
         }
-        let len = t.grid[r][..t.cols].iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        let len = t.grid[r][..t.cols].iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
         if len > 0 {
-            c.text(PAD, y, &t.grid[r][..len], FOREGROUND, None);
+            let mut line = [0u8; COLS * 4];
+            let n = encode(&t.grid[r][..len], &mut line);
+            c.text(PAD, y, &line[..n], FOREGROUND, None);
         }
         if r == t.row && !t.exited {
             // The cursor: a block, outlined when the window has no focus.
@@ -436,18 +472,33 @@ fn event(e: Event) {
     }
 }
 
-/// `#screen`: the grid as text, one line per row, trailing spaces cut.
+/// `chars` in UTF-8 in `out`; the length.
+fn encode(chars: &[char], out: &mut [u8]) -> usize {
+    let mut n = 0;
+    for ch in chars {
+        n += ch.encode_utf8(&mut out[n..]).len();
+    }
+    n
+}
+
+/// `#screen`: the grid as UTF-8 text, one line per row, trailing spaces
+/// cut; at most a payload's worth, whole rows.
 fn screen(d: &Delivery) {
     let t = t();
-    let mut out = [0u8; ROWS * (COLS + 1)];
+    static mut OUT: [u8; PAYLOAD_MAX] = [0; PAYLOAD_MAX];
+    let out = unsafe { &mut *core::ptr::addr_of_mut!(OUT) };
     let mut n = 0;
     for row in &t.grid[..t.rows] {
         let row = &row[..t.cols];
-        let len = row.iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
-        out[n..n + len].copy_from_slice(&row[..len]);
-        n += len;
-        out[n] = b'\n';
-        n += 1;
+        let len = row.iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
+        let mut line = [0u8; COLS * 4 + 1];
+        let m = encode(&row[..len], &mut line);
+        line[m] = b'\n';
+        if n + m + 1 > out.len() {
+            break;
+        }
+        out[n..n + m + 1].copy_from_slice(&line[..m + 1]);
+        n += m + 1;
     }
     let _ = rt::send_buf(d.reply, NO_CAP, &Message::with(tag!("screen"), [t.exited as u64]), &out[..n]);
 }

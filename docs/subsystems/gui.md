@@ -142,20 +142,22 @@ terminal's capability as the shell's `console`, `tty` and `report`
 (`sessions::profile_shell`) and answers `#shell` with the shell.
 
 * **Output.** `#write` text from the shell, and from programs it runs
-  (they get the `tty`), goes into the grid: printable ASCII, carriage
-  return, newline (which also returns to the first column), backspace
-  and tab; escape sequences are skipped. The grid scrolls at the bottom.
+  (they get the `tty`), goes into the grid, a character a cell: UTF-8
+  text (a malformed sequence shows as U+FFFD, a character the font
+  lacks as `?`), carriage return, newline (which also returns to the
+  first column), backspace and tab; escape sequences are skipped. The grid scrolls at the bottom.
   `#flush` is answered at once.
 * **Drawing.** The surface has two frames, and each keeps a mask of the
   rows changed since it was last drawn, so a present redraws only those
   rows (all of them after a scroll). The cursor is a block, outlined
   while the window has no focus.
 * **Input.** Keys become characters (`rt::display::ascii`), sent to the
-  shell as `#bytes`. The close box types `exit`; when the shell reports
+  shell as `#bytes`. The shell's line editor keeps UTF-8 and deletes a
+  whole character on Backspace. The close box types `exit`; when the shell reports
   `#done`, the terminal shows `[shell exited]`, and the close box then
   closes the window and the program exits with code 0.
-* **`#screen`** (unbadged, from its starter) answers the grid as text,
-  one line per row, with `data[0]` set once the shell has exited.
+* **`#screen`** (unbadged, from its starter) answers the grid as UTF-8
+  text, one line per row (as many whole rows as fit a payload), with `data[0]` set once the shell has exited.
 
 `cargo xtask run --gui` opens one terminal at boot.
 
@@ -360,8 +362,15 @@ capabilities work through bridge proxies like any other.
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
 (`0x00RRGGBB`). It fills, outlines and shades rectangles, draws lines,
 blits from another canvas, makes sub-canvases (`view`) and draws text
-in 6 × 13 cells (`CHAR_W`, `CHAR_H`) from the ASCII glyphs of Cozette,
-an MIT-licensed bitmap font (`rt::font`, which carries its licence).
+in 6 × 13 cells (`CHAR_W`, `CHAR_H`) from Cozette, an MIT-licensed
+bitmap font (`rt::font`, which carries its licence): ASCII and 423 more
+glyphs (Latin-1, Greek, Cyrillic, typographic punctuation, €, arrows,
+box drawing, blocks, check marks), found by binary search. Text is
+UTF-8, a character a cell (`rt::utf8`); draw lists split long text
+between characters, and window titles and labels are cut on a
+character boundary. `cargo xtask font cozette.bdf` regenerates
+`rt::font` from Cozette's BDF file (`xtask/src/font.rs` lists the code
+points it takes).
 Every call clips and returns the rectangle it changed, which is what a
 client flushes or presents.
 

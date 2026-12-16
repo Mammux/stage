@@ -121,7 +121,7 @@ impl Window {
 
     pub async fn title(&self, text: &str) -> Result<(), Error> {
         let b = text.as_bytes();
-        self.call(Request::Title { text: &b[..b.len().min(TITLE_MAX)] }).await
+        self.call(Request::Title { text: crate::utf8::floor(b, TITLE_MAX) }).await
     }
 
     /// Return credit for `n` events (one-way).
@@ -458,10 +458,16 @@ impl Draw for Pen {
         self.draw(Cmd::Line { x0, y0, x1, y1, colour: c })
     }
     fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect {
-        let mut d = Rect::EMPTY;
-        for (k, part) in s.chunks(TEXT_MAX).enumerate() {
-            let px = x + (k * TEXT_MAX) as i32 * crate::gfx::CHAR_W;
+        // Commands of at most `TEXT_MAX` bytes, split between characters.
+        let (mut d, mut rest, mut px) = (Rect::EMPTY, s, x);
+        while !rest.is_empty() {
+            let part = match crate::utf8::floor(rest, TEXT_MAX) {
+                [] => &rest[..1],
+                p => p,
+            };
             d = d.union(&self.draw(Cmd::Text { x: px, y, fg, bg, text: part }));
+            px += crate::utf8::count(part) as i32 * crate::gfx::CHAR_W;
+            rest = &rest[part.len()..];
         }
         d
     }

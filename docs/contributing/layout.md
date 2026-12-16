@@ -49,7 +49,8 @@ kernel/       the S-mode kernel binary
   src/uart.rs     the kernel console actor for the NS16550A
   src/demos.rs    the kernel side of every demo= and the RESULT lines tests check
 xtask/        host helper: build, run QEMU, tests, GDB, trace graphs (trace.rs),
-              load generators (load.rs, raw.rs)
+              load generators (load.rs, raw.rs), font.rs (writes rt's font.rs
+              from Cozette's BDF file)
 www/          files the web server serves (copied onto the disk)
 ```
 
@@ -59,7 +60,8 @@ www/          files the web server serves (copied onto the disk)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
               nameserver.rs, proxy.rs, gfx.rs (drawing, antialiased discs and
-              capsules) and font.rs, calendar.rs (dates from Unix time), and the
+              capsules) and font.rs (generated), utf8.rs, calendar.rs (dates
+              from Unix time), and the
               typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the

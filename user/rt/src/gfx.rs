@@ -218,15 +218,14 @@ pub const CHAR_H: i32 = crate::font::H as i32;
 
 impl Canvas {
     /// Character `ch` with its cell's top left at `x, y`, in `fg` over
-    /// `bg` (`None` leaves the background). Bytes outside printable ASCII
+    /// `bg` (`None` leaves the background). Characters the font lacks
     /// show as `?`.
-    pub fn glyph(&mut self, x: i32, y: i32, ch: u8, fg: u32, bg: Option<u32>) -> Rect {
+    pub fn glyph(&mut self, x: i32, y: i32, ch: char, fg: u32, bg: Option<u32>) -> Rect {
         let cell = Rect::new(x, y, CHAR_W, CHAR_H);
         if cell.intersect(&self.bounds()).is_empty() {
             return Rect::EMPTY;
         }
-        let ch = if (0x20..0x7f).contains(&ch) { ch } else { b'?' };
-        let g = &crate::font::GLYPHS[(ch - 0x20) as usize];
+        let g = crate::font::glyph(ch).unwrap_or(&crate::font::GLYPHS[(b'?' - 0x20) as usize]);
         for (r, bits) in g.iter().enumerate() {
             let py = y + r as i32;
             for col in 0..CHAR_W {
@@ -240,10 +239,10 @@ impl Canvas {
         cell.intersect(&self.bounds())
     }
 
-    /// A line of text from `x, y`; the damage.
+    /// A line of UTF-8 text from `x, y`, a character a cell; the damage.
     pub fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect {
         let mut d = Rect::EMPTY;
-        for (i, &ch) in s.iter().enumerate() {
+        for (i, ch) in crate::utf8::chars(s).enumerate() {
             d = d.union(&self.glyph(x + i as i32 * CHAR_W, y, ch, fg, bg));
         }
         d
@@ -425,7 +424,7 @@ pub fn cmd_damage(area: Rect, layer: Rect, cmd: &Cmd) -> Rect {
         Cmd::Target { .. } => Rect::EMPTY,
         Cmd::Fill { x, y, w, h, .. } | Cmd::Shade { x, y, w, h, .. } | Cmd::Frame { x, y, w, h, .. } => Rect::new(x, y, w, h),
         Cmd::Line { x0, y0, x1, y1, .. } => line_box(x0, y0, x1, y1),
-        Cmd::Text { x, y, text, .. } => Rect::new(x, y, text.len() as i32 * CHAR_W, CHAR_H),
+        Cmd::Text { x, y, text, .. } => Rect::new(x, y, crate::utf8::count(text) as i32 * CHAR_W, CHAR_H),
         Cmd::Disc { cx, cy, r, .. } => disc_box(cx, cy, r),
         Cmd::Capsule { x0, y0, x1, y1, width, .. } => capsule_box(x0, y0, x1, y1, width),
         Cmd::Blit { x, y, w, h, to_x, to_y, .. } => return blit_rects(layer, area, Rect::new(x, y, w, h), to_x, to_y).map_or(Rect::EMPTY, |r| r.0),

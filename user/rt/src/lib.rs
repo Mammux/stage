@@ -28,6 +28,7 @@ pub mod program;
 pub mod proxy;
 pub mod supervisor;
 pub mod trace;
+pub mod utf8;
 
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;
