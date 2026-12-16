@@ -215,9 +215,12 @@ struct Label {
     name: [u8; NAME_MAX],
     len: usize,
     revoke: CapSlot,
+    /// The caretaker's forward capability with GRANT, to mint each
+    /// holder of the label its own SEND-only copy.
+    forward: CapSlot,
 }
 
-static mut LABEL_TAB: [Label; MAX_LABELS] = [Label { name: [0; NAME_MAX], len: 0, revoke: NO_CAP }; MAX_LABELS];
+static mut LABEL_TAB: [Label; MAX_LABELS] = [Label { name: [0; NAME_MAX], len: 0, revoke: NO_CAP, forward: NO_CAP }; MAX_LABELS];
 static mut DISPLAY_CARE: [Caretaker; MAX_LABELS] = [const { Caretaker::new() }; MAX_LABELS];
 rt::caretaker_entry!(display_caretaker_main);
 
@@ -239,13 +242,14 @@ pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
         return Err(Error::Dead);
     }
     // A label of that name that is not revoked serves again (each run of
-    // the same program): another forward capability to its caretaker,
-    // minted from the revoke capability, which has GRANT.
+    // the same program): another SEND-only forward capability to its
+    // caretaker, minted from the one the root actor keeps with GRANT (the
+    // revoke capability is badged, and a badge cannot be changed).
     let n = name.len().min(NAME_MAX);
     for id in 1..=unsafe { LABELS } as usize {
         let l = labels()[id];
         if l.len == n && l.name[..n] == name.as_bytes()[..n] && l.revoke != NO_CAP {
-            return Ok((rt::mint(l.revoke, rt::caretaker::FORWARD, rights::SEND)?, id as u64));
+            return Ok((rt::mint(l.forward, 0, rights::SEND)?, id as u64));
         }
     }
     let id = unsafe {
@@ -261,9 +265,10 @@ pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
     rt::send_buf(comp, NO_CAP, &Message::with(tag!("label"), [id]), name.as_bytes())?;
     let target = rt::mint(comp, 1 << 63 | id, rights::SEND)?;
     let state = unsafe { core::ptr::addr_of_mut!(DISPLAY_CARE[id as usize]) };
-    let r = rt::caretaker::caretaker(SPAWN, ROOT_DOMAIN, display_caretaker_main as *const () as u64, state, target).await?;
-    labels()[id as usize].revoke = r.revoke;
-    Ok((r.forward, id))
+    let r = rt::caretaker::caretaker_giving(SPAWN, ROOT_DOMAIN, display_caretaker_main as *const () as u64, state, target, rights::SEND | rights::GRANT).await?;
+    let l = &mut labels()[id as usize];
+    (l.revoke, l.forward) = (r.revoke, r.forward);
+    Ok((rt::mint(r.forward, 0, rights::SEND)?, id))
 }
 
 /// Take label `id`'s display away (step 5): revoke the caretaker in
@@ -275,6 +280,10 @@ pub async fn revoke_display(id: u64) -> Result<(), Error> {
     let revoke = core::mem::replace(&mut l.revoke, NO_CAP);
     if revoke == NO_CAP {
         return Err(Error::Dead);
+    }
+    let forward = core::mem::replace(&mut l.forward, NO_CAP);
+    if forward != NO_CAP {
+        let _ = rt::drop_cap(forward);
     }
     let r = rt::exec::ask(revoke, &rt::protocols::caretaker::Request::Revoke.encode().message)?.await;
     let _ = rt::drop_cap(revoke);
@@ -748,23 +757,26 @@ async fn clock_test() -> Result<(), &'static str> {
     println!("clock: ready, terminal at {},{}", t.x, t.y);
     let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
     let mut c = Checks::new("clock");
-    let mut n = 0;
-    for _ in 0..600 {
-        n = windows().await;
-        if n == 2 {
-            break;
+    // The host runs the clock and closes it, twice.
+    for round in ["", " again"] {
+        let mut n = 0;
+        for _ in 0..600 {
+            n = windows().await;
+            if n == 2 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
         }
-        crate::sessions::sleep_ms(100).await;
-    }
-    c.check(n == 2, "run clock & in the terminal opens a second window");
-    for _ in 0..600 {
-        n = windows().await;
-        if n == 1 {
-            break;
+        c.check(n == 2, if round.is_empty() { "run clock & in the terminal opens a second window" } else { "run clock & again opens it again" });
+        for _ in 0..600 {
+            n = windows().await;
+            if n == 1 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
         }
-        crate::sessions::sleep_ms(100).await;
+        c.check(n == 1, if round.is_empty() { "its close box closes it (the app exits)" } else { "and closes it again" });
     }
-    c.check(n == 1, "its close box closes it (the app exits)");
     // A static buffer keeps the task small enough for root's executor.
     static mut TEXT: [u8; 2048] = [0; 2048];
     let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
@@ -783,6 +795,8 @@ async fn clock_test() -> Result<(), &'static str> {
         return c.finish();
     }
     println!("clock: all {} checks passed", c.ok);
+    // Leave the host time for its last screendump before the boot ends.
+    crate::sessions::sleep_ms(2000).await;
     // The console shell has no display: the clock says so and exits 1.
     let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run clock\rexit\r");
     Ok(())
