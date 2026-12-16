@@ -51,7 +51,7 @@
 use rt::abi::{boot, rights, tag, CapSlot, Error, Message, NO_CAP};
 use rt::display::{theme, BORDER, TITLE_H};
 use rt::domain::{Memory, Spawn};
-use rt::gfx::{rgb, Canvas, Rect};
+use rt::gfx::{rgb, Canvas, Rect, CHAR_H, CHAR_W};
 use rt::gpu::{Gpu, Mode};
 use rt::println;
 
@@ -613,8 +613,8 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     // make the mode smaller than asked for (640 x 480 with GTK).
     let mode = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
     let _ = rt::drop_cap(mode.framebuffer);
-    let cols = (mode.width as i32 - 2 * BORDER - 24) / 8;
-    let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / 16;
+    let cols = (mode.width as i32 - 2 * BORDER - 24) / CHAR_W;
+    let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / CHAR_H;
     let (dom, term) = crate::run::load_file(b"term").await?;
     let set = setup_app(term, dom, "terminal").await;
     let _ = rt::drop_cap(dom);
@@ -782,9 +782,14 @@ async fn winrevoke_test() -> Result<(), &'static str> {
 /// Pixels of colour `c` on the screen, sampled every fourth pixel both
 /// ways.
 fn sampled(fb: &Canvas, c: u32) -> usize {
+    sampled_every(fb, c, 4)
+}
+
+/// The same, every `step`th pixel: 2 for thin strokes such as text.
+fn sampled_every(fb: &Canvas, c: u32, step: usize) -> usize {
     let mut n = 0;
-    for y in (0..fb.height).step_by(4) {
-        for x in (0..fb.width).step_by(4) {
+    for y in (0..fb.height).step_by(step) {
+        for x in (0..fb.width).step_by(step) {
             n += (fb.get(x, y) == c) as usize;
         }
     }
@@ -827,7 +832,7 @@ async fn winrestart_test() -> Result<(), &'static str> {
     c.check(open == 2, "both apps open their windows again on the new compositor");
     c.check(inputs == b().inputs, "the input drivers are wired to the new compositor");
     c.check(until(3000, || shown(&fb)).await, "both windows are back on screen, drawn from the apps' own surfaces");
-    c.check(sampled(&fb, theme::LABEL_TEXT) > 10, "their title bars show the labels the root actor registered again");
+    c.check(sampled_every(&fb, theme::LABEL_TEXT, 2) > 10, "their title bars show the labels the root actor registered again");
     // The revoke capability still works on the new compositor.
     c.check(revoke_display(bb.label).await.is_ok(), "app B's display can still be revoked");
     let one = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0);

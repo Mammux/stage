@@ -392,17 +392,29 @@ pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
 #[allow(dead_code)]
 mod font;
 
-/// Text drawn in `fg` in a grid of 8 × 16 cells from `x, y`, one line per
-/// row with trailing spaces cut; `?` for a cell that is no glyph (such as
-/// the cursor).
+/// The guest's text cell, in pixels.
+pub const CW: usize = font::W;
+pub const CH: usize = font::H;
+
+/// A title bar's text, above a window's surface: the compositor draws it
+/// centred in the 20-pixel bar (`TITLE_H`, under a 2-pixel border).
+const LABEL_DY: usize = 20 - (20 - CH) / 2;
+/// The first terminal (surface at 64,64, 80 × 24 cells from 68,68): a
+/// spot inside it, below and right of where the other windows open, to
+/// click it back into focus.
+const TERM_SPOT: (usize, usize) = (64 + 80 * CW - 40, 64 + 24 * CH - 24);
+
+/// Text drawn in `fg` in a grid of `CW` × `CH` cells from `x, y`, one
+/// line per row with trailing spaces cut; `?` for a cell that is no glyph
+/// (such as the cursor).
 pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: u32) -> String {
     let mut s = String::new();
     for r in 0..rows {
         let mut line = String::new();
         for c in 0..cols {
-            let (cx, cy) = (x + 8 * c, y + 16 * r);
+            let (cx, cy) = (x + CW * c, y + CH * r);
             let lit = |col: usize, row: usize| cx + col < img.width && cy + row < img.height && img.at(cx + col, cy + row) == fg;
-            let ch = font::GLYPHS.iter().position(|g| (0..16).all(|row| (0..8).all(|col| lit(col, row) == (g[row / 2] >> col & 1 != 0))));
+            let ch = font::GLYPHS.iter().position(|g| (0..CH).all(|row| (0..CW).all(|col| lit(col, row) == (g[row] >> col & 1 != 0))));
             line.push(ch.map_or('?', |i| (0x20 + i as u8) as char));
         }
         s.push_str(line.trim_end());
@@ -442,7 +454,7 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
     // A second terminal, from the disk.
-    let (x2, y2, w2) = (112, 104, 40 * 8 + 8);
+    let (x2, y2, w2) = (112, 104, 40 * CW + 8);
     let second = |i: &Image| read_text(i, x2 + 4, y2 + 4, 40, 12, FG);
     q.type_text("run term 40 12 &\n")?;
     let img = q.wait_screen(20, |i| second(i).contains("stage>"))?;
@@ -511,7 +523,7 @@ fn clock_readout(img: &Image) -> Option<u32> {
 
 /// The same for a clock window whose surface is at `x, y`.
 fn clock_readout_at(img: &Image, x: usize, y: usize) -> Option<u32> {
-    let t = read_text(img, x + 78, y + 226, 8, 1, CLOCK_TEXT);
+    let t = read_text(img, x + (220 - 8 * CW) / 2, y + 226, 8, 1, CLOCK_TEXT);
     let t = t.trim();
     let mut p = t.split(':').map(|v| v.parse::<u32>().ok());
     let (h, m, s) = (p.next()??, p.next()??, p.next()??);
@@ -623,8 +635,11 @@ const MON_HEAD: u32 = 0x96c8ff;
 const MON_CPU: u32 = 0x60c878;
 const MON_W: usize = 560;
 /// Its first row of domains, and how many rows there are.
-const MON_ROWS_Y: usize = 84 + 16 + 2;
+const MON_ROWS_Y: usize = 84 + MON_LH + 2;
 const MON_ROWS: usize = 14;
+/// Its rows are 16 pixels apart, and its columns laid out in 8-pixel
+/// steps, whatever the font's cell.
+const MON_LH: usize = 16;
 
 /// The monitor's header line, for a window whose surface is at `x, y`.
 fn monitor_header(img: &Image, x: usize, y: usize) -> String {
@@ -633,12 +648,12 @@ fn monitor_header(img: &Image, x: usize, y: usize) -> String {
 
 /// The names in the monitor's domain table.
 fn monitor_names(img: &Image, x: usize, y: usize) -> Vec<String> {
-    read_text(img, x + 8, y + MON_ROWS_Y, 12, MON_ROWS, MON_TEXT).lines().map(|l| l.trim().to_string()).collect()
+    (0..MON_ROWS).map(|r| read_text(img, x + 8, y + MON_ROWS_Y + MON_LH * r, 12, 1, MON_TEXT).trim().to_string()).collect()
 }
 
 /// A row's CPU share as shown (`nnn%` after the bar), if it reads.
 fn monitor_share(img: &Image, x: usize, y: usize, row: usize) -> Option<u32> {
-    let t = read_text(img, x + 8 + 39 * 8, y + MON_ROWS_Y + 16 * row, 4, 1, MON_TEXT);
+    let t = read_text(img, x + 8 + 39 * 8, y + MON_ROWS_Y + MON_LH * row, 4, 1, MON_TEXT);
     t.trim().trim_end_matches('%').trim().parse().ok()
 }
 
@@ -736,7 +751,7 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
         return Ok(());
     };
     r.check(&format!("beta's clock opens its window here, showing {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60), true);
-    let label = read_text(&img, CLOCK_X + 4, CLOCK_Y - 18, 10, 1, LABEL);
+    let label = read_text(&img, CLOCK_X + 4, CLOCK_Y - LABEL_DY, 10, 1, LABEL);
     r.check(&format!("its title bar is labelled {:?}, set by this instance", label.trim()), label.trim() == "beta:clock");
     r.check("the compositor drew its dial from beta's draw lists, rim and all", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
     let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
@@ -758,12 +773,12 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     let img = q.wait_screen(30, |i| term(i).contains("run: clock exited with code 0"))?;
     r.check("its close box reaches the clock on beta, which exits; the shell here says so", term(&img).contains("run: clock exited with code 0"));
     // Beta's terminal, with a shell on beta, in the third window.
-    let (tx, ty, tw) = (CLOCK_X + 48, CLOCK_Y + 40, 40 * 8 + 8);
+    let (tx, ty, tw) = (CLOCK_X + 48, CLOCK_Y + 40, 40 * CW + 8);
     let remote = |i: &Image| read_text(i, tx + 4, ty + 4, 40, 12, FG);
     q.type_text("beta:run term 40 12 &\n")?;
     let img = q.wait_screen(60, |i| remote(i).contains("stage>"))?;
     r.check("beta:run term 40 12 & opens beta's terminal here, and beta's shell greets it", remote(&img).contains("stage>"));
-    let label = read_text(&img, tx + 4, ty - 18, 9, 1, LABEL);
+    let label = read_text(&img, tx + 4, ty - LABEL_DY, 9, 1, LABEL);
     r.check(&format!("its title bar is labelled {:?}", label.trim()), label.trim() == "beta:term");
     q.click(tx + 100, ty + 100)?;
     q.type_text("ls\n")?;
@@ -778,13 +793,13 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     r.check("its close box ends the terminal on beta; the shell here says so", term(&img).contains("run: term exited with code 0"));
     // Beta's system monitor, in the fourth window: beta's harts and
     // domains, from beta's trace service, drawn here.
-    q.click(64 + 600, 64 + 360)?;
+    q.click(TERM_SPOT.0, TERM_SPOT.1)?;
     q.type_text("beta:run monitor &\n")?;
     let (mx, my) = (CLOCK_X + 96, CLOCK_Y + 80);
     let img = q.wait_screen(60, |i| monitor_header(i, mx, my).contains("domains") && monitor_names(i, mx, my).iter().any(|n| n == "kernel"))?;
     let head = monitor_header(&img, mx, my);
     r.check(&format!("beta:run monitor & opens beta's monitor here, reading \"{}\"", head.trim()), head.contains("domains"));
-    let label = read_text(&img, mx + 4, my - 18, 12, 1, LABEL);
+    let label = read_text(&img, mx + 4, my - LABEL_DY, 12, 1, LABEL);
     r.check(&format!("its title bar is labelled {:?}", label.trim()), label.trim() == "beta:monitor");
     let names = monitor_names(&img, mx, my);
     r.check(&format!("its table lists beta's domains ({})", names.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(", ")), names.iter().any(|n| n == "kernel") && names.iter().any(|n| n == "root"));
@@ -792,7 +807,7 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     q.click(mx + MON_W - 10, my - 10)?;
     let img = q.wait_screen(30, |i| term(i).contains("run: monitor exited with code 0"))?;
     r.check("its close box ends the monitor on beta; the shell here says so", term(&img).contains("run: monitor exited with code 0"));
-    q.click(64 + 600, 64 + 360)?;
+    q.click(TERM_SPOT.0, TERM_SPOT.1)?;
     q.type_text("beta:run clock &\n")?;
     let (nx, ny) = (CLOCK_X + 144, CLOCK_Y + 120);
     let img = q.wait_screen(60, |i| clock_readout_at(i, nx, ny).is_some())?;

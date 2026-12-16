@@ -61,7 +61,7 @@ use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
 use rt::domain::{Memory, Spawn};
 use rt::protocols::drawlist::{self, Cmd, LAYERS_MAX};
 use rt::exec::Executor;
-use rt::gfx::{Canvas, Rect, CHAR_W};
+use rt::gfx::{Canvas, Rect, CHAR_H, CHAR_W};
 use rt::gpu::Gpu;
 use rt::protocols::Code;
 
@@ -425,7 +425,7 @@ impl Comp {
             v.fill(Rect::new(o.x, o.y + TITLE_H + BORDER, BORDER, w.height), frame);
             v.fill(Rect::new(o.right() - BORDER, o.y + TITLE_H + BORDER, BORDER, w.height), frame);
             v.fill(Rect::new(o.x, o.bottom() - BORDER, o.w, BORDER), frame);
-            let (tx, ty) = (o.x + BORDER + 4, o.y + BORDER + 2);
+            let (tx, ty) = (o.x + BORDER + 4, o.y + BORDER + (TITLE_H - CHAR_H) / 2);
             let label = &self.labels[w.label][..self.label_len[w.label]];
             let room = ((o.w - 2 * BORDER - 28) / CHAR_W).max(0) as usize;
             let label = &label[..label.len().min(room)];

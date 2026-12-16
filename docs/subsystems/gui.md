@@ -364,9 +364,10 @@ capabilities work through bridge proxies like any other.
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
 (`0x00RRGGBB`). It fills, outlines and shades rectangles, draws lines,
 blits from another canvas, makes sub-canvases (`view`) and draws text
-from an 8 × 8 public-domain bitmap font with its rows doubled into 8 × 16
-cells (`rt::font`). Every call clips and returns the rectangle it
-changed, which is what a client flushes or presents.
+in 6 × 13 cells (`CHAR_W`, `CHAR_H`) from the ASCII glyphs of Cozette,
+an MIT-licensed bitmap font (`rt::font`, which carries its licence).
+Every call clips and returns the rectangle it changed, which is what a
+client flushes or presents.
 
 `Draw` is the trait over a `Canvas` and a list window's `Pen`, so
 drawing code can serve both; `render` replays one draw-list command
@@ -406,7 +407,7 @@ show the cursor plane.
   third, which must shrink to 76 × 24 to fit; closed the same way) and
   `exit` into it through
   QMP and reads each answer back off the screendump,
-  matching every 8 × 16 cell against the guest's font
+  matching every 6 × 13 cell against the guest's font
   (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor
   then checks the grid through `#screen` and ends the boot.
 * `demo=winrevoke`: two `winapp`s; the root actor revokes the second
