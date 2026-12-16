@@ -277,13 +277,17 @@ fn shell_input() -> Vec<u8> {
 
 /// Direction 13, first boot on a fresh copy of the disk: write a file,
 /// replace it, write and remove another, copy 1 MiB.
-const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\rexit\r";
+/// Then directories: make two, write and copy into them, move around with
+/// `cd`, and try what must fail.
+const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\r\
+mkdir docs\rmkdir docs/old\rcd docs\rpwd\rwrite plan written inside a directory\rcp ../readme old/readme\rcd old\rpwd\rcat ../plan\rls ..\rcd /\rls docs\r\
+mkdir docs\rrm docs\rcat docs\rcat readme/x\rcd readme\rcd nowhere\rls www\rexit\r";
 /// Second boot: read it all back, then start another 1 MiB copy, during
 /// which the test kills QEMU.
 const STORAGE_2: &str = "ls\rcat notes.txt\rsum www/large.txt\rsum big\rcp www/large.txt torn\r";
 const STORAGE_KILL: &str = "cp: copying 1048576 byte(s) from www/large.txt to torn";
 /// Third boot: what the crash left.
-const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rexit\r";
+const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rcat docs/plan\rsum docs/old/readme\rsum readme\rrm docs/old/readme\rrmdir docs/old\rrm docs/plan\rrmdir docs\rls\rexit\r";
 
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
@@ -547,7 +551,7 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
         let p = format!("sum: {name} ");
         out.lines().find_map(|l| l.split_once(p.as_str()).map(|(_, r)| r.trim().to_string()))
     };
-    let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).map(|l| l.split_once("directory").map(|(_, r)| r.to_string()).unwrap_or_default());
+    let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).and_then(|l| l.split_once(" table ").map(|(_, r)| r.to_string()));
     let mut report = String::new();
     let mut check = |what: &str, ok: bool| report.push_str(&format!("host: storage: {what}{}\n", if ok { "" } else { " FAILED" }));
     check("the second boot reads notes.txt as the first boot left it", out2.contains("hello again from the first boot"));
@@ -557,6 +561,12 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("after the kill, the torn copy is not on the disk", !out3.contains("  torn ") && out3.contains("hello again from the first boot"));
     check("after the kill, the directory is the one from before", dir(&out2).is_some() && dir(&out2) == dir(&out3));
     check("after the kill, the earlier copy is intact", sum(&out3, "big") == orig && orig.is_some());
+    // Directories (out1 and out3; the shell's own lines are checked by
+    // the test's expect list).
+    check("the working directory follows cd", out1.contains("\n/docs\r") && out1.contains("\n/docs/old\r"));
+    check("a directory lists its files and directories", out1.contains("  plan ") && out1.contains("  old/ 1"));
+    check("the third boot reads the files in directories", out3.contains("written inside a directory") && sum(&out3, "docs/old/readme").is_some() && sum(&out3, "docs/old/readme") == sum(&out3, "readme"));
+    check("the directories are gone once emptied and removed", out3.contains("rm: removed docs") && out3.contains("rm: removed docs/old\r") && !out3.rsplit("rm: removed docs").next().unwrap_or("").contains("  docs/"));
     let out = format!("{out1}\n----- second boot -----\n{out2}\n----- third boot -----\n{out3}\n{report}");
     (ok1 && ok3, out)
 }
@@ -1307,7 +1317,7 @@ const TESTS: &[Test] = &[
         args: "demo=shell disk=keep",
         secs: 90,
         input: no_input,
-        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk",
+        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk|mkdir: made docs/old|write: docs/plan now has|written inside a directory|mkdir docs: it exists|rm docs: the directory is not empty|cat docs: is a directory|cat readme/x: not a directory|cd /readme: not a directory|cd /nowhere: no such file|index.html |rm: removed docs/plan",
         ready: "stage> ",
         check: None,
         net: None,
