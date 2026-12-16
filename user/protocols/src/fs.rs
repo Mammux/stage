@@ -22,8 +22,14 @@ crate::messages! {
         /// `skip`th entry on. v1's `#list` is `skip` 0 and no path.
         List("list") { word skip @ 0, payload path },
         Create("create") { payload name },
-        /// A file, or an empty directory.
-        Remove("remove") { payload name },
+        /// A file, or an empty directory; with `recursive` not 0, a
+        /// directory and everything in it, in one step. v1's `#remove` is
+        /// `recursive` 0.
+        Remove("remove") { word recursive @ 0, payload name },
+        /// Move or rename: `paths[..split]` becomes `paths[split..]`, in
+        /// one step. An existing file there is replaced; a directory there
+        /// is not.
+        Rename("rename") { word split @ 0, payload paths },
         Mkdir("mkdir") { payload path },
         /// A capability confined to the directory `path`; read-only if
         /// `readonly` is not 0 or this capability is.
@@ -91,6 +97,8 @@ pub enum FsError {
     Exists,
     /// The directory the capability is confined to was removed.
     Gone,
+    /// `#rename` of a directory into itself or a directory inside it.
+    IntoItself,
     /// `#create` through a capability without `abi::fs::WRITE`.
     NotPermitted,
     /// `#remove`: v1 answers both a missing file and a missing write right
@@ -132,6 +140,7 @@ pub enum Op {
     Commit,
     Mkdir,
     Dir,
+    Rename,
 }
 
 impl FsError {
@@ -143,9 +152,10 @@ impl FsError {
             (_, Code::Unknown(c)) if c == abi::fs::IS_DIR => Self::IsADirectory,
             (_, Code::Unknown(c)) if c == abi::fs::NOT_EMPTY => Self::NotEmpty,
             (_, Code::Unknown(c)) if c == abi::fs::EXISTS => Self::Exists,
+            (_, Code::Unknown(c)) if c == abi::fs::INTO_ITSELF => Self::IntoItself,
             (Op::Open, Code::BadCap) => Self::NotFound,
-            (Op::Mkdir | Op::Dir, Code::BadCap) => Self::NotPermitted,
-            (Op::Open | Op::List | Op::Create | Op::Remove | Op::Mkdir | Op::Dir, Code::Dead) => Self::Gone,
+            (Op::Mkdir | Op::Dir | Op::Rename, Code::BadCap) => Self::NotPermitted,
+            (Op::Open | Op::List | Op::Create | Op::Remove | Op::Mkdir | Op::Dir | Op::Rename, Code::Dead) => Self::Gone,
             (Op::Read, Code::Dead) => Self::Changed,
             (Op::Read, Code::BadAddr) => Self::BadOffset,
             (Op::Create, Code::BadCap) => Self::NotPermitted,
@@ -169,6 +179,7 @@ impl FsError {
             Self::NotEmpty => "the directory is not empty",
             Self::Exists => "it exists",
             Self::Gone => "the directory was removed",
+            Self::IntoItself => "a directory cannot move into itself",
             Self::NotPermitted => "not permitted",
             Self::NotFoundOrNotPermitted => "not permitted, or no such file",
             Self::NoSpace => "the disk is full",
@@ -294,7 +305,7 @@ mod tests {
     fn writable_requests_and_responses_preserve_wire_layout() {
         for (request, tag, payload) in [
             (Request::Create { name: b"new" }, tag!("create"), &b"new"[..]),
-            (Request::Remove { name: b"old" }, tag!("remove"), &b"old"[..]),
+            (Request::Remove { recursive: 0, name: b"old" }, tag!("remove"), &b"old"[..]),
         ] {
             let wire = request.encode();
             assert_eq!((wire.message.tag, wire.payload), (tag, payload));
@@ -347,6 +358,8 @@ mod tests {
             (Request::List { skip: 3, path: b"www" }, tag!("list"), 3, &b"www"[..]),
             (Request::Mkdir { path: b"a/b" }, tag!("mkdir"), 0, &b"a/b"[..]),
             (Request::Dir { readonly: 1, path: b"www" }, tag!("dir"), 1, &b"www"[..]),
+            (Request::Remove { recursive: 1, name: b"docs" }, tag!("remove"), 1, &b"docs"[..]),
+            (Request::Rename { split: 1, paths: b"ab/c" }, tag!("rename"), 1, &b"ab/c"[..]),
         ] {
             let wire = request.encode();
             assert_eq!((wire.message.tag, wire.message.data[0], wire.payload), (tag, word, payload));
@@ -372,6 +385,8 @@ mod tests {
         assert_eq!(FsError::from_code(Op::Mkdir, c(abi::fs::EXISTS)), FsError::Exists);
         assert_eq!(FsError::from_code(Op::Mkdir, Code::BadCap), FsError::NotPermitted);
         assert_eq!(FsError::from_code(Op::List, Code::Dead), FsError::Gone);
+        assert_eq!(FsError::from_code(Op::Rename, c(abi::fs::INTO_ITSELF)), FsError::IntoItself);
+        assert_eq!(FsError::from_code(Op::Rename, Code::BadCap), FsError::NotPermitted);
         // Badges: a directory capability is not a writer handle, and its id
         // comes back.
         let b = abi::fs::dir(77, true);

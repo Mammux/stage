@@ -61,8 +61,15 @@
 //!   handle is spent.
 //! - through the handle, `#abort`: the new version is dropped (ignored
 //!   while a write or the commit is under way).
-//! - `#remove` + name payload, with a continuation: `#ok`, or `#error`.
-//!   An empty directory can be removed too.
+//! - `#remove(recursive)` + name payload, with a continuation: `#ok`, or
+//!   `#error`. An empty directory can be removed too, and with
+//!   `recursive` not 0 a directory and everything in it, in one commit.
+//! - `#rename(split)` + paths payload, with a continuation: the entry at
+//!   `paths[..split]` moves to `paths[split..]` (a new name, another
+//!   directory or both) in one commit, and answers `#ok`. A file there is
+//!   replaced; a directory there answers `EXISTS`, and a directory cannot
+//!   move into itself (`INTO_ITSELF`). Open files read on: the entry
+//!   keeps its slot and generation.
 //! - `#mkdir` + path payload, with a continuation: `#ok(id)`.
 //!
 //! Table changes (commits, removes and new directories) run one at a time,
@@ -134,6 +141,10 @@ enum Change {
     Remove(u32, [u8; NAME_MAX], CapSlot),
     /// Make the directory `name` in directory `parent`, and answer `k`.
     Mkdir(u32, [u8; NAME_MAX], CapSlot),
+    /// Remove the directory `name` in `parent` and everything in it.
+    RemoveAll(u32, [u8; NAME_MAX], CapSlot),
+    /// Move `(parent, name)` to `(parent, name)`, and answer `k`.
+    Rename(u32, [u8; NAME_MAX], u32, [u8; NAME_MAX], CapSlot),
 }
 
 struct Fs {
@@ -162,6 +173,9 @@ struct Fs {
     entries: [Entry; MAX_ENTRIES],
     /// Scratch for `largest_gap`, too big for the stack.
     runs: [(u64, u64); MAX_ENTRIES + WRITERS],
+    /// Scratch for `remove_all`: the slots being removed.
+    doomed: [bool; MAX_ENTRIES],
+    worklist: [u32; MAX_ENTRIES],
     exec: Executor<8, 64>,
 }
 
@@ -186,6 +200,8 @@ static mut FS: Fs = Fs {
     dir: [0; DIR_BYTES],
     entries: [Entry::EMPTY; MAX_ENTRIES],
     runs: [(0, 0); MAX_ENTRIES + WRITERS],
+    doomed: [false; MAX_ENTRIES],
+    worklist: [0; MAX_ENTRIES],
     exec: Executor::new(),
 };
 
@@ -519,15 +535,33 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
             Err(e) => path_error(reply, e),
         },
         Request::Create { name } if may_write => create(fs, reply, base, name),
-        Request::Remove { name } if may_write => match walk(fs, base, name) {
+        Request::Remove { recursive, name } if may_write => match walk(fs, base, name) {
             Ok(w) if w.name.is_empty() => error(reply, Error::BadAddr),
             Ok(Walk { found: None, .. }) => error(reply, Error::BadCap),
             Ok(w) => {
                 let Ok(k) = rt::keep(reply) else { return };
-                queue(fs, Change::Remove(w.parent, stored(w.name), k));
+                let n = stored(w.name);
+                queue(fs, if recursive != 0 { Change::RemoveAll(w.parent, n, k) } else { Change::Remove(w.parent, n, k) });
             }
             Err(e) => path_error(reply, e),
         },
+        Request::Rename { split, paths } if may_write => {
+            let Some((from, to)) = (split as usize <= paths.len()).then(|| paths.split_at(split as usize)) else {
+                return error(reply, Error::BadAddr);
+            };
+            let (f, t) = match (walk(fs, base, from), walk(fs, base, to)) {
+                (Err(e), _) | (_, Err(e)) => return path_error(reply, e),
+                (Ok(f), Ok(t)) => (f, t),
+            };
+            if f.name.is_empty() || t.name.is_empty() {
+                return error(reply, Error::BadAddr);
+            }
+            if f.found.is_none() {
+                return fail(reply, badge::NOT_FOUND);
+            }
+            let Ok(k) = rt::keep(reply) else { return };
+            queue(fs, Change::Rename(f.parent, stored(f.name), t.parent, stored(t.name), k));
+        }
         Request::Mkdir { path } if may_write => match walk(fs, base, path) {
             Ok(w) if w.name.is_empty() => error(reply, Error::BadAddr),
             Ok(Walk { found: Some(_), .. }) => fail(reply, badge::EXISTS),
@@ -537,7 +571,7 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
             }
             Err(e) => path_error(reply, e),
         },
-        Request::Create { .. } | Request::Remove { .. } | Request::Mkdir { .. } => error(reply, Error::BadCap),
+        Request::Create { .. } | Request::Remove { .. } | Request::Mkdir { .. } | Request::Rename { .. } => error(reply, Error::BadCap),
     }
 }
 
@@ -778,7 +812,7 @@ fn queue(fs: &mut Fs, c: Change) {
                 fs.writers[w].busy = false;
                 error(k, Error::Full);
             }
-            Change::Remove(_, _, k) | Change::Mkdir(_, _, k) => error(k, Error::Full),
+            Change::Remove(_, _, k) | Change::Mkdir(_, _, k) | Change::RemoveAll(_, _, k) | Change::Rename(_, _, _, _, k) => error(k, Error::Full),
             Change::None => {}
         }
         return;
@@ -808,6 +842,8 @@ async fn changes() {
             Change::Commit(w, k) => commit(w, k).await,
             Change::Remove(parent, n, k) => remove(parent, n, k).await,
             Change::Mkdir(parent, n, k) => mkdir(parent, n, k).await,
+            Change::RemoveAll(parent, n, k) => remove_all(parent, n, k).await,
+            Change::Rename(fp, f, tp, t, k) => rename(fp, f, tp, t, k).await,
             Change::None => {}
         }
     }
@@ -927,6 +963,101 @@ async fn mkdir(parent: u32, n: [u8; NAME_MAX], k: CapSlot) {
     ok(k, id as u64);
 }
 
+
+/// Remove `n` in `parent` and, if it is a directory, everything in it, in
+/// one commit.
+async fn remove_all(parent: u32, n: [u8; NAME_MAX], k: CapSlot) {
+    let fs = me();
+    let Some((top, _)) = child(fs, parent, unpad(&n)) else { return error(k, Error::BadCap) };
+    // Mark the entry and, through a worklist of directories, everything
+    // under it: one pass over the table per directory.
+    fs.doomed = [false; MAX_ENTRIES];
+    fs.doomed[top] = true;
+    let mut queued = 0;
+    if fs.files[top].e.is_dir() {
+        fs.worklist[0] = fs.files[top].e.id;
+        queued = 1;
+    }
+    let mut next = 0;
+    while next < queued {
+        let d = fs.worklist[next];
+        next += 1;
+        for i in 0..MAX_ENTRIES {
+            let f = fs.files[i];
+            if f.live && !fs.doomed[i] && f.e.parent == d {
+                fs.doomed[i] = true;
+                if f.e.is_dir() {
+                    fs.worklist[queued] = f.e.id;
+                    queued += 1;
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    for i in 0..MAX_ENTRIES {
+        if fs.doomed[i] {
+            fs.files[i].live = false;
+            count += 1;
+        }
+    }
+    let written = write_dir().await;
+    let fs = me();
+    for i in 0..MAX_ENTRIES {
+        if fs.doomed[i] {
+            if written {
+                fs.files[i].gen = fs.files[i].gen.wrapping_add(1).max(1);
+            } else {
+                fs.files[i].live = true;
+            }
+        }
+    }
+    if !written {
+        return error(k, Error::BadAddr);
+    }
+    ok(k, count);
+}
+
+/// Move `(fp, f)` to `(tp, t)`.
+async fn rename(fp: u32, f: [u8; NAME_MAX], tp: u32, t: [u8; NAME_MAX], k: CapSlot) {
+    let fs = me();
+    let Some((i, dir)) = child(fs, fp, unpad(&f)) else { return fail(k, badge::NOT_FOUND) };
+    if !dir_exists(fs, tp) {
+        return fail(k, badge::NOT_FOUND);
+    }
+    if let Some(id) = dir {
+        if within(fs, tp, id) {
+            return fail(k, badge::INTO_ITSELF);
+        }
+    }
+    // What is there already: itself (nothing to do), a file to replace,
+    // or a directory, which stays.
+    let replaced = match child(fs, tp, unpad(&t)) {
+        Some((j, _)) if j == i => return ok(k, 0),
+        Some((_, Some(_))) => return fail(k, badge::EXISTS),
+        Some((_, None)) if dir.is_some() => return fail(k, badge::NOT_DIR),
+        Some((j, None)) => Some(j),
+        None => None,
+    };
+    let before = fs.files[i];
+    let gone = replaced.map(|j| (j, fs.files[j]));
+    fs.files[i].e.parent = tp;
+    fs.files[i].e.name = t;
+    if let Some((j, _)) = gone {
+        fs.files[j].live = false;
+    }
+    if !write_dir().await {
+        let fs = me();
+        fs.files[i] = before;
+        if let Some((j, old)) = gone {
+            fs.files[j] = old;
+        }
+        return error(k, Error::BadAddr);
+    }
+    if let Some((j, old)) = gone {
+        me().files[j].gen = old.gen.wrapping_add(1).max(1);
+    }
+    ok(k, 0);
+}
 
 fn fs(_state: usize, d: &'static Delivery) {
     let fs = me();

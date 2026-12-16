@@ -124,8 +124,40 @@ impl Fs {
         if !valid_path(name) {
             return Err(FsError::BadName);
         }
-        let d = ask(self.0, Request::Remove { name }.encode()).await?;
+        let d = ask(self.0, Request::Remove { recursive: 0, name }.encode()).await?;
         answer(Op::Remove, &d, |r| matches!(r, Response::Ok { .. }).then_some(()))
+    }
+
+    /// `#remove` with `recursive`: a file, or a directory and everything
+    /// in it, in one step; how many entries went.
+    pub async fn remove_all(self, name: &[u8]) -> Result<u64, FsError> {
+        if !valid_path(name) {
+            return Err(FsError::BadName);
+        }
+        let d = ask(self.0, Request::Remove { recursive: 1, name }.encode()).await?;
+        answer(Op::Remove, &d, |r| match r {
+            Response::Ok { value } => Some(value),
+            _ => None,
+        })
+    }
+
+    /// `#rename`: `from` becomes `to` (another name, another directory or
+    /// both) in one step. A file at `to` is replaced.
+    pub async fn rename(self, from: &[u8], to: &[u8]) -> Result<(), FsError> {
+        if !valid_path(from) || !valid_path(to) {
+            return Err(FsError::BadName);
+        }
+        // Sent before the first await, so the buffer is not part of the
+        // future (callers' executor slots are small).
+        let asked = {
+            let mut paths = [0u8; 2 * PATH_MAX];
+            paths[..from.len()].copy_from_slice(from);
+            paths[from.len()..from.len() + to.len()].copy_from_slice(to);
+            let wire = Request::Rename { split: from.len() as u64, paths: &paths[..from.len() + to.len()] }.encode();
+            ask_buf(self.0, &wire.message, wire.payload).map_err(FsError::Unavailable)?
+        };
+        let d = asked.await;
+        answer(Op::Rename, &d, |r| matches!(r, Response::Ok { .. }).then_some(()))
     }
 
     /// `#mkdir`: a new, empty directory. Needs a capability with

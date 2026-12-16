@@ -209,8 +209,10 @@ pub mod fs {
     pub const IS_DIR: i64 = -34;
     /// `#remove` of a directory that is not empty.
     pub const NOT_EMPTY: i64 = -35;
-    /// `#mkdir` of a name that exists.
+    /// `#mkdir` of a name that exists, or `#rename` onto a directory.
     pub const EXISTS: i64 = -36;
+    /// `#rename` of a directory into itself or a directory inside it.
+    pub const INTO_ITSELF: i64 = -37;
 }
 
 /// Badges of the capabilities to a name server (`rt::nameserver`, design
