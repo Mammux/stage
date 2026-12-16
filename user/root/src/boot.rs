@@ -1038,12 +1038,13 @@ async fn boot_task() {
     if b().keys_test {
         crate::keys::test().await;
     }
+    // Before the GUI test, which may wait on the link (`demo=rwindow`).
+    if b().link != 0 && b().net {
+        crate::link::start(b().link);
+    }
     if b().gpu {
         // A GUI demo's test, or the terminal when the screen is shown.
         crate::gui::test().await;
-    }
-    if b().link != 0 && b().net {
-        crate::link::start(b().link);
     }
 }
 

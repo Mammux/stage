@@ -92,6 +92,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "embed" => shell_demo(cx, done, tb, abi::boot::EMBED_TEST),
         "clock" => shell_demo(cx, done, tb, abi::boot::CLOCK_TEST),
         "drawlist" => shell_demo(cx, done, tb, abi::boot::DRAWLIST_TEST),
+        "rwindow" => shell_demo(cx, done, tb, abi::boot::RWINDOW_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),

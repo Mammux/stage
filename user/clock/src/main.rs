@@ -83,6 +83,8 @@ struct Clock {
     /// Draw-list bytes sent before the last tick, and ticks shown.
     sent: u64,
     ticks: u64,
+    /// The quickest and slowest present of ticks 2 to 5, in microseconds.
+    present_us: (u64, u64),
     /// `clock lists`: open a list window even where a surface would do.
     want_lists: bool,
     window: Option<Window>,
@@ -104,6 +106,7 @@ static mut S: Clock = Clock {
     list: None,
     sent: 0,
     ticks: 0,
+    present_us: (u64::MAX, 0),
     want_lists: false,
     window: None,
     shown: 0,
@@ -330,6 +333,7 @@ async fn tick() {
         let _ = write!(title, "{} {} {} {}", WEEKDAYS[t.weekday as usize], t.day, MONTHS[t.month as usize - 1], t.year);
         let _ = w.title(core::str::from_utf8(title.as_bytes()).unwrap_or("")).await;
     }
+    let p0 = rt::time();
     let shown = match a.list {
         Some(l) => l.present(k, damage).await,
         None => w.present(k, damage).await,
@@ -341,6 +345,10 @@ async fn tick() {
     a.shown = k;
     a.hands = hands;
     a.ticks += 1;
+    if (2..=5).contains(&a.ticks) {
+        let us = (rt::time() - p0) * 1_000_000 / a.start.map_or(1, |s| s.timebase.max(1));
+        a.present_us = (a.present_us.0.min(us), a.present_us.1.max(us));
+    }
     let tick_bytes = QUEUE.sent() - a.sent;
     a.sent = QUEUE.sent();
     if first {
@@ -351,7 +359,7 @@ async fn tick() {
         }
     }
     if a.list.is_some() && a.ticks == 5 {
-        rt::println!("clock: a tick sends {} bytes of draw lists", tick_bytes);
+        rt::println!("clock: a tick sends {} bytes of draw lists; ticks 2 to 5 took {} to {} us to draw and show", tick_bytes, a.present_us.0, a.present_us.1);
     }
 }
 

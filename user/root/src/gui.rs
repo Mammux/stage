@@ -369,7 +369,8 @@ pub async fn test() {
         clock_test().await
     } else if t & boot::DRAWLIST_TEST != 0 {
         drawlist_test().await
-
+    } else if t & boot::RWINDOW_TEST != 0 {
+        rwindow_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -836,6 +837,53 @@ async fn drawlist_test() -> Result<(), &'static str> {
         println!("drawlist: the list window shows the surface's pixels ({} x {})", W, H);
     }
     c.finish()
+}
+
+/// `demo=rwindow` (remote windows, step 5), on alpha, linked to beta: a
+/// terminal; the host types `beta:run clock &` into it, checks the
+/// clock's window, closes it, runs it again and kills beta. The root
+/// actor follows the windows through the compositor's `#stats`: the
+/// clock's window opens, closes with its close box, opens again, and
+/// closes when the link is lost.
+async fn rwindow_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let t = start_terminal().await?;
+    println!("rwindow: ready, terminal at {},{}", t.x, t.y);
+    let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
+    let mut c = Checks::new("rwindow");
+    let steps: [(u64, &str); 4] = [
+        (2, "beta:run clock & opens the clock's window here"),
+        (1, "its close box closes it (the clock on beta exits)"),
+        (2, "beta:run clock & opens it again"),
+        (1, "losing the link closes it"),
+    ];
+    for (want, what) in steps {
+        let mut n = 0;
+        for _ in 0..900 {
+            n = windows().await;
+            if n == want {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
+        }
+        c.check(n == want, what);
+    }
+    // A static buffer keeps the task small enough for root's executor.
+    static mut TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    let (len, _) = screen_text(t.actor, text).await.ok_or("#screen")?;
+    let said = core::str::from_utf8(&text[..len]).unwrap_or("");
+    c.check(said.contains("run: clock exited with code 0"), "the terminal's shell says the clock exited with code 0");
+    if c.failed > 0 {
+        return c.finish();
+    }
+    println!("rwindow: all {} checks passed", c.ok);
+    // Leave the host time for its last screendump before the boot ends.
+    crate::sessions::sleep_ms(2000).await;
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"exit\r");
+    Ok(())
 }
 
 /// `demo=clock` (the clock app): a terminal; the host types `run clock &`

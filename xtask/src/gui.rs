@@ -20,7 +20,7 @@ pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 9] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
+const DEMOS: [&str; 10] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
 
 /// Where `demo=clock`'s real-time clock starts (it runs on from there in
 /// real time), so the host knows what the hands should show.
@@ -176,6 +176,7 @@ impl Qmp {
             match ch {
                 ' ' => self.key("spc")?,
                 '&' => self.shifted("7")?,
+                ':' => self.shifted("semicolon")?,
                 '\n' => self.key("ret")?,
                 c => self.key(&c.to_string())?,
             }
@@ -538,5 +539,64 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.button(false)?;
     let img = q.wait_screen(20, |i| clock_readout_at(i, nx, ny).is_none())?;
     r.check("and its close box ends it again", clock_readout_at(&img, nx, ny).is_none());
+    Ok(())
+}
+
+/// `demo=rwindow` (remote windows, step 5), on alpha: type `beta:run
+/// clock &` into the terminal. The clock runs on beta and its window
+/// opens here where a local clock's would (the second window), labelled
+/// `beta:clock`: read its readout, check its rim and that a moment later
+/// it moved, then click its close box and read `run: clock exited with
+/// code 0`. Run it again, then `lose_link` (the host kills beta's QEMU):
+/// the window must close. Keeps `target/rwindow.ppm`.
+pub fn rwindow_check(port: u16, lose_link: &mut dyn FnMut()) -> String {
+    let mut r = Report::new("rwindow");
+    if let Err(e) = rwindow_steps(port, &mut r, lose_link) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Result<(), String> {
+    const FG: u32 = 0xdcdcdc;
+    const LABEL: u32 = 0xffdc78;
+    let term = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    let mut q = Qmp::connect(port)?;
+    q.wait_screen(30, |i| term(i).contains("stage>"))?;
+    q.type_text("beta:run clock &\n")?;
+    let img = q.wait_screen(60, |i| clock_readout(i).is_some())?;
+    let Some(t) = clock_readout(&img) else {
+        r.check("the remote clock's window shows a time", false);
+        return Ok(());
+    };
+    r.check(&format!("beta's clock opens its window here, showing {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60), true);
+    let label = read_text(&img, CLOCK_X + 4, CLOCK_Y - 18, 10, 1, LABEL);
+    r.check(&format!("its title bar is labelled {:?}, set by this instance", label.trim()), label.trim() == "beta:clock");
+    r.check("the compositor drew its dial from beta's draw lists, rim and all", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
+    let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    let minute = m as f64 * 6.0 + (s / 5) as f64 * 0.5;
+    let hour = (h % 12) as f64 * 30.0 + m as f64 * 0.5;
+    r.check("and its hands", dark(on_dial(&img, minute, 50.0)) && dark(on_dial(&img, hour, 30.0)));
+    let later = q.wait_screen(10, |i| clock_readout(i).is_some_and(|u| u != t))?;
+    let _ = std::fs::write(super::root().join("target/rwindow.ppm"), later.to_ppm());
+    r.check("a moment later it shows a later time (beta keeps drawing over the link)", clock_readout(&later).is_some_and(|u| u != t));
+    // Five ticks, for beta's count of bytes a tick.
+    std::thread::sleep(Duration::from_secs(5));
+    let (cx, cy) = (CLOCK_X + 220 + 2 - 2 - 17 + 7, CLOCK_Y - 20 - 2 + 2 + 3 + 7);
+    q.pointer(cx, cy)?;
+    std::thread::sleep(Duration::from_millis(100));
+    q.button(true)?;
+    std::thread::sleep(Duration::from_millis(50));
+    q.button(false)?;
+    let img = q.wait_screen(30, |i| term(i).contains("run: clock exited with code 0"))?;
+    r.check("its close box reaches the clock on beta, which exits; the shell here says so", term(&img).contains("run: clock exited with code 0"));
+    q.type_text("beta:run clock &\n")?;
+    let (nx, ny) = (CLOCK_X + 48, CLOCK_Y + 40);
+    let img = q.wait_screen(60, |i| clock_readout_at(i, nx, ny).is_some())?;
+    r.check("beta:run clock & opens it again", clock_readout_at(&img, nx, ny).is_some());
+    lose_link();
+    let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_none())?;
+    r.check("killing beta (the link is lost) closes the window", clock_readout_at(&img, nx, ny).is_none());
     Ok(())
 }

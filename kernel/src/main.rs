@@ -181,7 +181,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         None => {}
     }
     // demo=shell runs the console driver in user mode instead.
-    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed" | "clock" | "drawlist");
+    let kernel_console = !matches!(demo, "shell" | "net" | "sessions" | "entropy" | "keys" | "telnet" | "ssh" | "link" | "gpu" | "windows" | "input" | "term" | "winrevoke" | "winrestart" | "embed" | "clock" | "drawlist" | "rwindow");
     let mut console = None;
     let mut uart_line = None;
     if let (Some(plic), Some(uart), Some(uirq)) = (info.plic, info.uart, info.uart_irq) {

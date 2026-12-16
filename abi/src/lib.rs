@@ -213,9 +213,12 @@ pub mod boot {
     pub const CLOCK_TEST: u64 = 1 << 17;
     /// `demo=drawlist`: a list window shows what a surface window shows
     /// (remote windows, step 2).
-    pub const DRAWLIST_TEST: u64 = 1 << 18;
+    pub const DRAWLIST_TEST: u64 = 1 << 19;
+    /// `demo=rwindow`: a linked instance's clock in a window here
+    /// (remote windows, step 5).
+    pub const RWINDOW_TEST: u64 = 1 << 20;
     /// Every GUI test bit.
-    pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST | CLOCK_TEST | DRAWLIST_TEST;
+    pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST | CLOCK_TEST | DRAWLIST_TEST | RWINDOW_TEST;
     /// A real-time clock is there: its registers follow the input
     /// devices' in the root actor's capability table.
     pub const RTC: u64 = 1 << 18;
