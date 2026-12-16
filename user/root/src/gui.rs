@@ -124,6 +124,8 @@ async fn start_comp_child(_: usize) -> Result<Child, Error> {
     let gpu = unsafe { GPU };
     grant(comp, tag!("start"), 0, [only(gpu, rights::SEND), only(SPAWN, rights::SEND)])?;
     grant(comp, tag!("grant"), 0, [only(dom, rights::SPAWN | rights::GRANT), only(comp, rights::SEND)])?;
+    // List windows' layers (remote windows): the compositor allocates them.
+    grant(comp, tag!("memory"), 0, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
     call(comp, &Message::new(tag!("init"))).await?;
     let old = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(COMP) }, only(comp, rights::SEND | rights::GRANT));
     if old != NO_CAP {
@@ -338,6 +340,8 @@ pub async fn test() {
         embed_test().await
     } else if t & boot::CLOCK_TEST != 0 {
         clock_test().await
+    } else if t & boot::DRAWLIST_TEST != 0 {
+        drawlist_test().await
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {
@@ -741,6 +745,68 @@ async fn embed_test() -> Result<(), &'static str> {
     let stats = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map_err(|_| "#stats")?;
     c.check(stats.data[1] == 1, "the app's window stays open");
     let _ = rt::drop_cap(m.framebuffer);
+    c.finish()
+}
+
+/// `demo=drawlist` (remote windows, step 2): a `winapp` draws one test
+/// scene into its surface and into a list window beside it (`#scene`);
+/// the root actor compares the two on the framebuffer pixel by pixel.
+async fn drawlist_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    const W: i32 = 320;
+    const H: i32 = 200;
+    let a = start_app("lists", COLOUR_A, W as u32, H as u32).await?;
+    let t0 = rt::time();
+    let r = call(a.actor, &Message::new(tag!("scene"))).await.map_err(|_| "#scene")?;
+    let us = (rt::time() - t0) * 1_000_000 / b().timebase.max(1);
+    if r.tag != tag!("scene") {
+        return Err("winapp could not draw the scene");
+    }
+    let (lx, ly, bytes, checks) = (r.data[0] as i32, r.data[1] as i32, r.data[2], r.data[3]);
+    // The app's limit check opened a second list window and dropped it:
+    // wait for it to close (it may cover part of the first).
+    for _ in 0..100 {
+        let stats = call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map_err(|_| "#stats")?;
+        if stats.data[1] == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(20).await;
+    }
+    let (m, fb) = screen().await?;
+    let mut c = Checks::new("drawlist");
+    c.check(lx >= a.x + W && (ly - a.y).abs() < H, "the list window opens beside the surface window");
+    let (mut same, mut colours) = (0, [0u32; 16]);
+    let mut ncol = 0;
+    for y in 0..H {
+        for x in 0..W {
+            let p = fb.get(a.x + x, a.y + y);
+            let q = fb.get(lx + x, ly + y);
+            same += (p == q) as i32;
+            if p != q && (y * W + x + 1 - same) <= 4 {
+                println!("drawlist: differs at {},{}: {:06x} vs {:06x}", x, y, p, q);
+            }
+            if ncol < colours.len() && !colours[..ncol].contains(&p) {
+                colours[ncol] = p;
+                ncol += 1;
+            }
+        }
+    }
+    c.check(ncol >= 12, "the scene is drawn (many colours: shapes, antialiased edges, text)");
+    c.check(same == W * H, "the list window shows the surface's pixels, every one");
+    if same != W * H {
+        println!("drawlist: {} of {} pixels differ", W * H - same, W * H);
+    }
+    c.check(checks & 1 != 0, "a malformed draw list is refused");
+    c.check(checks & 2 != 0, "#draw to a surface window is refused");
+    c.check(checks & 4 != 0, "a label's third list window is refused (two at most)");
+    c.check(bytes > 0 && bytes < 2048, "the scene's commands fit in one #draw");
+    let _ = rt::drop_cap(m.framebuffer);
+    println!("drawlist: the scene took {} bytes of commands; the app's #scene took {} us", bytes, us);
+    if c.failed == 0 {
+        println!("drawlist: the list window shows the surface's pixels ({} x {})", W, H);
+    }
     c.finish()
 }
 

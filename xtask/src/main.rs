@@ -1351,6 +1351,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=input", secs: 120, input: just_exit, expect: "winapp: typed hi|winapp: click at 100,100", ready: "stage> ", check: None, net: Some(("", "input: ready", gui::input_check)) },
     Test { args: "demo=winrevoke", secs: 120, input: enter, expect: "winrevoke: all|winapp: no window any more", ready: "stage> ", check: None, net: None },
     Test { args: "demo=winrestart", secs: 120, input: enter, expect: "winrestart: all|compositor is back|winapp: window reopened", ready: "stage> ", check: None, net: None },
+    Test { args: "demo=drawlist", secs: 120, input: enter, expect: "drawlist: all|drawlist: the list window shows the surface's pixels", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },

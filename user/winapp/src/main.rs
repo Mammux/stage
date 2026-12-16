@@ -29,13 +29,22 @@
 //! rectangle and is answered once on screen. When the plugin goes down,
 //! the app draws a grey placeholder there instead and prints `winapp:
 //! plugin down, placeholder drawn`; the rest of the window is untouched.
+//!
+//! Draw lists (remote windows, `demo=drawlist`): `#scene` with a
+//! continuation, after `#open`, draws one test scene (every draw-list
+//! command, a blit from a second frame or layer, a view, shapes big
+//! enough for the compositor to draw in bands) both into the surface and
+//! into a new list window of the same size placed to its right, and
+//! answers `#scene(x, y, bytes, checks)` once both are on screen: where
+//! the list window is, the draw-list bytes sent, and bits for the
+//! compositor's refusals it checked (`SCENE_*`).
 #![no_std]
 #![no_main]
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
 use rt::domain::{Memory, Spawn};
-use rt::gfx::{rgb, Canvas};
-use rt::display::{ascii, events_cap, reopen, Display, Embed, Event, Response, Surface, Window, SHIFT};
+use rt::gfx::{rgb, Canvas, Draw, SUB};
+use rt::display::{ascii, events_cap, reopen, Display, Embed, Event, ListWindow, Queue, Response, Surface, Window, SHIFT};
 use rt::exec::Executor;
 use rt::gfx::Rect;
 use rt::protocols::input::BUTTON_LEFT;
@@ -55,6 +64,83 @@ enum Plug {
     Down,
 }
 const LINE_MAX: usize = 36;
+
+/// `#scene`'s check bits: a malformed draw list is refused, a `#draw` to
+/// a surface window is refused, and a label's third list window is
+/// refused.
+pub const SCENE_MALFORMED: u64 = 1;
+pub const SCENE_NOT_LIST: u64 = 2;
+pub const SCENE_LIMIT: u64 = 4;
+
+/// The list window's command queues (the second is for the limit check).
+static QUEUE: Queue = Queue::new();
+static SPARE: Queue = Queue::new();
+
+/// The test scene, the same whatever `c` draws on; `scratch` is another
+/// frame or layer of the same window. The damage.
+fn scene<D: Draw>(c: &mut D, scratch: &mut D) -> Rect {
+    scratch.fill(scratch.bounds(), rgb(10, 80, 40));
+    scratch.disc(30 * SUB, 30 * SUB, 20 * SUB, rgb(250, 200, 0));
+    let d = c.fill(c.bounds(), rgb(240, 240, 232));
+    c.shade(Rect::new(10, 10, 100, 40), rgb(200, 0, 0), 96);
+    c.frame(Rect::new(5, 5, 310, 190), 3, rgb(0, 0, 128));
+    c.line(0, 0, 319, 199, rgb(0, 0, 0));
+    c.line(319, 0, -40, 230, rgb(0, 90, 0));
+    // Big enough to be drawn in several bands.
+    c.disc(200 * SUB + 77, 90 * SUB, 85 * SUB + 40, rgb(30, 60, 200));
+    c.capsule(20 * SUB, 180 * SUB, 300 * SUB + 100, 20 * SUB, 9 * SUB, rgb(200, 40, 40));
+    c.text(12, 60, b"draw list", rgb(20, 20, 20), None);
+    c.text(12, 80, b"on black", rgb(255, 255, 255), Some(0));
+    c.blit(scratch, Rect::new(0, 0, 60, 60), 250, 130);
+    let mut v = c.view(Rect::new(100, 120, 60, 60));
+    v.fill(v.bounds(), rgb(90, 0, 90));
+    v.disc(0, 0, 40 * SUB, rgb(255, 255, 255));
+    v.text(-4, 20, b"clipped", 0, None);
+    v.blit(scratch, Rect::new(20, 20, 50, 50), 30, 30);
+    d
+}
+
+/// `#scene`: the scene in the surface (frame 0, frame 1 the scratch) and
+/// in a list window (layer 0, layer 1 the scratch), side by side.
+async fn show_scene() -> Result<Message, Error> {
+    let a = a();
+    let (Some(s), Some(w)) = (a.surface, a.window) else { return Err(Error::BadCap) };
+    a.scene = true;
+    let d = scene(&mut s.canvas(0), &mut s.canvas(1));
+    w.present(0, d).await?;
+    let a = crate::a();
+    a.shown = 0;
+    let events = events_cap(a.me, EVENTS)?;
+    let mut l = Display(a.display).list_window(a.width, a.height, 2, events, &QUEUE).await?;
+    (l.window.x, l.window.y) = (w.x + a.width as i32 + 24, w.y);
+    l.window.move_to(l.window.x, l.window.y).await?;
+    l.window.title("lists").await?;
+    let d = scene(&mut l.pen(0), &mut l.pen(1));
+    l.present(0, d).await?;
+    let mut checks = 0;
+    // A command the compositor does not know.
+    let bad = rt::display::Request::Draw { cmds: &[42, 0, 0] }.encode();
+    let malformed = rt::exec::ask_buf(l.window.cap, &bad.message, bad.payload)?.await;
+    if malformed.tag == tag!("error") {
+        checks |= SCENE_MALFORMED;
+    }
+    let not_list = rt::exec::ask_buf(w.cap, &bad.message, &[2])?.await;
+    if not_list.tag == tag!("error") {
+        checks |= SCENE_NOT_LIST;
+    }
+    // The label's second list window opens; its third is refused.
+    let a = crate::a();
+    let second = Display(a.display).list_window(8, 8, 1, NO_CAP, &SPARE).await;
+    let third = Display(a.display).list_window(8, 8, 1, NO_CAP, &SPARE).await;
+    if second.is_ok() && third.is_err() {
+        checks |= SCENE_LIMIT;
+    }
+    if let Ok(s) = second {
+        s.window.close();
+    }
+    crate::a().list = Some(l);
+    Ok(Message::with(tag!("scene"), [l.window.x as u64, l.window.y as u64, QUEUE.sent(), checks]))
+}
 
 struct App {
     display: CapSlot,
@@ -86,6 +172,9 @@ struct App {
     plug_canvas: Option<Canvas>,
     /// The plugin's `#damage` waiting for the frame that shows it.
     plug_damage: CapSlot,
+    /// `#scene`: the surface shows the test scene; the list window.
+    scene: bool,
+    list: Option<ListWindow>,
 }
 
 static mut A: App = App {
@@ -114,14 +203,16 @@ static mut A: App = App {
     plug_rect: Rect::EMPTY,
     plug_canvas: None,
     plug_damage: NO_CAP,
+    scene: false,
+    list: None,
 };
-static mut EXEC: Executor<6, 48> = Executor::new();
+static mut EXEC: Executor<6, 192> = Executor::new();
 
 fn a() -> &'static mut App {
     unsafe { &mut *core::ptr::addr_of_mut!(A) }
 }
 
-fn exec() -> &'static mut Executor<6, 48> {
+fn exec() -> &'static mut Executor<6, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -258,6 +349,10 @@ async fn watch() {
 
 fn changed() {
     let a = a();
+    if a.scene {
+        // The test scene stays as drawn.
+        return;
+    }
     a.dirty = true;
     if !a.painting {
         a.painting = true;
@@ -347,6 +442,17 @@ fn app(_state: usize, d: &'static Delivery) {
         t if t == tag!("timer") => {
             a.timer = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
             a.timebase = d.data[0];
+            return;
+        }
+        t if t == tag!("scene") && d.is_request() && d.badge == 0 => {
+            let Ok(k) = rt::keep(d.reply) else { return };
+            let task = async move {
+                let m = show_scene().await.unwrap_or_else(|e| Message::with(tag!("error"), [e.code() as u64]));
+                let _ = rt::send(k, NO_CAP, &m);
+            };
+            if exec().spawn(task).is_err() {
+                let _ = rt::send(k, NO_CAP, &Message::with(tag!("error"), [Error::Full.code() as u64]));
+            }
             return;
         }
         t if t == tag!("open") && d.is_request() => {

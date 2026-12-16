@@ -20,7 +20,7 @@ pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 8] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock"];
+const DEMOS: [&str; 9] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
 
 /// Where `demo=clock`'s real-time clock starts (it runs on from there in
 /// real time), so the host knows what the hands should show.
