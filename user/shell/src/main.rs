@@ -320,6 +320,7 @@ async fn ls(line: [u8; 128], len: usize) {
     release(fs);
     match r {
         Ok(free) => say!("{} file(s), {} director(ies), {} KiB free", files, dirs, free / 1024),
+        Err(e) if arg.is_empty() => say!("ls: {}", e),
         Err(e) => say!("ls {}: {}", arg, e),
     }
 }
