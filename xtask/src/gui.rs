@@ -3,7 +3,8 @@
 //! checks of the GUI demos.
 //!
 //! A boot whose arguments name a GUI demo (`demo=gpu`, ...) gets a
-//! virtio-gpu (1024×768), a virtio keyboard and a virtio tablet, no
+//! virtio-gpu (1024×768; 640×480 for `demo=term`, the mode QEMU's
+//! window gives `cargo xtask run --gui`), a virtio keyboard and a virtio tablet, no
 //! window, and a QMP socket at `target/qmp-<port>.sock`, through which
 //! its check takes screendumps and types and clicks. `gui=on` in the boot
 //! arguments (`cargo xtask run --gui`) adds the same devices and shows
@@ -18,6 +19,17 @@ use std::time::{Duration, Instant};
 /// The mode QEMU's GPU offers the guest.
 pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
+
+/// The mode for a boot with `args`: `demo=term` gets the 640 × 480 that
+/// QEMU's GTK window gives `cargo xtask run --gui`, where an 80 × 24
+/// terminal does not fit.
+pub fn mode(args: &str) -> (usize, usize) {
+    if args.split_whitespace().any(|w| w == "demo=term") {
+        (640, 480)
+    } else {
+        (WIDTH, HEIGHT)
+    }
+}
 
 /// Boot arguments of the demos that need the GUI devices.
 const DEMOS: [&str; 10] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
@@ -67,7 +79,8 @@ pub fn add_devices(c: &mut Command, args: &str, port: u16) {
             }
         }
     }
-    c.args(["-device", &format!("virtio-gpu-device,xres={WIDTH},yres={HEIGHT}")])
+    let (w, h) = mode(args);
+    c.args(["-device", &format!("virtio-gpu-device,xres={w},yres={h}")])
         .args(["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]);
 }
 
@@ -92,6 +105,8 @@ pub struct Qmp {
     w: Stream,
     r: BufReader<Stream>,
     port: u16,
+    /// The screen's size, from the last screendump (for the tablet).
+    size: (usize, usize),
 }
 
 impl Qmp {
@@ -107,7 +122,7 @@ impl Qmp {
             }
         };
         s.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port };
+        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port, size: (WIDTH, HEIGHT) };
         let mut greeting = String::new();
         q.r.read_line(&mut greeting).map_err(|e| format!("QMP greeting: {e}"))?;
         q.execute(r#"{"execute":"qmp_capabilities"}"#)?;
@@ -137,13 +152,16 @@ impl Qmp {
         self.execute(&format!(r#"{{"execute":"screendump","arguments":{{"filename":"{}"}}}}"#, file.display()))?;
         let bytes = std::fs::read(&file).map_err(|e| format!("reading the screendump: {e}"))?;
         let _ = std::fs::remove_file(&file);
-        Image::from_ppm(&bytes)
+        let img = Image::from_ppm(&bytes)?;
+        self.size = (img.width, img.height);
+        Ok(img)
     }
 
     /// Move the tablet to screen pixel `x, y` (QEMU's absolute axes run
-    /// from 0 to 0x7fff over the screen).
+    /// from 0 to 0x7fff over the screen, as big as the last screendump).
     pub fn pointer(&mut self, x: usize, y: usize) -> Result<(), String> {
-        let (vx, vy) = (x * 32768 / WIDTH, (y * 32768 + HEIGHT - 1) / HEIGHT);
+        let (w, h) = self.size;
+        let (vx, vy) = (x * 32768 / w, (y * 32768 + h - 1) / h);
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
     }
 
@@ -393,12 +411,15 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
     s
 }
 
-/// `demo=term` (step 4): type `ls`, `run hello` and `exit` into the
-/// terminal window (the first window, surface at 64,64; text from 68,68,
-/// 80 × 24 cells) and read each answer back off the screen. Before
-/// `exit`, `run term 40 12 &` opens a second terminal from the disk (the
-/// second window, at 112,104, focused): type `exit` into it, close it
-/// with its close box, and click back into the first.
+/// `demo=term` (step 4), on a 640 × 480 screen: type `ls`, `run hello`
+/// and `exit` into the terminal window (the first window, surface at
+/// 22,64; text from 26,68, 76 × 24 cells, as many as fit) and read each
+/// answer back off the screen. Before `exit`, `run term 40 12 &` opens a
+/// second terminal from the disk (the second window, at 112,104,
+/// focused): type `exit` into it, close it with its close box, and click
+/// back into the first. Then a bare `run term &`, whose 80 × 24 would
+/// not fit the screen, opens a third with 76 × 24 cells, at 22,86 (the
+/// compositor keeps it on screen), which is closed the same way.
 pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut r = Report::new("term");
     if let Err(e) = term_steps(port, &mut r) {
@@ -409,7 +430,9 @@ pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
 
 fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     const FG: u32 = 0xdcdcdc;
-    let text = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    // The compositor keeps the first window on screen: 616 pixels wide,
+    // it opens at 22,64 rather than 64,64.
+    let text = |i: &Image| read_text(i, 26, 68, 76, 24, FG);
     let mut q = Qmp::connect(port)?;
     let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
     r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
@@ -433,7 +456,21 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.click(cx, cy)?;
     let img = q.wait_screen(20, |i| text(i).contains("run: term exited with code 0"))?;
     r.check("its close box ends it, and the first terminal's shell says so", text(&img).contains("run: term exited with code 0"));
-    q.click(64 + 600, 64 + 360)?;
+    // A terminal of the default size, which must shrink to fit.
+    q.click(22 + 580, 64 + 360)?;
+    let (x3, y3, w3) = (22, 86, 76 * 8 + 8);
+    let third = |i: &Image| read_text(i, x3 + 4, y3 + 4, 76, 24, FG);
+    q.type_text("run term &\n")?;
+    let img = q.wait_screen(20, |i| third(i).contains("stage>"))?;
+    r.check("run term & opens a terminal that fits the 640x480 screen, with its own shell", third(&img).contains("stage>"));
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| third(i).contains("[shell exited]"))?;
+    r.check("typing exit into it ends its shell", third(&img).contains("[shell exited]"));
+    q.click(x3 + w3 - 10, y3 - 10)?;
+    let exited = |i: &Image| text(i).matches("run: term exited with code 0").count() >= 2;
+    let img = q.wait_screen(20, exited)?;
+    r.check("its close box ends it too", exited(&img));
+    q.click(22 + 580, 64 + 360)?;
     q.type_text("exit\n")?;
     let img = q.wait_screen(20, |i| text(i).contains("[shell exited]"))?;
     r.check("typing \"exit\" shows \"[shell exited]\" in the window", text(&img).contains("[shell exited]"));

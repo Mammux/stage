@@ -36,6 +36,10 @@ crate::messages! {
         /// and draws into from `#draw`s; no buffer capability, so it
         /// works through a bridge proxy. Answered like `#window`.
         ListWindow("listwindow") { word width @ 0, word height @ 1, word layers @ 2, cap events @ 0 },
+        /// To the display: the screen's size, so that an app can open a
+        /// window that fits (a `#window` larger than the screen gets
+        /// `#error(BadAddr)`). Answered with `#size`.
+        Size("size") {},
         /// To a list window: draw `cmds` (a `drawlist`, at most 2 KiB).
         /// Answered `#ok` once drawn. `#present` then shows a layer, as a
         /// frame of a surface.
@@ -63,6 +67,8 @@ crate::messages! {
         /// The window: its number, where its surface is on screen, and the
         /// window capability.
         Window("window") { word id @ 0, word x @ 1, word y @ 2, cap window @ 0 },
+        /// The screen's size in pixels, answering `#size`.
+        Size("size") { word width @ 0, word height @ 1 },
         Ok("ok") {},
         Error("error") { code code @ 0 },
     }
@@ -134,5 +140,9 @@ mod tests {
         assert_eq!(decode_request(page.delivery(), page.payload()).unwrap().unwrap().request, Request::Draw { cmds: &[2, 0] });
         let r = Response::Window { id: 3, x: 40, y: 60, window: CapSlot(9) }.encode().message;
         assert_eq!((r.data[0], r.data[1], r.data[2], r.caps[0]), (3, 40, 60, CapSlot(9)));
+        let page = delivery(tag!("size"), kind::REQUEST, [0; 5], &[]);
+        assert_eq!(decode_request(page.delivery(), page.payload()).unwrap().unwrap().request, Request::Size);
+        let s = Response::Size { width: 640, height: 480 }.encode().message;
+        assert_eq!((s.tag, s.data[..2] == [640, 480]), (tag!("size"), true));
     }
 }

@@ -110,3 +110,4 @@ build log next to this file if the work had steps worth recording).
   paths cannot leave, rather than paths alone with every capability
   seeing the whole disk. The disk format is version 2; version 1 disks
   are not read (the build makes a new image).
+| GUI | Fix: `run term` from the terminal window failed with "could not open a window (BadAddr)" on QEMU's 640 × 480 window, as 80 × 24 cells do not fit; the display answers `#size` and the terminal fits its grid to the screen. `demo=term` runs at 640 × 480 with a bare `run term &`, and `cargo xtask test` waits for a host check's report before judging a test | | |
