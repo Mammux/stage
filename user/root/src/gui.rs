@@ -471,7 +471,7 @@ async fn gpu_test() -> Result<(), &'static str> {
         return Err("no GPU driver (is there a virtio-gpu device?)");
     }
     let gpu = Gpu(gpu);
-    let m = gpu.mode().await.map_err(|_| "#mode")?;
+    let m = mode().await?;
     // SAFETY: the driver's answer maps the framebuffer here while we hold it.
     let mut c = unsafe { Canvas::new(m.addr, m.width, m.height, m.stride) };
     let (w, h) = (c.width / 2, c.height / 2);
@@ -511,9 +511,23 @@ async fn start_app(name: &str, colour: u32, w: u32, h: u32) -> Result<App, &'sta
     Ok(App { domain: dom, actor, label, x: r.data[1] as i32, y: r.data[2] as i32 })
 }
 
+/// The GPU's mode and framebuffer. The driver answers `Full` while it is
+/// busy with another `#mode` or a flush (the compositor's, as windows
+/// draw), so ask again for up to a second.
+async fn mode() -> Result<Mode, &'static str> {
+    for _ in 0..100 {
+        match Gpu(unsafe { GPU }).mode().await {
+            Ok(m) => return Ok(m),
+            Err(Error::Full) => crate::sessions::sleep_ms(10).await,
+            Err(_) => break,
+        }
+    }
+    Err("#mode")
+}
+
 /// The root actor's own view of the framebuffer.
 async fn screen() -> Result<(Mode, Canvas), &'static str> {
-    let m = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
+    let m = mode().await?;
     // SAFETY: mapped while we hold `m.framebuffer`.
     Ok((m, unsafe { Canvas::new(m.addr, m.width, m.height, m.stride) }))
 }
@@ -612,7 +626,7 @@ struct Terminal {
 async fn start_terminal() -> Result<Terminal, &'static str> {
     // As many cells as fit the screen, up to 80 x 24: QEMU's window can
     // make the mode smaller than asked for (640 x 480 with GTK).
-    let mode = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
+    let mode = mode().await?;
     let _ = rt::drop_cap(mode.framebuffer);
     let cols = (mode.width as i32 - 2 * BORDER - 24) / CHAR_W;
     let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / CHAR_H;
