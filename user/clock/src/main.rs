@@ -44,7 +44,7 @@ use rt::abi::{Delivery, Error, NO_CAP};
 use rt::calendar::{civil, now_ns, Civil, MONTHS, WEEKDAYS};
 use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window};
 use rt::exec::{sleep, Executor};
-use rt::gfx::{cos_half_deg, rgb, sin_half_deg, Draw, Rect, SUB};
+use rt::gfx::{cos_half_deg, rgb, sin_half_deg, Draw, Rect, CHAR_H, CHAR_W, SUB};
 use rt::program::{Gui, Started};
 
 /// The badge on the event capability the app gives the compositor.
@@ -164,7 +164,7 @@ fn dial_rows<D: Draw>(dial: &D, y0: i32) {
     for (a, label) in [(0, &b"12"[..]), (180, b"3"), (360, b"6"), (540, b"9")] {
         let (x, y) = polar(a, R - 36);
         let len = label.len() as i32;
-        c.text(x / SUB - 4 * len, (y - dy) / SUB - 8, label, MARK, None);
+        c.text(x / SUB - CHAR_W * len / 2, (y - dy) / SUB - CHAR_H / 2, label, MARK, None);
     }
 }
 
@@ -194,7 +194,7 @@ fn draw_on<D: Draw>(c: &mut D, dial: &D, t: &Civil) -> Rect {
     c.disc(C * SUB, C * SUB, 3 * SUB, SECOND);
     let mut text = Text::new();
     let _ = write!(text, "{:02}:{:02}:{:02}", t.hour, t.minute, t.second);
-    c.text((W - 8 * text.len as i32) / 2, FACE + 6, text.as_bytes(), TEXT, None);
+    c.text((W - CHAR_W * text.len as i32) / 2, FACE + 6, text.as_bytes(), TEXT, None);
     d
 }
 
