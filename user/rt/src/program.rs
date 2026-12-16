@@ -28,6 +28,11 @@ pub struct Args {
 }
 
 impl Args {
+    /// No arguments.
+    pub const fn empty() -> Args {
+        Args { buf: [0; ARGS_MAX], len: 0 }
+    }
+
     pub fn new(bytes: &[u8]) -> Args {
         let mut a = Args { buf: [0; ARGS_MAX], len: bytes.len().min(ARGS_MAX) as u8 };
         a.buf[..a.len as usize].copy_from_slice(&bytes[..a.len as usize]);

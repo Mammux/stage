@@ -1,7 +1,8 @@
 # Links between instances
 
 For contributors working on `user/bridge`, `rt::bridge`,
-`stage-protocols::link`, `sshcrypto::link` and `user/root/src/link.rs`.
+`stage-protocols::link`, `sshcrypto::link`, `user/root/src/link.rs` and
+`user/root/src/relay.rs`.
 The design is the Claude Doc "Stage networked messages: bridges and
 proxies" (see [history/design-docs.md](../history/design-docs.md)), with
 named, authenticated links added after it (PR 34); how to start a link
@@ -45,10 +46,14 @@ four tables:
 * **Lifetime.** The bridge holds only a KILL capability to each proxy,
   which does not count. When the last real capability goes, the kernel's
   `#unreferenced` makes the proxy send `#dropped` and exit; the bridge
-  sends `Drop` and the peer lets go of the export.
+  sends `Drop` and the peer lets go of the export. A proxy slot used
+  again starts from a fresh `Proxy`, so the new proxy takes its `Take`.
 * **The registry** (export 0) is a name server lookup that answers only
   for names the bridge's creator published (`#publish`), plus
-  `#linkstats`. Root publishes `lecho` and `fs`.
+  `#linkstats`. Root publishes `lecho` and `fs`. A name can also be
+  offered with a capability for this link alone (`#offer(name)` with a
+  GRANT capability): lookups of it get a SEND-only copy of that, not the
+  name server's. Root offers `run` this way (below).
 * **Questions.** A request with a continuation becomes a `Deliver` with a
   question id; the peer's bridge asks the real target with its own reply
   capability and sends back `Answer` or `Broken`. A capability in an
@@ -175,9 +180,59 @@ Root keeps a table of up to 8 links (`user/root/src/link.rs`):
   with their larger buffers in statics, since a task is built on the
   stack before it is spawned.
 
+## Running programs across links
+
+The design is the Claude Doc "Stage: running programs across linked
+instances" (see [history/design-docs.md](../history/design-docs.md)).
+There are two mechanisms, and neither needs a kernel change:
+
+* **Remote load** (`run beta:hello`). Root's `#run` (`run.rs`) splits
+  `HOST:FILE`, looks up `fs@HOST` in its name server and reads the file
+  through that proxy into its 128 KiB load buffer (64 asks of 2 KiB at
+  most). Loading and `#start` are as for a local file: the program gets
+  the caller's console or `tty` and a domain under the caller's.
+* **Remote run** (`beta:run hello`). Root offers each link's peer a
+  runner: a capability to root badged `RUNNER | generation << 8 | slot`
+  (`link.rs`), so a request through it names the link, and one for a
+  lost link never reaches the link that took its slot. `#run` through it
+  takes the command line as payload and the peer's console in caps[0].
+  Root loads the program from its own disk (or its own `fs@HOST`), in a
+  domain under the link's guest domain, made at the first `#run`. The
+  shell's `HOST:run` sends root `#runon("HOST COMMAND")` with its `tty`
+  (the console shell's root gives a GRANT copy of its console instead);
+  root forwards it to its proxy for that peer's runner with the shell's
+  continuation.
+
+A peer's program gets nothing of ours but its console, and that is not
+the peer's console proxy: a console's `#write` is one-way, and a full
+bridge drops one-way sends. Each link has a **console relay** (an actor
+in root's domain, state = the link's slot) that the program writes to:
+
+* `#write` is copied into a 16 KiB buffer (more between two flushes is
+  counted and reported as lost);
+* the relay forwards 2 KiB at a time, each `#write` followed by a
+  `#flush` ask to the peer's console, and sends the next only when that
+  is answered, so output takes credit from the far end;
+* it answers the program's `#flush` once the buffer is out, and sends
+  `#start` itself, keeping the continuation, so the peer hears `#exited`
+  after the output;
+* if a forward fails, the peer's console is gone: it kills the program.
+
+The relay is also the **banker** of its link's programs (the kernel's
+`#exhausted` carries no badge, so the actor it reaches tells the link):
+each program's domain has 10 s of CPU, 1,024 pages (4 MiB) and 256 KiB of
+kernel memory, and on `#exhausted` the relay kills it and answers the
+peer `#failed("it used its CPU budget (10 s)")` or the like. When the
+link is lost, root tells the relay and kills the guest domain, so the
+peer's programs end with the link. One program runs at a time for each
+link.
+
 ## Not done
 
-Reconnection (link again by hand), a capability coming home as itself
+Signed binaries (a program from a pinned peer is trusted as a local
+file is: capabilities bound what it can do), per-peer budgets or a
+`run` right in `peers`, more than one program at a time per link,
+reconnection (link again by hand), a capability coming home as itself
 (`Yours`), three-party handoff (a capability from B that A passes to C
 still goes through A), buffer capabilities across a link, keys signed
 by a trusted signing key instead of listed one by one in `peers`,

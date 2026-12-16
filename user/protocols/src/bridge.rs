@@ -66,6 +66,13 @@ crate::messages! {
         Trust("trust") { payload peers },
         /// The peer may look up `name` (a `tag!`) through the registry.
         Publish("publish") { word name @ 0 },
+        /// The peer's lookups of `name` (a `tag!`) through the registry
+        /// get a SEND-only copy of `actor` (which needs GRANT, so the
+        /// bridge can mint copies), kept by the bridge, and not
+        /// the name server's: a capability for this link alone, such as
+        /// a badged one that tells its owner which link a request came
+        /// through.
+        Offer("offer") { word name @ 0, cap actor @ 0 },
         /// Answered `Up` with the peer's name once the link is up,
         /// `Error(Dead)` if it could not be made.
         Init("init") {},
@@ -130,6 +137,8 @@ mod tests {
         assert_eq!(&n[..len], b"a-very-long-name");
         m = ProxyRequest::Take { fwd: 5, ctl: 6 }.encode().message;
         assert_eq!((m.tag, m.data[0], m.data[1]), (tag!("take"), 5, 6));
+        m = Request::Offer { name: tag!("run"), actor: CapSlot(7) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps), (tag!("offer"), tag!("run"), [CapSlot(7), abi::NO_CAP]));
         let page = delivery(tag!("linkstats"), kind::REPLY, [1, 2, 3 << 32 | 4, 5 << 32 | 6, 7], &[]);
         assert_eq!(Response::decode(page.delivery(), &[]), Ok(Response::Stats { exports: 1, imports: 2, questions: 3 << 32 | 4, frames: 5 << 32 | 6, refused: 7 }));
     }

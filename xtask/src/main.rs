@@ -356,7 +356,13 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     typed(&mut impostor, &connect);
     let _ = wait(&impostor_out, "link: refused", Duration::from_secs(30));
     ok &= wait(&peer_out, "stage> ", Duration::from_secs(30));
-    typed(&mut peer, "links\rls gamma:\rlink tamper gamma\r");
+    // Programs on gamma for beta, the last killed by its CPU budget; then
+    // one on beta for gamma, ended when beta tampers with the link.
+    typed(&mut peer, "links\rls gamma:\rgamma:run hello\rgamma:run beta:hello\rgamma:run burn\r");
+    let _ = wait(&peer_out, "run: it used its CPU budget", Duration::from_secs(60));
+    typed(&mut gamma, "beta:run burn\r");
+    let _ = wait(&peer_out, "started for gamma", Duration::from_secs(20));
+    typed(&mut peer, "link tamper gamma\r");
     let _ = wait(&gamma_out, "link: lost beta", Duration::from_secs(15));
     let _ = wait(&peer_out, "link: lost gamma", Duration::from_secs(15));
     typed(&mut peer, "links\r");
@@ -379,7 +385,10 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             // Not before the peer's shell is done (the checks wait 15 s
             // for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            if has(&peer_out, "sum: copied ") || since.elapsed() > Duration::from_secs(8) {
+            // The gamma part also printed " exited with code", so look
+            // only after beta's own run of alpha:hello began.
+            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).split("root: run alpha:hello: reading").nth(1).is_some_and(|r| r.contains(" exited with code"));
+            if done || since.elapsed() > Duration::from_secs(8) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
             }
@@ -418,6 +427,14 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("gamma linked to beta from its shell, keys checked and sealed", gamma_text.contains("link: up with beta: its files are beta:NAME") && gamma_text.contains("key checked, sealed"));
     check("beta's links lists gamma up", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" up ")));
     check("beta's shell listed gamma's disk with ls gamma:", peer_text.split("stage> ls gamma:").nth(1).and_then(|r| r.split("link tamper").next()).is_some_and(|r| r.contains("  readme ")));
+    let on_gamma = peer_text.split("stage> ls gamma:").nth(1).and_then(|r| r.split("gamma:run burn").next()).unwrap_or("");
+    check("beta ran hello on gamma, and gamma ran beta:hello read from beta, both writing to beta's console", on_gamma.matches("hello: I was loaded from the disk image").count() == 2 && on_gamma.matches(" exited with code 0").count() == 2 && gamma_text.contains("root: run beta:hello for beta") && gamma_text.matches("relay: beta's program answered #exited").count() == 2);
+    check("burn on gamma for beta was killed by its 10 s CPU budget", peer_text.contains("run: it used its CPU budget (10 s)") && gamma_text.contains("relay: beta's program ended: it used its CPU budget (10 s)"));
+    let lost = gamma_text.split("beta:run burn").nth(1).unwrap_or("");
+    // The relay may notice first, when a forward to gamma's console fails;
+    // gamma's shell (#broken) and bridge (questions broken) can be mixed
+    // into each other's lines on the serial console.
+    check("burn on beta for gamma ended when the link was lost", peer_text.contains("relay: gamma's program ended: ") && lost.contains("broken"));
     check("an impostor with gamma's name and another key is refused", peer_text.contains("refused gamma: its key is not the one in peers") && impostor_text.contains("link: refused by the peer"));
     check("a tampered frame fails its check and ends the link", gamma_text.contains("failed its check") && gamma_text.contains("link: lost beta") && peer_text.contains("link: lost gamma"));
     check("beta's links then lists gamma lost", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" lost ")));
@@ -426,13 +443,20 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
     check("cp alpha:readme copied reads back the same", theirs.is_some() && theirs == copied);
     check("write alpha:fromb is refused: the published fs is read-only", peer_text.contains("write alpha:fromb: not permitted"));
+    // Root's log line and the shell's echo of the command can come in
+    // either order.
+    let ran = peer_text.split("root: run alpha:hello: reading it from a linked instance's disk").nth(1).unwrap_or("");
+    check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: alpha:hello exited with code 0"));
+    // The relay reports any output it could not keep; 17389 is the
+    // 2,000th prime, on the last line.
+    check("primes 2000 on beta showed its output on alpha through the console relay, none lost", a_text.contains("17377 17383 17387 17389") && peer_text.contains("relay: alpha's program answered #exited") && !peer_text.contains("output lost"));
     (ok, format!("{a_text}\n----- beta -----\n{peer_text}\n----- gamma -----\n{gamma_text}\n----- the impostor -----\n{impostor_text}\n{report}"))
 }
 
 /// What the listening instance's shell (`beta`) types in `demo=link`:
 /// alpha's disk, through `alpha:` names. Root publishes the read-only
 /// `fs`, so the write is refused.
-const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\r";
+const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\rrun alpha:hello\r";
 
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));

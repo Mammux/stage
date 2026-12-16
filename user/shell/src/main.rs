@@ -43,7 +43,11 @@
 //! dump does not mix with shell output. A file name `HOST:NAME` is on
 //! the linked instance `HOST`'s disk (`link=`): the file commands look
 //! `fs@HOST` up in the name server, where root registered the bridge's
-//! proxy for that instance's file system, and use it as they use `fs`.
+//! proxy for that instance's file system, and use it as they use `fs`;
+//! `run HOST:NAME` leaves that to root. `HOST:run COMMAND` asks root to
+//! have the linked instance `HOST` run the command there (`#runon`):
+//! names in it are resolved on `HOST`, and the program writes to our
+//! terminal.
 //! `crash` spawns a helper actor in
 //! the shell's own domain, monitors it and asks it to fault: the shell
 //! gets `#broken(HolderDead)` and `#down(faulted)` and keeps running.
@@ -561,9 +565,26 @@ async fn run_program(name: [u8; 128], len: usize) {
     let mut m = Message::new(tag!("run"));
     m.caps = [cap(tag!("tty")), cap(tag!("domain"))];
     let Ok(a) = ask_buf(cap(tag!("root")), &m, &name[..len]) else { return };
-    let d = a.await;
-    if let Ok(rt::program::Response::Exited { code }) = rt::program::Response::decode(&d, &[]) {
-        let line = core::str::from_utf8(&name[..len]).unwrap_or("");
+    report_run(&a.await, &name[..len]);
+}
+
+/// `HOST:run COMMAND`: root sends the command to the linked instance
+/// `HOST`'s runner, which loads the program there from its own disk
+/// (names in the command are resolved there) and starts it with only a
+/// console: our `tty`, or root's console for the console shell.
+async fn run_on(line: [u8; 128], len: usize) {
+    let mut m = Message::new(tag!("runon"));
+    m.caps[0] = cap(tag!("tty"));
+    let Ok(a) = ask_buf(cap(tag!("root")), &m, &line[..len]) else { return };
+    // "HOST COMMAND": the program is the command's first word.
+    let cmd = line[..len].splitn(2, |&c| c == b' ').nth(1).unwrap_or(&[]);
+    report_run(&a.await, cmd);
+}
+
+/// What became of a `#run` or `#runon` of the command `line`.
+fn report_run(d: &rt::exec::Reply, line: &[u8]) {
+    if let Ok(rt::program::Response::Exited { code }) = rt::program::Response::decode(d, &[]) {
+        let line = core::str::from_utf8(line).unwrap_or("");
         return say!("run: {} exited with code {}", line.split(' ').next().unwrap_or("the program"), code);
     }
     match d.tag {
@@ -778,11 +799,29 @@ fn run(cmd: &str) {
         say!("{}: not permitted", word);
         return prompt();
     }
+    if let Some(host) = word.strip_suffix(":run").filter(|h| !h.is_empty()) {
+        if !s.caps.has(tag!("root")) {
+            say!("{}: not permitted", word);
+            return prompt();
+        }
+        if rest.trim().is_empty() {
+            say!("usage: {}:run <program> [args]", host);
+            return prompt();
+        }
+        // "HOST COMMAND" for root.
+        let mut buf = [0u8; 128];
+        let mut o = Out { buf: [0; 256], len: 0 };
+        let _ = write!(o, "{} {}", host, rest.trim());
+        let n = o.len.min(buf.len());
+        buf[..n].copy_from_slice(&o.buf[..n]);
+        return start(run_on(buf, n), After::Prompt);
+    }
     match word {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls, write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>");
-            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine");
+            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
+            say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" if !s.disk => say!("{}: no disk", word),
         "trace" => match rest.trim() {

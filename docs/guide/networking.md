@@ -88,6 +88,8 @@ stage> links                    (this instance, and each link: up, linking or lo
 stage> ls alpha:
 stage> cat alpha:readme
 stage> cp alpha:readme mine
+stage> run alpha:hello          (reads hello from alpha, runs it here)
+stage> alpha:run hello          (runs hello on alpha, writing here)
 ```
 
 Any number of instances can link to one that listens, and an instance
@@ -96,7 +98,9 @@ link to an instance's own name, are refused. The other instances' file
 systems are read-only from here, so `write alpha:x` and `rm alpha:x`
 answer "not permitted". When a link goes (end the other QEMU with
 Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail; link
-again with `link connect`. Named instances boot from the build's disk
+again with `link connect`. A program an instance runs for another one
+(`alpha:run`) has only a console and a budget, and ends with the link
+([shell.md](shell.md)). Named instances boot from the build's disk
 image without keeping writes, so several can run at once.
 
 **Keys.** The build makes a link key for alpha, beta, gamma and delta in

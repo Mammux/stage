@@ -15,7 +15,8 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
 | `ls [NAME:]` | lists the disk and its free space; `ls beta:` the linked instance beta's | file system |
-| `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window | |
+| `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window. `run beta:hello` reads the program from the linked instance beta's disk and runs it here | |
+| `NAME:run <program> [args]` | runs the program on the linked instance `NAME`, writing to this terminal: `beta:run hello`; names in the command are `NAME`'s (`beta:run alpha:hello` has beta read alpha's `hello`) | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
 | `cp <from> <to>` | copies a file | writable file system |
@@ -45,6 +46,16 @@ file here. Other instances publish their read-only file system, so
 `write`, `rm` and `cp` to a `NAME:` file answer "not permitted". These
 need the `names` capability (the console shell has it).
 
+`run beta:hello` reads `hello` from beta and runs it here, with what any
+`run` gives a program: this terminal and its own domain under the
+shell's. `beta:run hello` has beta load `hello` from its own disk and
+run it there, writing to this terminal, and waits for it as `run` does.
+A program run for another instance gets only a console (nothing else of
+that instance's), at most 10 s of CPU, 4 MiB of pages and 256 KiB of
+kernel memory, and ends if the link goes; the shell then says why
+(`run: it used its CPU budget (10 s)`, or `run: no answer (#broken)`).
+Each instance runs one program at a time for each linked instance.
+
 ## Programs on the disk
 
 | Program | What it does |
@@ -52,6 +63,7 @@ need the `names` capability (the console shell has it).
 | `hello` | prints a greeting and the first primes |
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
+| `burn [SECONDS]` | uses the CPU, a dot every 5 ms round, for SECONDS or until stopped (for budgets) |
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 
 `ls` shows everything else on the disk: the web server's `www/` files,

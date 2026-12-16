@@ -66,9 +66,10 @@ protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and t
               grant, gpu, display and input tables, bridge.rs, and link.rs (the
               frames between bridges)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
-              load), keys.rs, and the user-mode demos (main.rs = demo=user,
+              load, also for linked instances), relay.rs (console relay and
+              banker for linked instances' programs), keys.rs, and the user-mode demos (main.rs = demo=user,
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs,
-              link.rs = the table of links, the demo=link checks and lecho), gui.rs (the GPU driver at
+              link.rs = the table of links, runners, #runon, the demo=link checks and lecho), gui.rs (the GPU driver at
               boot, the GUI demos' checks, setup_app for programs a desktop shell runs),
               wall.rs (the real-time clock, read once at boot)
 console/      user-mode NS16550A console driver
@@ -96,6 +97,7 @@ cryptobench/  checks and times sshcrypto in the guest (demo=keys)
 hello/        disk program: a greeting
 primes/       disk program: the first N primes
 spew/         disk program: 1 MiB of output
+burn/         disk program: uses the CPU until stopped (budget tests)
 prog.ld       link script for programs the loader starts
 ```
 
