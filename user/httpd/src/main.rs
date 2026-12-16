@@ -320,19 +320,31 @@ async fn setup() -> Result<usize, Error> {
     Ok(n)
 }
 
-/// Read every `www/` file into the file cache.
+/// Read every file of the `www` directory into the file cache, through a
+/// read-only capability confined to that directory.
 async fn load_files() -> Result<usize, Error> {
     let fs = rt::nameserver::lookup(h().names, tag!("fs"), false).await?;
+    let www = Fs(fs).dir(b"www", true).await;
+    let _ = rt::drop_cap(fs);
+    let www = www.map_err(fs_error)?;
+    let r = load_from(www).await;
+    let _ = rt::drop_cap(www.0);
+    r
+}
+
+async fn load_from(www: Fs) -> Result<usize, Error> {
     let mut list = [0u8; rt::abi::PAYLOAD_MAX];
-    let listing = Fs(fs).list(&mut list).await.map_err(fs_error)?;
+    let listing = www.list(&mut list).await.map_err(fs_error)?;
     let list = &list[..listing.len];
-    // `name size` lines.
+    // `name size` lines (and `name/ entries` for directories, skipped).
     let mut total = 0usize;
     let s = h();
     for line in list.split(|&c| c == b'\n') {
         let Some(sp) = line.iter().position(|&c| c == b' ') else { continue };
         let (name, size) = (&line[..sp], &line[sp + 1..]);
-        let Some(name) = name.strip_prefix(b"www/") else { continue };
+        if name.ends_with(b"/") {
+            continue;
+        }
         let size = size.iter().fold(0usize, |a, &c| a * 10 + (c - b'0') as usize);
         if s.nfiles == FILES || name.len() > 16 {
             continue;
@@ -353,21 +365,17 @@ async fn load_files() -> Result<usize, Error> {
     h().cache = cache;
     for i in 0..h().nfiles {
         let f = h().files[i];
-        let mut path = [0u8; 20];
-        path[..4].copy_from_slice(b"www/");
-        path[4..4 + f.name_len as usize].copy_from_slice(&f.name[..f.name_len as usize]);
-        let file = Fs(fs).open(&path[..4 + f.name_len as usize]).await.map_err(fs_error)?;
+        let file = www.open(&f.name[..f.name_len as usize]).await.map_err(fs_error)?;
         // SAFETY: inside the cache buffer, which we hold.
         let to = unsafe { core::slice::from_raw_parts_mut((cache + f.off as usize) as *mut u8, f.len as usize) };
         let mut off = 0;
         while off < to.len() {
-            match Fs(fs).read(file, off as u64, &mut to[off..]).await.map_err(fs_error)? {
+            match www.read(file, off as u64, &mut to[off..]).await.map_err(fs_error)? {
                 0 => return Err(Error::BadAddr),
                 n => off += n,
             }
         }
     }
-    let _ = rt::drop_cap(fs);
     Ok(h().nfiles)
 }
 

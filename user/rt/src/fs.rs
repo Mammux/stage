@@ -5,13 +5,15 @@
 
 pub use protocols::fs::*;
 
-use abi::disk::valid_name;
+use abi::disk::{components, valid_path, PATH_MAX};
 use abi::{CapSlot, NO_CAP};
 use crate::exec::{ask_buf, Reply};
 
 
-/// A file-system capability: the service itself, or a caretaker in front
-/// of it. Copying an `Fs` copies the slot number, not the capability.
+/// A file-system capability: the service itself, a caretaker in front of
+/// it, or a capability confined to one directory ([`Fs::dir`]). Names are
+/// paths from that directory. Copying an `Fs` copies the slot number, not
+/// the capability.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fs(pub CapSlot);
 
@@ -28,7 +30,8 @@ pub struct File {
 pub struct Listing {
     pub count: u64,
     pub free_bytes: u64,
-    /// Bytes of `name size` lines written to the buffer.
+    /// Bytes of `name size` (file) and `name/ entries` (directory) lines
+    /// written to the buffer.
     pub len: usize,
 }
 
@@ -75,9 +78,20 @@ impl Fs {
         })?
     }
 
-    /// `#list`: the `name size` lines go to `out` (cut if it is short).
+    /// `#list`: the capability's own directory; the lines go to `out`
+    /// (cut if it is short).
     pub async fn list(self, out: &mut [u8]) -> Result<Listing, FsError> {
-        let d = ask(self.0, Request::List.encode()).await?;
+        self.list_at(b"", 0, out).await
+    }
+
+    /// `#list` of directory `path`, from its `skip`th entry on. The
+    /// service sends as many whole lines as fit in one message; `count`
+    /// is how many entries the directory has in all.
+    pub async fn list_at(self, path: &[u8], skip: u64, out: &mut [u8]) -> Result<Listing, FsError> {
+        if components(path).is_none() {
+            return Err(FsError::BadName);
+        }
+        let d = ask(self.0, Request::List { skip, path }.encode()).await?;
         answer(Op::List, &d, |r| match r {
             Response::Files { count, free_bytes, listing } => {
                 let len = listing.len().min(out.len());
@@ -91,7 +105,7 @@ impl Fs {
     /// `#create`: a writer for a new version of `name`. Needs a capability
     /// with `abi::fs::WRITE`.
     pub async fn create(self, name: &[u8]) -> Result<Writer, FsError> {
-        if !valid_name(name) {
+        if !valid_path(name) {
             return Err(FsError::BadName);
         }
         let d = ask(self.0, Request::Create { name }.encode()).await?;
@@ -105,13 +119,72 @@ impl Fs {
     }
 
     /// `#remove`: the name stops existing; open versions read on until
-    /// their space is reused.
+    /// their space is reused. A directory must be empty.
     pub async fn remove(self, name: &[u8]) -> Result<(), FsError> {
-        if !valid_name(name) {
+        if !valid_path(name) {
             return Err(FsError::BadName);
         }
-        let d = ask(self.0, Request::Remove { name }.encode()).await?;
+        let d = ask(self.0, Request::Remove { recursive: 0, name }.encode()).await?;
         answer(Op::Remove, &d, |r| matches!(r, Response::Ok { .. }).then_some(()))
+    }
+
+    /// `#remove` with `recursive`: a file, or a directory and everything
+    /// in it, in one step; how many entries went.
+    pub async fn remove_all(self, name: &[u8]) -> Result<u64, FsError> {
+        if !valid_path(name) {
+            return Err(FsError::BadName);
+        }
+        let d = ask(self.0, Request::Remove { recursive: 1, name }.encode()).await?;
+        answer(Op::Remove, &d, |r| match r {
+            Response::Ok { value } => Some(value),
+            _ => None,
+        })
+    }
+
+    /// `#rename`: `from` becomes `to` (another name, another directory or
+    /// both) in one step. A file at `to` is replaced.
+    pub async fn rename(self, from: &[u8], to: &[u8]) -> Result<(), FsError> {
+        if !valid_path(from) || !valid_path(to) {
+            return Err(FsError::BadName);
+        }
+        // Sent before the first await, so the buffer is not part of the
+        // future (callers' executor slots are small).
+        let asked = {
+            let mut paths = [0u8; 2 * PATH_MAX];
+            paths[..from.len()].copy_from_slice(from);
+            paths[from.len()..from.len() + to.len()].copy_from_slice(to);
+            let wire = Request::Rename { split: from.len() as u64, paths: &paths[..from.len() + to.len()] }.encode();
+            ask_buf(self.0, &wire.message, wire.payload).map_err(FsError::Unavailable)?
+        };
+        let d = asked.await;
+        answer(Op::Rename, &d, |r| matches!(r, Response::Ok { .. }).then_some(()))
+    }
+
+    /// `#mkdir`: a new, empty directory. Needs a capability with
+    /// `abi::fs::WRITE`.
+    pub async fn mkdir(self, path: &[u8]) -> Result<(), FsError> {
+        if !valid_path(path) {
+            return Err(FsError::BadName);
+        }
+        let d = ask(self.0, Request::Mkdir { path }.encode()).await?;
+        answer(Op::Mkdir, &d, |r| matches!(r, Response::Ok { .. }).then_some(()))
+    }
+
+    /// `#dir`: a capability confined to directory `path` (empty: this
+    /// one), read-only if `readonly` or if this capability is. Paths through
+    /// it start there and cannot leave it. The caller owns the capability:
+    /// drop it with `rt::drop_cap(fs.0)` when done.
+    pub async fn dir(self, path: &[u8], readonly: bool) -> Result<Fs, FsError> {
+        if path.len() > PATH_MAX || components(path).is_none() {
+            return Err(FsError::BadName);
+        }
+        let d = ask(self.0, Request::Dir { readonly: readonly as u64, path }.encode()).await?;
+        let cap = answer(Op::Dir, &d, |r| match r {
+            Response::Directory { dir } => Some(dir),
+            _ => None,
+        })?;
+        // In the receive window: keep it now.
+        Ok(Fs(crate::keep(cap).map_err(FsError::Unavailable)?))
     }
 }
 

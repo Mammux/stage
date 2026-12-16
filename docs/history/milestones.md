@@ -54,6 +54,7 @@ build log next to this file if the work had steps worth recording).
 | Link | Running programs across instances: `run beta:hello` reads the program over the link; `beta:run hello` runs it there through a runner each link offers, with a console relay, budgets, and an end with the link (six steps) | #36 | |
 | Clock | Fix: running the clock a second time (a label's forward capability kept with GRANT, `caretaker_giving`); `demo=clock` runs it twice | #37 | |
 | GUI | Remote windows: list windows drawn by the compositor from draw lists (`#listwindow`, `#draw`), the `Draw` trait, the clock on either kind of window, a display passed with `beta:run` from the terminal window; the terminal as a disk program that asks root for its shell and draws on either kind of window, so `beta:run term &` works; `demo=drawlist`, `demo=rwindow` (eight steps) | #38 | |
+| Storage | Directories: disk format v2 (one table of 511 files and directories with parents), paths, `#mkdir`, `#dir` capabilities confined to a directory, the web server reading `www` through one, `#rename` and recursive `#remove`, the shell's `cd`, `pwd`, `mkdir`, `rmdir`, `mv`, `rm -r` (seven steps) | | |
 
 ## Decisions worth remembering
 
@@ -101,3 +102,11 @@ build log next to this file if the work had steps worth recording).
   run over a link unchanged; draw lists keep a clock tick at 180 bytes
   instead of kilobytes, as the GUI design planned, at the price of apps
   drawing through `rt::gfx::Draw`.
+* **Directories in one table, confined by capabilities** (2026-12-16,
+  Magnus's choice). The whole tree stays one copy-on-write table, so a
+  change is still one atomic table write; a tree of directory blocks
+  rewritten up to the root would scale past 511 entries at about twice
+  the work. A directory is handed out as a capability (`#dir`) that
+  paths cannot leave, rather than paths alone with every capability
+  seeing the whole disk. The disk format is version 2; version 1 disks
+  are not read (the build makes a new image).
