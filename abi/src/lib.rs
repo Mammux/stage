@@ -175,6 +175,42 @@ pub mod fs {
     pub const WRITE: u64 = 1 << 48;
     /// A capability to one new file version: `HANDLE | generation << 8 | slot`.
     pub const HANDLE: u64 = 1 << 63 | 1 << 47;
+    /// A capability confined to one directory: `DIR | id << 16`, plus
+    /// [`WRITE`] if it may change things there. Paths sent through it are
+    /// resolved from that directory and cannot leave it. Without `DIR`, a
+    /// file system capability starts at the root.
+    pub const DIR: u64 = 1 << 63 | 1 << 46;
+    /// Directory ids in a badge: 28 bits from bit 16.
+    pub const DIR_ID_MASK: u64 = 0x0fff_ffff;
+
+    /// The badge of a capability confined to directory `id`.
+    pub const fn dir(id: u32, write: bool) -> u64 {
+        DIR | (id as u64 & DIR_ID_MASK) << 16 | if write { WRITE } else { 0 }
+    }
+
+    /// The directory a badge is confined to, if it is.
+    pub const fn dir_id(badge: u64) -> Option<u32> {
+        if badge & DIR == DIR && badge & HANDLE != HANDLE {
+            Some((badge >> 16 & DIR_ID_MASK) as u32)
+        } else {
+            None
+        }
+    }
+
+    /// Error codes for what only directories can go wrong with, after the
+    /// kernel's (`#error(code)`; wire v1 answers older cases with kernel
+    /// codes, which keep their meaning).
+    /// A directory on the path does not exist.
+    pub const NOT_FOUND: i64 = -32;
+    /// A name on the path, or the name a request needs a directory for,
+    /// is a file.
+    pub const NOT_DIR: i64 = -33;
+    /// The name is a directory, and the request needs a file.
+    pub const IS_DIR: i64 = -34;
+    /// `#remove` of a directory that is not empty.
+    pub const NOT_EMPTY: i64 = -35;
+    /// `#mkdir` of a name that exists.
+    pub const EXISTS: i64 = -36;
 }
 
 /// Badges of the capabilities to a name server (`rt::nameserver`, design

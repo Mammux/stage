@@ -64,7 +64,7 @@ fn main() {
     // to QEMU.
     let mut files: Vec<(&str, Vec<u8>)> = DISK_PROGRAMS.iter().map(|&p| (p, fs::read(bin.join(p)).expect("program ELF"))).collect();
     files.push(("readme", README.to_vec()));
-    // The web server's files (direction 9b), as `www/<name>`.
+    // The web server's files (direction 9b), in the directory `www`.
     let mut www: Vec<(String, Vec<u8>)> = fs::read_dir(dir.join("../www"))
         .map(|d| d.flatten().filter(|e| e.path().is_file()).map(|e| (format!("www/{}", e.file_name().to_string_lossy()), fs::read(e.path()).unwrap())).collect())
         .unwrap_or_default();
@@ -74,7 +74,7 @@ fn main() {
     www.push(("www/large.txt".into(), large_file()));
     www.sort();
     for (name, _) in &www {
-        assert!(name.len() <= 16, "{name}: disk file names have at most 16 bytes");
+        assert!(abi::disk::valid_path(name.as_bytes()), "{name}: not a valid disk path (names of 1 to 32 bytes, no spaces)");
     }
     files.extend(www.iter().map(|(n, b)| (n.as_str(), b.clone())));
     // SSH design, step 5: the host key goes to the kernel, never to the
