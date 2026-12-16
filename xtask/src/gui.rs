@@ -646,6 +646,9 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     let (nx, ny) = (CLOCK_X + 96, CLOCK_Y + 80);
     let img = q.wait_screen(60, |i| clock_readout_at(i, nx, ny).is_some())?;
     r.check("beta:run clock & opens it again", clock_readout_at(&img, nx, ny).is_some());
+    // Alpha's root polls the compositor's window count every 100 ms (on a
+    // slow host, less often): give it time to see this window open.
+    std::thread::sleep(Duration::from_secs(2));
     lose_link();
     let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_none())?;
     r.check("killing beta (the link is lost) closes the window", clock_readout_at(&img, nx, ny).is_none());
