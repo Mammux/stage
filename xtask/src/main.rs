@@ -287,7 +287,10 @@ mkdir docs\rrm docs\rcat docs\rcat readme/x\rcd readme\rcd nowhere\rls www\rexit
 const STORAGE_2: &str = "ls\rcat notes.txt\rsum www/large.txt\rsum big\rcp www/large.txt torn\r";
 const STORAGE_KILL: &str = "cp: copying 1048576 byte(s) from www/large.txt to torn";
 /// Third boot: what the crash left.
-const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rcat docs/plan\rsum docs/old/readme\rsum readme\rrm docs/old/readme\rrmdir docs/old\rrm docs/plan\rrmdir docs\rls\rexit\r";
+/// Then move and rename files and directories, and remove whole trees.
+const STORAGE_3: &str = "ls\rcat notes.txt\rsum big\rrm big\rls\rcat docs/plan\rsum docs/old/readme\rsum readme\r\
+mv docs/plan docs/old\rcat docs/old/plan\rmv docs/old archive\rls archive\rmv archive archive/inner\rmkdir keep\rmv notes.txt keep/n\rcat keep/n\rmv keep/n renamed\r\
+rm -r archive\rrm -r keep\rrmdir docs\rls\rexit\r";
 
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
@@ -566,7 +569,9 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("the working directory follows cd", out1.contains("\n/docs\r") && out1.contains("\n/docs/old\r"));
     check("a directory lists its files and directories", out1.contains("  plan ") && out1.contains("  old/ 1"));
     check("the third boot reads the files in directories", out3.contains("written inside a directory") && sum(&out3, "docs/old/readme").is_some() && sum(&out3, "docs/old/readme") == sum(&out3, "readme"));
-    check("the directories are gone once emptied and removed", out3.contains("rm: removed docs") && out3.contains("rm: removed docs/old\r") && !out3.rsplit("rm: removed docs").next().unwrap_or("").contains("  docs/"));
+    let last_ls = out3.rsplit("rm: removed docs").next().unwrap_or("");
+    check("moved and renamed entries read back", out3.matches("written inside a directory").count() >= 2 && out3.matches("hello again from the first boot").count() >= 2);
+    check("rm -r and rmdir leave no directories", out3.contains("rm: removed archive (3 entr(ies))") && out3.contains("rm: removed docs\r") && !last_ls.contains("  docs/") && !last_ls.contains("  archive/") && !last_ls.contains("  keep/") && last_ls.contains("  renamed "));
     let out = format!("{out1}\n----- second boot -----\n{out2}\n----- third boot -----\n{out3}\n{report}");
     (ok1 && ok3, out)
 }
@@ -1317,7 +1322,7 @@ const TESTS: &[Test] = &[
         args: "demo=shell disk=keep",
         secs: 90,
         input: no_input,
-        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk|mkdir: made docs/old|write: docs/plan now has|written inside a directory|mkdir docs: it exists|rm docs: the directory is not empty|cat docs: is a directory|cat readme/x: not a directory|cd /readme: not a directory|cd /nowhere: no such file|index.html |rm: removed docs/plan",
+        expect: "write: notes.txt now has|rm: removed scratch|cp: 1048576 byte(s) to big|rm: removed big|host: storage: after the kill, the torn copy is not on the disk|mkdir: made docs/old|write: docs/plan now has|written inside a directory|mkdir docs: it exists|rm docs: the directory is not empty|cat docs: is a directory|cat readme/x: not a directory|cd /readme: not a directory|cd /nowhere: no such file|index.html |mv: docs/plan is now docs/old/plan|mv: docs/old is now archive|mv archive archive/inner: a directory cannot move into itself|mv: keep/n is now renamed",
         ready: "stage> ",
         check: None,
         net: None,

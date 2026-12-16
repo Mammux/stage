@@ -325,6 +325,47 @@ async fn ls(line: [u8; 128], len: usize) {
     }
 }
 
+/// `rm -r <path>`: a file, or a directory and everything in it.
+async fn rm_all(line: [u8; 128], len: usize) {
+    let name = core::str::from_utf8(&line[..len]).unwrap_or("?");
+    let (fs, fname) = match locate(&line[..len]).await {
+        Ok(x) => x,
+        Err(e) => return say!("rm {}: {}", name, e),
+    };
+    let res = fs.remove_all(fname).await;
+    release(fs);
+    match res {
+        Ok(n) => say!("rm: removed {} ({} entr(ies))", name, n),
+        Err(e) => say!("rm {}: {}", name, e),
+    }
+}
+
+/// `mv <from> <to>`: rename or move, in one step. Into a directory that
+/// exists, the entry keeps its name.
+async fn mv(line: [u8; 128], len: usize) {
+    let Some((from, to)) = two(&line[..len]) else { return say!("usage: mv <from> <to>") };
+    if from.contains(&b':') || to.contains(&b':') {
+        return say!("mv: only on this instance's disk");
+    }
+    let mut path = [0u8; 256];
+    path[..to.len()].copy_from_slice(to);
+    let mut n = to.len();
+    if fs().list_at(to, 0, &mut []).await.is_ok() {
+        let base = from.rsplit(|&c| c == b'/').next().unwrap_or(from);
+        let sep = (n > 0) as usize;
+        if sep == 1 {
+            path[n] = b'/';
+        }
+        path[n + sep..n + sep + base.len()].copy_from_slice(base);
+        n += sep + base.len();
+    }
+    let (f, t) = (core::str::from_utf8(from).unwrap_or("?"), core::str::from_utf8(&path[..n]).unwrap_or("?"));
+    match fs().rename(from, &path[..n]).await {
+        Ok(()) => say!("mv: {} is now {}", f, t),
+        Err(e) => say!("mv {} {}: {}", f, t, e),
+    }
+}
+
 /// `cd [DIR]`: the shell's working directory, checked to be one.
 async fn cd(line: [u8; 128], len: usize) {
     let arg = core::str::from_utf8(&line[..len]).unwrap_or("?");
@@ -839,7 +880,7 @@ async fn exit() {
 /// The capability name a command needs, if any.
 fn needs(word: &str, rest: &str) -> Option<u64> {
     Some(match word {
-        "ls" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" => tag!("fs"),
+        "ls" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" => tag!("fs"),
         "run" | "revoke" | "links" | "link" => tag!("root"),
         "crash" if !rest.trim().is_empty() => tag!("root"),
         "crash" | "spin" => tag!("spawn"),
@@ -859,7 +900,7 @@ fn denied(word: &str, rest: &str) -> bool {
     let s = sh();
     let Some(name) = needs(word, rest) else { return false };
     let absent = match word {
-        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" => !s.disk,
+        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" => !s.disk,
         "ping" | "netstat" | "netloss" => !s.network,
         _ => false,
     };
@@ -901,11 +942,11 @@ fn run(cmd: &str) {
     match word {
         "help" => {
             say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
-            say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
+            say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
             say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
         }
-        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" if !s.disk => say!("{}: no disk", word),
+        "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" if !s.disk => say!("{}: no disk", word),
         "pwd" => say!("/{}", core::str::from_utf8(&s.cwd[..s.cwd_len]).unwrap_or("?")),
         "trace" => match rest.trim() {
             "on" => return start(trace(tag!("start")), After::Prompt),
@@ -913,13 +954,17 @@ fn run(cmd: &str) {
             "" | "dump" => return start(trace_dump(), After::Prompt),
             _ => say!("usage: trace on|off|dump"),
         },
-        "write" | "cat" | "rm" | "cp" | "sum" | "mkdir" | "rmdir" if rest.trim().is_empty() => {
-            say!("usage: write <file> <text>, cat <file>, cp <from> <to>, sum <file>, rm <file>, mkdir <dir>, rmdir <dir>")
+        "write" | "cat" | "rm" | "cp" | "sum" | "mkdir" | "rmdir" | "mv" if rest.trim().is_empty() => {
+            say!("usage: write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>")
         }
-        "ls" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "mkdir" | "rmdir" => {
+        "ls" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "mkdir" | "rmdir" | "mv" => {
             // Paths from the working directory: the first word (both for
-            // cp), and the rest as it is.
-            let arg = rest.trim().as_bytes();
+            // cp and mv), and the rest as it is.
+            let mut arg = rest.trim().as_bytes();
+            let recursive = word == "rm" && (arg.starts_with(b"-r ") || arg.starts_with(b"-rf "));
+            if recursive {
+                arg = arg[arg.iter().position(|&b| b == b' ').unwrap_or(0)..].trim_ascii();
+            }
             let (first, tail) = match arg.iter().position(|&b| b == b' ') {
                 Some(i) => (&arg[..i], &arg[i..]),
                 None => (arg, &arg[arg.len()..]),
@@ -930,7 +975,7 @@ fn run(cmd: &str) {
                 say!("{}: the path is too long", word);
                 return prompt();
             };
-            if word == "cp" {
+            if word == "cp" || word == "mv" {
                 let mut to = [0u8; 128];
                 match resolve(tail.trim_ascii(), &mut to) {
                     Some(m) if n + 1 + m <= buf.len() && !tail.trim_ascii().is_empty() => {
@@ -940,7 +985,7 @@ fn run(cmd: &str) {
                     }
                     Some(_) if tail.trim_ascii().is_empty() => {}
                     _ => {
-                        say!("cp: the path is too long");
+                        say!("{}: the path is too long", word);
                         return prompt();
                     }
                 }
@@ -961,6 +1006,8 @@ fn run(cmd: &str) {
                 "cat" => start(cat(buf, n), After::Prompt),
                 "cp" => start(cp(buf, n), After::Prompt),
                 "sum" => start(sum(buf, n), After::Prompt),
+                "mv" => start(mv(buf, n), After::Prompt),
+                _ if recursive => start(rm_all(buf, n), After::Prompt),
                 _ => start(rm(buf, n), After::Prompt),
             };
         }
