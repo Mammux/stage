@@ -42,9 +42,10 @@ services already used, so typed and raw clients interoperate.
 |---|---|---|
 | `fs` | file system: `open`, `read`, `list` (a directory, from an entry on), `create`, `remove` (a file, an empty directory, or with `recursive` a whole tree), `rename` (move or rename in one step), `mkdir`, `dir` (answered `directory` with a capability confined to that directory); writer `write`, `commit`, `abort`. Names are `/`-separated paths from the capability's directory | `Fs` (`list_at`, `mkdir`, `dir`, `rename`, `remove_all`), `Writer` (aborts on drop), `FsError` |
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
-| `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
+| `domain` | kernel spawn and memory actors; `NameRequest::Name` (spawn `#name`, a payload) | `Spawn` (`name`), `Memory` |
+| `trace` | kernel trace service: `start`, `stop`, `dump`, `snapshot(first, record)` answered `snapshot` with an `abi::snapshot` payload | `rt::trace::Tracer` (`snapshot`) |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
-| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)`; before `start`, for graphical programs (`Setup`): `display` (display, memory), `own` (domain, actor), `clock` (timer, Unix nanoseconds at tick 0), `shells` (a capability for `Shells`, own domain with SPAWN); `Shells`: `shell(terminal, domain)` answered `shell` with the shell (the terminal app) | `Started`, `Args`, `Gui` |
+| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)`; before `start`, for graphical programs (`Setup`): `display` (display, memory), `own` (domain, actor), `clock` (timer, Unix nanoseconds at tick 0), `shells` (a capability for `Shells`, own domain with SPAWN), `observe` (the trace service, `#snapshot` only: the monitor app); `Shells`: `shell(terminal, domain)` answered `shell` with the shell (the terminal app) | `Started`, `Args`, `Gui` |
 | `names` | name server: `take`, `register`, `unregister`, `lookup`, `list`; `ok`, `found`, `none`, `names` | `rt::nameserver` (`register`, `lookup`) |
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |

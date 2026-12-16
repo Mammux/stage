@@ -95,6 +95,9 @@ pub struct Gui {
     /// ([`Setup::Shells`], the terminal app); `NO_CAP` if not given.
     pub shells: CapSlot,
     pub spawn_domain: CapSlot,
+    /// The trace service, for `#snapshot` only ([`Setup::Observe`], the
+    /// monitor app); `NO_CAP` if not given.
+    pub tracer: CapSlot,
     /// Unix time in nanoseconds at timer tick 0 (0 without a real-time
     /// clock); see [`crate::calendar::now_ns`].
     pub epoch_ns: u64,
@@ -102,7 +105,7 @@ pub struct Gui {
 
 impl Gui {
     pub const fn new() -> Gui {
-        Gui { display: NO_CAP, memory: NO_CAP, domain: NO_CAP, me: NO_CAP, timer: NO_CAP, shells: NO_CAP, spawn_domain: NO_CAP, epoch_ns: 0 }
+        Gui { display: NO_CAP, memory: NO_CAP, domain: NO_CAP, me: NO_CAP, timer: NO_CAP, shells: NO_CAP, spawn_domain: NO_CAP, tracer: NO_CAP, epoch_ns: 0 }
     }
 
     /// Keep the capabilities of a [`Setup`] message; false if `d` is none.
@@ -113,6 +116,7 @@ impl Gui {
             Ok(Some(Setup::Own { domain, actor })) => (self.domain, self.me) = (keep(domain), keep(actor)),
             Ok(Some(Setup::Clock { epoch_ns, timer })) => (self.epoch_ns, self.timer) = (epoch_ns, keep(timer)),
             Ok(Some(Setup::Shells { shells, domain })) => (self.shells, self.spawn_domain) = (keep(shells), keep(domain)),
+            Ok(Some(Setup::Observe { tracer })) => self.tracer = keep(tracer),
             _ => return false,
         }
         true

@@ -3,7 +3,7 @@
 # them) by the kernel's build script, which embeds the result.
 [workspace]
 resolver = "2"
-members = ["rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock"]
+members = ["rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock", "monitor"]
 
 [workspace.package]
 edition = "2021"

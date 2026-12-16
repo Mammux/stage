@@ -27,6 +27,7 @@ pub mod names;
 pub mod program;
 pub mod proxy;
 pub mod supervisor;
+pub mod trace;
 
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;
