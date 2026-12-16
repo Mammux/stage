@@ -40,8 +40,34 @@ crate::messages! {
         /// The timer, and the Unix time in nanoseconds at timer tick 0 (0
         /// without a real-time clock).
         Clock("clock") { word epoch_ns @ 0, cap timer @ 0 },
+        /// A capability for asking for shells ([`Shells`], the terminal
+        /// app), and its own domain with SPAWN and GRANT, to create them
+        /// under.
+        Shells("shells") { cap shells @ 0, cap domain @ 1 },
     }
 }
+
+crate::messages! {
+    /// To the capability of [`Setup::Shells`] (the root actor): load a
+    /// shell under `domain` (SPAWN), whose console, tty and report are
+    /// `terminal` (an unbadged capability with GRANT, minted with the
+    /// terminal's badges `TTY` and `BYE`). Answered with the shell.
+    pub request enum Shells {
+        Shell("shell") { cap terminal @ 0, cap domain @ 1 },
+    }
+}
+
+crate::messages! {
+    /// The answer to [`Shells::Shell`]: the shell, for typed `#bytes`.
+    pub reply enum Shelled {
+        Shell("shell") { cap shell @ 0 },
+    }
+}
+
+/// The badges a terminal's capabilities to itself carry for its shell:
+/// its console and tty (`#write`, `#flush`) and its report (`#done`).
+pub const TERMINAL_TTY: u64 = 1 << 63 | 1;
+pub const TERMINAL_BYE: u64 = 1 << 63 | 2;
 
 /// Decode `#start`; `Ok(None)` for any other message.
 pub fn decode_start<'a>(d: &Delivery, payload: &'a [u8]) -> Result<Option<Incoming<Request<'a>>>, DecodeError> {
@@ -77,6 +103,12 @@ mod tests {
         let mut page = delivery(tag!("clock"), kind::REQUEST, [99, 0, 0, 0, 0], b"");
         page.delivery_mut().caps[0] = CapSlot(9);
         assert_eq!(Setup::decode(page.delivery(), page.payload()).unwrap(), Some(Setup::Clock { epoch_ns: 99, timer: CapSlot(9) }));
+        let m = Setup::Shells { shells: CapSlot(10), domain: CapSlot(11) }.encode().message;
+        assert_eq!((m.tag, m.caps), (tag!("shells"), [CapSlot(10), CapSlot(11)]));
+        let m = Shells::Shell { terminal: CapSlot(12), domain: CapSlot(13) }.encode().message;
+        assert_eq!((m.tag, m.caps), (tag!("shell"), [CapSlot(12), CapSlot(13)]));
+        let m = Shelled::Shell { shell: CapSlot(14) }.encode().message;
+        assert_eq!((m.tag, m.caps[0]), (tag!("shell"), CapSlot(14)));
         let page = delivery(tag!("start"), kind::REQUEST, [0; 5], b"");
         assert_eq!(Setup::decode(page.delivery(), page.payload()).unwrap(), None);
     }

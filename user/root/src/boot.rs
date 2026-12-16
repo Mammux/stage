@@ -315,6 +315,12 @@ pub const ROOT_USER: u64 = CLIENT | 7;
 /// Like `ROOT_USER`, and the programs it runs get a display (`#display`,
 /// `#own` and `#clock` before `#start`, see `gui::setup_app`).
 pub const ROOT_DESKTOP: u64 = CLIENT | 9;
+/// A graphical program's capability for asking for shells (the terminal
+/// app, `gui::shell_for`): ours get desktop shells; a linked instance's
+/// (`ROOT_GUEST_SHELLS`) get `user` shells, under the link's guest
+/// domain like the program.
+pub const ROOT_SHELLS: u64 = CLIENT | 24;
+pub const ROOT_GUEST_SHELLS: u64 = CLIENT | 25;
 /// The remote shell servers' badge (SSH design, step 3): `#load` of a
 /// session's programs under the server's domain.
 pub const ROOT_SERVER: u64 = CLIENT | 8;
@@ -1187,6 +1193,9 @@ pub fn handle(d: &'static Delivery) {
     }
     if d.tag == tag!("load") && d.is_request() {
         return load_for(d);
+    }
+    if d.tag == tag!("shell") && d.is_request() && (d.badge == ROOT_SHELLS || d.badge == ROOT_GUEST_SHELLS) {
+        return crate::gui::shell_for(d);
     }
     crate::run::handle(d)
 }

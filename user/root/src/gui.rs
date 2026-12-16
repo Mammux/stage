@@ -32,12 +32,16 @@
 //!
 //! The terminal (step 4): a `term` window running a shell with the
 //! `user` profile, in a domain under the terminal's (killing the
-//! terminal's domain ends its shell too). Started at boot when the screen
-//! is shown (`gui=on`), and by `demo=term`: the root actor prints `term:
-//! ready`, the host types `ls`, `run hello` and `exit` into the window
-//! through QMP and reads the text back off a screendump, and the root
-//! actor checks the terminal's grid (`#screen`) once the shell has
-//! exited.
+//! terminal's domain ends its shell too). `term` is a program on the
+//! disk: the root actor loads it from there at boot when the screen is
+//! shown (`gui=on`) and for `demo=term`, and gives it what a desktop
+//! shell's program gets (`setup_app`), including a capability for
+//! asking for its shell (`shell_for`). In `demo=term` the root actor
+//! prints `term: ready` once the shell has greeted the window; the host
+//! types `ls`, `run hello`, `run term 40 12 &` (a second terminal, which
+//! it ends) and `exit` into the windows through QMP and reads the text
+//! back off screendumps, and the root actor checks the terminal's grid
+//! (`#screen`) once the shell has exited.
 //!
 //! Remote windows: `demo=drawlist` (a list window shows what a surface
 //! window shows) and `demo=rwindow` (a linked instance's clock in a
@@ -320,29 +324,86 @@ pub async fn display_for_peer(name: &str) -> Result<CapSlot, Error> {
 /// instance's display, through the bridge, and the rest is ours: the
 /// memory actor, its own domain and actor, the timer and the wall clock.
 pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot) -> Result<(), Error> {
+    setup(actor, dom, display, crate::boot::ROOT_GUEST_SHELLS)
+}
+
+/// What a graphical program gets before `#start`: `display`, the
+/// memory actor, its own domain and actor, the timer and the wall-clock
+/// epoch, and a capability to ask us for shells (badge `shells`, see
+/// [`shell_for`]) with its domain to create them under.
+fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64) -> Result<(), Error> {
     use rt::program::Setup;
     rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
     let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
     rt::send(actor, NO_CAP, &own.encode().message)?;
     rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    let shells = Setup::Shells { shells: crate::boot::client(crate::boot::SELF, shells & !crate::boot::CLIENT), domain: only(dom, rights::SPAWN | rights::GRANT) };
+    rt::send(actor, NO_CAP, &shells.encode().message)?;
     Ok(())
 }
 
-/// A program that a desktop shell runs (the clock app), between loading
-/// and `#start`: a display labelled with its name, the memory actor, its
-/// own domain and actor, the timer and the wall-clock epoch. Nothing if
-/// there is no compositor.
+/// A program that a desktop shell runs (the clock app, the terminal),
+/// between loading and `#start`: a display labelled with its name and
+/// the rest of [`setup`]. Nothing if there is no compositor.
 pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str) -> Result<(), Error> {
-    use rt::program::Setup;
     if unsafe { COMP } == NO_CAP {
         return Ok(());
     }
     let (display, _) = display_for(name).await?;
-    rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
-    let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
-    rt::send(actor, NO_CAP, &own.encode().message)?;
-    rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
-    Ok(())
+    setup(actor, dom, display, crate::boot::ROOT_SHELLS)
+}
+
+/// `#shell` from a program we set up (badge `ROOT_SHELLS`, or
+/// `ROOT_GUEST_SHELLS` for a linked instance's program): load a shell
+/// under the domain it sent, wired to the terminal it sent, with the
+/// `user` profile; a desktop shell (whose programs get a display) for
+/// our own programs. Answers with the shell.
+pub fn shell_for(d: &rt::abi::Delivery) {
+    let keep = |c: CapSlot| rt::keep(c).unwrap_or(NO_CAP);
+    let (k, term, dom) = (keep(d.reply), keep(d.caps[0]), keep(d.caps[1]));
+    let profile = if d.badge == crate::boot::ROOT_SHELLS { crate::boot::ROOT_DESKTOP } else { crate::boot::ROOT_USER };
+    if k == NO_CAP || exec_spawn(shell_task(k, term, dom, profile)).is_err() {
+        for c in [k, term, dom] {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+    }
+}
+
+fn exec_spawn<F: core::future::Future<Output = ()> + 'static>(f: F) -> Result<(), ()> {
+    crate::boot::exec().spawn(f).map_err(|_| ())
+}
+
+async fn shell_task(k: CapSlot, term: CapSlot, dom: CapSlot, profile: u64) {
+    use rt::program::{Shelled, TERMINAL_BYE, TERMINAL_TTY};
+    let r = async {
+        if term == NO_CAP || dom == NO_CAP {
+            return Err("a terminal and a domain");
+        }
+        let (sdom, shell) = load_under("shell", dom).await.map_err(|_| "load the shell")?;
+        let mint = |badge: u64, r: u8| rt::mint(term, badge, r).unwrap_or(NO_CAP);
+        let tty = [mint(TERMINAL_TTY, rights::SEND), mint(TERMINAL_TTY, rights::SEND | rights::GRANT), mint(TERMINAL_BYE, rights::SEND)];
+        let wired = crate::sessions::profile_shell(shell, sdom, tty, profile);
+        let answer = only(shell, rights::SEND);
+        let _ = rt::drop_cap(sdom);
+        let _ = rt::drop_cap(shell);
+        wired.map(|_| answer)
+    };
+    match r.await {
+        Ok(shell) => {
+            let _ = rt::send(k, NO_CAP, &Shelled::Shell { shell }.encode().message);
+        }
+        Err(why) => {
+            println!("root: no shell for a terminal: {}", why);
+            let _ = rt::send(k, NO_CAP, &Message::with(tag!("error"), [Error::BadCap as i64 as u64]));
+        }
+    }
+    for c in [term, dom] {
+        if c != NO_CAP {
+            let _ = rt::drop_cap(c);
+        }
+    }
 }
 
 /// Give a program the root actor started the timer, so it can retry
@@ -533,40 +594,61 @@ async fn input_test() -> Result<(), &'static str> {
 /// surface is on screen.
 struct Terminal {
     actor: CapSlot,
-    x: i32,
-    y: i32,
 }
 
-/// The terminal's badges for its shell (`term::TTY`, `term::BYE`).
-const TERM_TTY: u64 = 1 << 63 | 1;
-const TERM_BYE: u64 = 1 << 63 | 2;
-
-/// Start a `term` window and a shell under it.
+/// Start the `term` program from the disk, as a desktop shell's `run
+/// term` would, with a grid that fits the screen; it opens its window
+/// and asks us for its shell (`shell_for`). We keep its actor, unbadged,
+/// for `#screen`.
 async fn start_terminal() -> Result<Terminal, &'static str> {
-    let (dom, term) = load_program("term").await.map_err(|_| "load term")?;
     // As many cells as fit the screen, up to 80 x 24: QEMU's window can
     // make the mode smaller than asked for (640 x 480 with GTK).
     let mode = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
     let _ = rt::drop_cap(mode.framebuffer);
     let cols = (mode.width as i32 - 2 * BORDER - 24) / 8;
     let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / 16;
-    let mut m = Message::with(tag!("start"), [cols.max(1) as u64, rows.max(1) as u64]);
-    m.caps = [display_for("terminal").await.map_err(|_| "display capability")?.0, only(MEMORY, rights::SEND)];
-    rt::send(term, NO_CAP, &m).map_err(|_| "start term")?;
-    grant(term, tag!("grant"), 0, [only(dom, rights::MAP | rights::GRANT), only(term, rights::SEND | rights::GRANT)]).map_err(|_| "grant")?;
-    give_timer(term).map_err(|_| "timer")?;
-    let r = call(term, &Message::new(tag!("open"))).await.map_err(|_| "term could not open its window")?;
-    let (x, y) = (r.data[1] as i32, r.data[2] as i32);
-    // The shell's domain is a child of the terminal's.
-    let (sdom, shell) = load_under("shell", dom).await.map_err(|_| "load the shell")?;
-    let mint = |badge: u64, r: u8| rt::mint(term, badge, r).unwrap_or(NO_CAP);
-    let tty = [mint(TERM_TTY, rights::SEND), mint(TERM_TTY, rights::SEND | rights::GRANT), mint(TERM_BYE, rights::SEND)];
-    grant(term, tag!("shell"), 0, [only(shell, rights::SEND), NO_CAP]).map_err(|_| "grant the shell")?;
-    crate::sessions::profile_shell(shell, sdom, tty, crate::boot::ROOT_DESKTOP)?;
-    for c in [dom, sdom, shell] {
-        let _ = rt::drop_cap(c);
+    let (dom, term) = crate::run::load_file(b"term").await?;
+    let set = setup_app(term, dom, "terminal").await;
+    let _ = rt::drop_cap(dom);
+    set.map_err(|_| "display capability")?;
+    let mut args = [0u8; 24];
+    let n = decimal(cols.max(1) as u64, &mut args);
+    args[n] = b' ';
+    let n = n + 1 + decimal(rows.max(1) as u64, &mut args[n + 1..]);
+    let console = crate::boot::client(b().console, 10);
+    let start = rt::program::Request::Start { console, timebase: b().timebase, args: &args[..n] }.encode();
+    rt::send_buf(term, NO_CAP, &start.message, start.payload).map_err(|_| "start term")?;
+    // Ready once its shell has greeted it (in a window: it opens its
+    // window before it asks for the shell).
+    static mut GRID: [u8; 2048] = [0; 2048];
+    let grid = unsafe { &mut *core::ptr::addr_of_mut!(GRID) };
+    for _ in 0..300 {
+        if let Some((len, _)) = screen_text(term, grid).await {
+            if grid[..len].windows(10).any(|w| w == b"Type help.") {
+                return Ok(Terminal { actor: term });
+            }
+        }
+        crate::sessions::sleep_ms(100).await;
     }
-    Ok(Terminal { actor: term, x, y })
+    Err("the terminal's shell did not greet it")
+}
+
+/// `n` in decimal at the start of `out`; its length.
+fn decimal(mut n: u64, out: &mut [u8]) -> usize {
+    let mut digits = [0u8; 20];
+    let mut k = 0;
+    loop {
+        digits[k] = b'0' + (n % 10) as u8;
+        k += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for i in 0..k {
+        out[i] = digits[k - 1 - i];
+    }
+    k
 }
 
 /// The terminal's grid as text, and whether its shell has exited.
@@ -584,7 +666,7 @@ async fn term_test() -> Result<(), &'static str> {
         return Err("no compositor (is there a virtio-gpu device?)");
     }
     let t = start_terminal().await?;
-    println!("term: ready, window at {},{}", t.x, t.y);
+    println!("term: ready");
     // A static buffer keeps the task small enough for root's executor.
     static mut TEXT: [u8; 2048] = [0; 2048];
     let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
@@ -608,8 +690,8 @@ async fn term_test() -> Result<(), &'static str> {
         println!("term: {} {}", if good { "ok  " } else { "FAIL" }, what);
     };
     check(seen.1, "the shell exited (exit typed into the window)");
-    check(s.contains("Type help."), "the shell greets the terminal");
-    check(s.contains("stage> ls"), "the typed command is echoed");
+    check(s.contains("stage> run term 40 12 &"), "the typed command is echoed");
+    check(s.contains("run: term exited with code 0"), "run term & ran a second terminal from the disk, which exited");
     check(s.contains("file(s)"), "ls lists the disk in the window");
     check(s.contains("first primes") && s.contains("exited with code 0"), "run hello writes to the terminal and exits");
     check(s.contains("[shell exited]"), "the terminal shows that its shell exited");
@@ -855,7 +937,7 @@ async fn rwindow_test() -> Result<(), &'static str> {
         return Err("no compositor (is there a virtio-gpu device?)");
     }
     let t = start_terminal().await?;
-    println!("rwindow: ready, terminal at {},{}", t.x, t.y);
+    println!("rwindow: ready");
     let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
     let mut c = Checks::new("rwindow");
     let steps: [(u64, &str); 4] = [
@@ -901,7 +983,7 @@ async fn clock_test() -> Result<(), &'static str> {
         return Err("no compositor (is there a virtio-gpu device?)");
     }
     let t = start_terminal().await?;
-    println!("clock: ready, terminal at {},{}", t.x, t.y);
+    println!("clock: ready");
     let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
     let mut c = Checks::new("clock");
     // The host runs the clock and closes it, twice.

@@ -121,16 +121,25 @@ it was last clicked.
 
 ## The terminal (`user/term`)
 
-A window of up to 80 × 24 character cells running a shell: the root
-actor asks the GPU driver for the mode and gives the terminal as many
-cells as fit (QEMU's GTK window can start the guest at 640 × 480, which
-gets 77 × 24). The root actor
-starts it like `winapp`, then loads a shell into a domain under the
-terminal's (killing the terminal's domain ends its shell too) and wires
-it with the `user` profile of a remote session
-(`sessions::user_shell`): its `console`, `tty` and `report`
-capabilities lead to the terminal, badged `TTY` and `BYE`. The terminal
-gets a capability to the shell with `#shell`.
+A window of up to 80 × 24 character cells running a shell. `term` is a
+program on the disk, run like the clock (below): `run term &` in a
+terminal opens another (`run term COLS ROWS &` for a smaller grid). At
+boot (`gui=on`, `demo=term`) the root actor loads it from the disk
+itself (`run::load_file`), asks the GPU driver for the mode and passes
+as many cells as fit as its arguments (QEMU's GTK window can start the
+guest at 640 × 480, which gets 77 × 24), and keeps its actor for
+`#screen`.
+
+Besides what every graphical program gets, `setup_app` sends
+`#shells` (`program::Setup::Shells`): a root capability for asking for
+shells, badged `ROOT_SHELLS`, and the program's own domain with SPAWN.
+The terminal opens its window, then asks `#shell` with a capability to
+itself (unbadged, GRANT) and that domain. The root actor
+(`gui::shell_for`) loads a shell into a domain under the terminal's
+(killing the terminal's domain ends its shell too), mints the
+terminal's capability as the shell's `console`, `tty` and `report`
+(badges `TERMINAL_TTY` and `TERMINAL_BYE`), wires it as a desktop shell
+(`sessions::profile_shell`) and answers `#shell` with the shell.
 
 * **Output.** `#write` text from the shell, and from programs it runs
   (they get the `tty`), goes into the grid: printable ASCII, carriage
@@ -144,7 +153,7 @@ gets a capability to the shell with `#shell`.
 * **Input.** Keys become characters (`rt::display::ascii`), sent to the
   shell as `#bytes`. The close box types `exit`; when the shell reports
   `#done`, the terminal shows `[shell exited]`, and the close box then
-  closes the window.
+  closes the window and the program exits with code 0.
 * **`#screen`** (unbadged, from its starter) answers the grid as text,
   one line per row, with `data[0]` set once the shell has exited.
 
@@ -347,8 +356,10 @@ show the cursor plane.
   Enter and drags it by the title bar through QMP, then checks that it
   moved, that the mark and the text are drawn and that the app printed
   what it received.
-* `demo=term`: one terminal. The host types `ls`, `run hello` and `exit`
-  into it through QMP and reads each answer back off the screendump,
+* `demo=term`: one terminal, loaded from the disk. The host types `ls`,
+  `run hello`, `run term 40 12 &` (a second terminal: it types `exit`
+  into that one and clicks its close box) and `exit` into it through
+  QMP and reads each answer back off the screendump,
   matching every 8 × 16 cell against the guest's font
   (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor
   then checks the grid through `#screen` and ends the boot.

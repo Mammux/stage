@@ -267,6 +267,29 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
     unsafe { *core::ptr::addr_of_mut!(RUNNING) = false };
 }
 
+/// Load the program `name` from our disk into a fresh domain, as `#run`
+/// does, without starting it: its domain and actor (the terminal at
+/// boot, `gui::start_terminal`). Fails with "busy" during a `#run`.
+pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot), &'static str> {
+    let running = unsafe { &mut *core::ptr::addr_of_mut!(RUNNING) };
+    if *running {
+        return Err("busy");
+    }
+    if crate::boot::disk_fs() == NO_CAP {
+        return Err("no disk");
+    }
+    *running = true;
+    let label = core::str::from_utf8(name).unwrap_or("?");
+    let r = async {
+        let size = read(Fs(crate::boot::disk_fs()), name).await?;
+        let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
+        crate::boot::load_elf_with(elf, label, DomainOpts::default()).await.map_err(|_| "could not load it")
+    }
+    .await;
+    unsafe { *core::ptr::addr_of_mut!(RUNNING) = false };
+    r
+}
+
 /// Read file `name` into the load buffer; its size.
 async fn read(fs: Fs, name: &[u8]) -> Result<u64, &'static str> {
     let file = match fs.open(name).await {

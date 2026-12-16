@@ -85,7 +85,7 @@ gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
 input/        virtio-input driver (keyboard or tablet), events with credit
 compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
-term/         a terminal window running a shell
+term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
 entropy/      the entropy actor (ChaCha20, fast key erasure)

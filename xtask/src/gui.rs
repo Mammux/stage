@@ -147,6 +147,15 @@ impl Qmp {
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
     }
 
+    /// Move the pointer to `x, y` and click the left button there.
+    pub fn click(&mut self, x: usize, y: usize) -> Result<(), String> {
+        self.pointer(x, y)?;
+        std::thread::sleep(Duration::from_millis(100));
+        self.button(true)?;
+        std::thread::sleep(Duration::from_millis(50));
+        self.button(false)
+    }
+
     pub fn button(&mut self, down: bool) -> Result<(), String> {
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"btn","data":{{"down":{down},"button":"left"}}}}]}}}}"#)).map(drop)
     }
@@ -386,7 +395,10 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
 
 /// `demo=term` (step 4): type `ls`, `run hello` and `exit` into the
 /// terminal window (the first window, surface at 64,64; text from 68,68,
-/// 80 × 24 cells) and read each answer back off the screen.
+/// 80 × 24 cells) and read each answer back off the screen. Before
+/// `exit`, `run term 40 12 &` opens a second terminal from the disk (the
+/// second window, at 112,104, focused): type `exit` into it, close it
+/// with its close box, and click back into the first.
 pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut r = Report::new("term");
     if let Err(e) = term_steps(port, &mut r) {
@@ -401,11 +413,30 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     let mut q = Qmp::connect(port)?;
     let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
     r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
-    for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0"), ("exit\n", "[shell exited]")] {
+    for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0")] {
         q.type_text(typed)?;
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
+    // A second terminal, from the disk.
+    let (x2, y2, w2) = (112, 104, 40 * 8 + 8);
+    let second = |i: &Image| read_text(i, x2 + 4, y2 + 4, 40, 12, FG);
+    q.type_text("run term 40 12 &\n")?;
+    let img = q.wait_screen(20, |i| second(i).contains("stage>"))?;
+    r.check("run term 40 12 & opens a second terminal with its own shell", second(&img).contains("stage>"));
+    let _ = std::fs::write(super::root().join("target/term2.ppm"), img.to_ppm());
+    q.click(x2 + 100, y2 + 100)?;
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| second(i).contains("[shell exited]"))?;
+    r.check("typing exit into it ends its shell", second(&img).contains("[shell exited]"));
+    let (cx, cy) = (x2 + w2 - 10, y2 - 10);
+    q.click(cx, cy)?;
+    let img = q.wait_screen(20, |i| text(i).contains("run: term exited with code 0"))?;
+    r.check("its close box ends it, and the first terminal's shell says so", text(&img).contains("run: term exited with code 0"));
+    q.click(64 + 600, 64 + 360)?;
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| text(i).contains("[shell exited]"))?;
+    r.check("typing \"exit\" shows \"[shell exited]\" in the window", text(&img).contains("[shell exited]"));
     Ok(())
 }
 
