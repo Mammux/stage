@@ -940,9 +940,11 @@ async fn rwindow_test() -> Result<(), &'static str> {
     println!("rwindow: ready");
     let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
     let mut c = Checks::new("rwindow");
-    let steps: [(u64, &str); 4] = [
+    let steps: [(u64, &str); 6] = [
         (2, "beta:run clock & opens the clock's window here"),
         (1, "its close box closes it (the clock on beta exits)"),
+        (2, "beta:run term & opens beta's terminal here"),
+        (1, "its close box closes it (the terminal on beta exits)"),
         (2, "beta:run clock & opens it again"),
         (1, "losing the link closes it"),
     ];
@@ -963,6 +965,7 @@ async fn rwindow_test() -> Result<(), &'static str> {
     let (len, _) = screen_text(t.actor, text).await.ok_or("#screen")?;
     let said = core::str::from_utf8(&text[..len]).unwrap_or("");
     c.check(said.contains("run: clock exited with code 0"), "the terminal's shell says the clock exited with code 0");
+    c.check(said.contains("run: term exited with code 0"), "and that beta's terminal exited with code 0");
     if c.failed > 0 {
         return c.finish();
     }

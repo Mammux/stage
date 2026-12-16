@@ -315,6 +315,15 @@ capabilities work through bridge proxies like any other.
   one-way sends inside the 32-event credit. When the link goes, beta
   kills the program, and alpha's bridge drops the window capability, so
   the compositor closes the window.
+* **The terminal over a link.** `beta:run term &` works the same way:
+  the terminal's surface is refused, so it opens a list window of two
+  layers (its two frames) and draws its rows through the same `Draw`
+  code. Beta's root badges its `#shells` capability `ROOT_GUEST_SHELLS`,
+  so the shell it loads under the terminal (inside the link's guest
+  domain, with its budgets, killed when the link goes) has the `user`
+  profile of a session: beta's disk read-only, and no display for the
+  programs it runs. A session of a greeting, `ls` and `exit` is about
+  2.8 KB of commands.
 
 ## Drawing (`rt::gfx`)
 
@@ -404,6 +413,8 @@ show the cursor plane.
   types `beta:run clock &` into alpha's terminal and checks the window:
   its `beta:clock` label, the dial, rim and hands drawn by alpha's
   compositor, the time moving. Its close box ends the clock on beta and
-  alpha's shell reports `exited with code 0`; a second run's window
-  closes when the host kills beta's QEMU. Alpha's root follows the
+  alpha's shell reports `exited with code 0`. Then `beta:run term 40 12
+  &`: the host checks its `beta:term` label and beta's shell's prompt,
+  types `ls` and `exit` into it and clicks its close box. A second
+  clock's window closes when the host kills beta's QEMU. Alpha's root follows the
   windows through `#stats`.

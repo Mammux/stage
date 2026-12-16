@@ -36,9 +36,9 @@
 use core::fmt::Write as _;
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP};
-use rt::display::{ascii, events_cap, reopen, Display, Event, Surface, Window, SHIFT};
+use rt::display::{ascii, events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, SHIFT};
 use rt::exec::{call, Executor};
-use rt::gfx::{rgb, Rect, CHAR_H, CHAR_W};
+use rt::gfx::{rgb, Draw, Rect, CHAR_H, CHAR_W};
 use rt::program::{Gui, Shells, Started, TERMINAL_BYE as BYE, TERMINAL_TTY as TTY};
 
 /// Badge on the capability for events from the compositor.
@@ -66,6 +66,8 @@ struct Term {
     start: Option<Started>,
     shell: CapSlot,
     surface: Option<Surface>,
+    /// A list window, where the display is on another instance.
+    list: Option<ListWindow>,
     window: Option<Window>,
     grid: [[u8; COLS]; ROWS],
     /// The grid in use: at most `COLS` × `ROWS`, fewer on a small screen.
@@ -82,6 +84,7 @@ struct Term {
     focused: bool,
     exited: bool,
     events: u64,
+    presents: u64,
     closing: bool,
 }
 
@@ -92,6 +95,7 @@ static mut T: Term = Term {
     start: None,
     shell: NO_CAP,
     surface: None,
+    list: None,
     window: None,
     grid: [[b' '; COLS]; ROWS],
     cols: COLS,
@@ -106,8 +110,12 @@ static mut T: Term = Term {
     focused: false,
     exited: false,
     events: 0,
+    presents: 0,
     closing: false,
 };
+/// What a list window's pens record (two layers' rows: a full redraw of
+/// 24 rows of 80 cells is under 3 KiB).
+static QUEUE: Queue = Queue::new();
 static mut EXEC: Executor<4, 256> = Executor::new();
 
 fn t() -> &'static mut Term {
@@ -192,11 +200,19 @@ impl Term {
     }
 }
 
-/// Redraw frame `k`'s stale rows; the damage.
+/// Redraw frame `k`'s stale rows (a surface frame, or a list window's
+/// layer); the damage.
 fn draw(k: u32) -> Rect {
     let t = t();
-    let Some(s) = t.surface else { return Rect::EMPTY };
-    let mut c = s.canvas(k);
+    match (t.list, t.surface) {
+        (Some(l), _) => draw_on(&mut l.pen(k), k),
+        (None, Some(s)) => draw_on(&mut s.canvas(k), k),
+        (None, None) => Rect::EMPTY,
+    }
+}
+
+fn draw_on<D: Draw>(c: &mut D, k: u32) -> Rect {
+    let t = t();
     let stale = core::mem::take(&mut t.stale[k as usize]);
     let mut d = Rect::EMPTY;
     if stale == ALL {
@@ -204,8 +220,13 @@ fn draw(k: u32) -> Rect {
     }
     for r in (0..t.rows).filter(|r| stale >> r & 1 != 0) {
         let y = PAD + r as i32 * CHAR_H;
-        d = d.union(&c.fill(row_rect(r), BACKGROUND));
-        c.text(PAD, y, &t.grid[r][..t.cols], FOREGROUND, None);
+        if stale != ALL {
+            d = d.union(&c.fill(row_rect(r), BACKGROUND));
+        }
+        let len = t.grid[r][..t.cols].iter().rposition(|&b| b != b' ').map_or(0, |i| i + 1);
+        if len > 0 {
+            c.text(PAD, y, &t.grid[r][..len], FOREGROUND, None);
+        }
         if r == t.row && !t.exited {
             // The cursor: a block, outlined when the window has no focus.
             let cell = Rect::new(PAD + t.col.min(t.cols - 1) as i32 * CHAR_W, y, CHAR_W, CHAR_H);
@@ -219,23 +240,66 @@ fn draw(k: u32) -> Rect {
     d
 }
 
+/// Show frame `k`, of which `d` changed (a list window sends what was
+/// recorded first).
+async fn present(w: Window, k: u32, d: Rect) -> Result<(), Error> {
+    match t().list {
+        Some(l) => {
+            t().presents += 1;
+            l.present(k, d).await
+        }
+        None => w.present(k, d).await,
+    }
+}
+
+/// Open a window on a surface of two frames or, where the display
+/// refuses buffer capabilities (one on another instance, through a
+/// link), a list window of two layers; draw everything and show it.
 async fn open() -> Result<Window, Error> {
     let t = t();
     let g = t.gui;
     let (s, shared) = Surface::new(g.memory, g.domain, width(), height(), 2).await?;
-    t.surface = Some(s);
     let events = events_cap(g.me, EVENTS)?;
-    let w = Display(g.display).window(&s, shared, events).await?;
+    let w = match Display(g.display).window(&s, shared, events).await {
+        Ok(w) => {
+            crate::t().surface = Some(s);
+            w
+        }
+        Err(Error::BadCap) => {
+            let _ = rt::drop_cap(s.buf);
+            open_list().await?
+        }
+        Err(e) => return Err(e),
+    };
+    first(w).await
+}
+
+/// A list window of two layers, as the surface's frames.
+async fn open_list() -> Result<Window, Error> {
+    let g = t().gui;
+    let events = events_cap(g.me, EVENTS)?;
+    let l = Display(g.display).list_window(width(), height(), 2, events, &QUEUE).await?;
+    let t = t();
+    t.list = Some(l);
+    rt::println!("term: a list window (the display is on another instance)");
+    Ok(l.window)
+}
+
+/// Title a new window and show it with every row drawn.
+async fn first(w: Window) -> Result<Window, Error> {
+    let t = t();
     // Text that arrives meanwhile waits for the first frame: a window
     // has one present outstanding at a time.
     t.painting = true;
     t.window = Some(w);
+    t.stale = [ALL, ALL];
+    t.shown = 0;
     let d = draw(0);
-    let first = async {
+    let r = async {
         w.title("shell").await?;
-        w.present(0, d).await
-    };
-    let r = first.await;
+        present(w, 0, d).await
+    }
+    .await;
     crate::t().painting = false;
     r.map(|_| w)
 }
@@ -248,7 +312,7 @@ async fn paint() {
         t.dirty = false;
         let k = 1 - t.shown;
         let d = draw(k);
-        if w.present(k, d).await.is_err() {
+        if present(w, k, d).await.is_err() {
             break;
         }
         let t = crate::t();
@@ -261,7 +325,8 @@ async fn paint() {
 }
 
 /// Wait for the window to close; unless the user closed it, open it
-/// again and redraw every row.
+/// again (on the same surface, or as a new list window) and redraw
+/// every row.
 async fn watch() {
     loop {
         let Some(w) = t().window else { return };
@@ -271,27 +336,54 @@ async fn watch() {
         if let Some(w) = t.window.take() {
             w.close();
         }
-        let Some(mut s) = t.surface else { return };
         if t.closing {
             return;
         }
         let g = t.gui;
         let pause = t.start.map_or(0, |s| s.timebase) / 20;
-        match reopen(Display(g.display), &mut s, g.memory, g.me, EVENTS, g.timer, pause, 100).await {
-            Ok(w) => {
-                let t = crate::t();
-                t.surface = Some(s);
-                t.window = Some(w);
-                t.stale = [ALL, ALL];
-                rt::println!("term: window reopened at {},{}", w.x, w.y);
-                changed();
-                let _ = w.title("shell").await;
+        let reopened = if t.list.take().is_some() {
+            let mut r = Err(Error::Dead);
+            for _ in 0..100 {
+                r = open_list().await;
+                if r.is_ok() {
+                    break;
+                }
+                sleep(g.timer, pause).await;
             }
+            match r {
+                Ok(w) => first(w).await,
+                Err(e) => Err(e),
+            }
+        } else {
+            let Some(mut s) = t.surface else { return };
+            let r = reopen(Display(g.display), &mut s, g.memory, g.me, EVENTS, g.timer, pause, 100).await;
+            crate::t().surface = Some(s);
+            match r {
+                Ok(w) => {
+                    let t = crate::t();
+                    t.window = Some(w);
+                    t.stale = [ALL, ALL];
+                    changed();
+                    let _ = w.title("shell").await;
+                    Ok(w)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        match reopened {
+            Ok(w) => rt::println!("term: window reopened at {},{}", w.x, w.y),
             Err(e) => {
                 rt::println!("term: no window any more ({:?})", e);
                 return;
             }
         }
+    }
+}
+
+/// Wait `ticks` timer ticks.
+async fn sleep(timer: CapSlot, ticks: u64) {
+    if let Ok(a) = rt::exec::ask(timer, &Message::with(tag!("after"), [ticks.max(1), tag!("woke"), 0, 0])) {
+        a.await;
     }
 }
 
@@ -364,6 +456,9 @@ fn screen(d: &Delivery) {
 fn finish(code: u64) -> ! {
     let t = t();
     t.closing = true;
+    if t.list.is_some() {
+        rt::println!("term: a list window: {} bytes of draw lists in {} presents", QUEUE.sent(), t.presents);
+    }
     if let Some(w) = t.window.take() {
         w.close();
     }

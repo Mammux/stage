@@ -236,7 +236,9 @@ relay's `#start`; without it a graphical program has no display, as
 from the console shell. The program draws through list windows, whose
 commands, presents and events are ordinary proxied messages
 ([gui.md](gui.md#list-windows-and-remote-windows)); a bridge proxy
-refuses the surface buffer a surface window would need.
+refuses the surface buffer a surface window would need. The terminal
+(`beta:run term &`) also asks the peer's root for a shell, which gets
+the `user` profile under the link's guest domain.
 
 ## Not done
 

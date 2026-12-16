@@ -53,7 +53,7 @@ build log next to this file if the work had steps worth recording).
 | Clock | The first graphical app: wall-clock time from the Goldfish RTC, programs run from the terminal window get a display (`run clock &`), an antialiased analog clock, `demo=clock` (four steps) | #35 | |
 | Link | Running programs across instances: `run beta:hello` reads the program over the link; `beta:run hello` runs it there through a runner each link offers, with a console relay, budgets, and an end with the link (six steps) | #36 | |
 | Clock | Fix: running the clock a second time (a label's forward capability kept with GRANT, `caretaker_giving`); `demo=clock` runs it twice | #37 | |
-| GUI | Remote windows: list windows drawn by the compositor from draw lists (`#listwindow`, `#draw`), the `Draw` trait, the clock on either kind of window, a display passed with `beta:run` from the terminal window; `demo=drawlist`, `demo=rwindow` (six steps) | #38 | |
+| GUI | Remote windows: list windows drawn by the compositor from draw lists (`#listwindow`, `#draw`), the `Draw` trait, the clock on either kind of window, a display passed with `beta:run` from the terminal window; the terminal as a disk program that asks root for its shell and draws on either kind of window, so `beta:run term &` works; `demo=drawlist`, `demo=rwindow` (eight steps) | #38 | |
 
 ## Decisions worth remembering
 
