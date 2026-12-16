@@ -185,8 +185,16 @@ pub struct Revocable {
 /// caretaker owns `target` from now on; `spawn` must stay valid while it
 /// lives. `actor` is used up.
 pub fn take(actor: CapSlot, target: CapSlot, spawn: CapSlot) -> Result<Revocable, Error> {
+    take_giving(actor, target, spawn, rights::SEND)
+}
+
+/// [`take`], with `forward` carrying `forward_rights`: SEND and GRANT for
+/// a grantor that keeps it and hands each client its own SEND-only copy
+/// (`mint(forward, 0, SEND)`; a badged capability cannot be re-badged, so
+/// copies are minted from the forward capability, not the revoke one).
+pub fn take_giving(actor: CapSlot, target: CapSlot, spawn: CapSlot, forward_rights: u8) -> Result<Revocable, Error> {
     let me = mint(actor, 0, rights::SEND | rights::KILL)?;
-    let forward = mint(actor, FORWARD, rights::SEND)?;
+    let forward = mint(actor, FORWARD, forward_rights)?;
     let revoke = mint(actor, REVOKE, rights::SEND | rights::GRANT)?;
     // Queued before anyone else can have a capability to the caretaker,
     // so it is the first message it handles.
@@ -205,10 +213,23 @@ pub async fn caretaker(
     state: *mut Caretaker,
     target: CapSlot,
 ) -> Result<Revocable, Error> {
+    caretaker_giving(spawn, domain, entry, state, target, rights::SEND).await
+}
+
+/// [`caretaker`], with a forward capability carrying `forward_rights`
+/// (see [`take_giving`]).
+pub async fn caretaker_giving(
+    spawn: CapSlot,
+    domain: CapSlot,
+    entry: u64,
+    state: *mut Caretaker,
+    target: CapSlot,
+    forward_rights: u8,
+) -> Result<Revocable, Error> {
     // SAFETY: the caller gives us a Caretaker no actor uses yet.
     unsafe { state.write(Caretaker::new()) };
     let actor = crate::domain::Spawn(spawn).actor(domain, entry, state as u64).await?;
-    take(actor, target, spawn)
+    take_giving(actor, target, spawn, forward_rights)
 }
 
 /// Point the caretaker at `target` instead (direction 11): `#retarget`
