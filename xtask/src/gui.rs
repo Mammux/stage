@@ -32,7 +32,7 @@ pub fn mode(args: &str) -> (usize, usize) {
 }
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 10] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
+const DEMOS: [&str; 11] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist", "demo=monitor"];
 
 /// Where `demo=clock`'s real-time clock starts (it runs on from there in
 /// real time), so the host knows what the hands should show.
@@ -617,6 +617,104 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
 /// it moved, then click its close box and read `run: clock exited with
 /// code 0`. Run it again, then `lose_link` (the host kills beta's QEMU):
 /// the window must close. Keeps `target/rwindow.ppm`.
+/// The monitor's colours and layout (`user/monitor`).
+const MON_TEXT: u32 = 0xdcdcdc;
+const MON_HEAD: u32 = 0x96c8ff;
+const MON_CPU: u32 = 0x60c878;
+const MON_W: usize = 560;
+/// Its first row of domains, and how many rows there are.
+const MON_ROWS_Y: usize = 84 + 16 + 2;
+const MON_ROWS: usize = 14;
+
+/// The monitor's header line, for a window whose surface is at `x, y`.
+fn monitor_header(img: &Image, x: usize, y: usize) -> String {
+    read_text(img, x + 8, y + 4, 60, 1, MON_HEAD)
+}
+
+/// The names in the monitor's domain table.
+fn monitor_names(img: &Image, x: usize, y: usize) -> Vec<String> {
+    read_text(img, x + 8, y + MON_ROWS_Y, 12, MON_ROWS, MON_TEXT).lines().map(|l| l.trim().to_string()).collect()
+}
+
+/// A row's CPU share as shown (`nnn%` after the bar), if it reads.
+fn monitor_share(img: &Image, x: usize, y: usize, row: usize) -> Option<u32> {
+    let t = read_text(img, x + 8 + 39 * 8, y + MON_ROWS_Y + 16 * row, 4, 1, MON_TEXT);
+    t.trim().trim_end_matches('%').trim().parse().ok()
+}
+
+/// `demo=monitor` (the system monitor): type `run monitor check &` into
+/// the terminal; once its window is open, the root actor runs `burn 8
+/// quiet` from the console shell. The monitor opens as the second
+/// window (surface at 112,104, 560 × 424): read its header (harts,
+/// domains, actors, the trace on), its domain table (the kernel, root,
+/// the compositor, the terminal and itself are there, and `burn` is the
+/// busiest, using most of a hart) and its hart graphs (green bars). Close
+/// it with its close box; `run monitor lists &` opens it again as a list
+/// window, read the same way, then closed. A screendump a few seconds
+/// after burn shows is kept as `target/monitor.ppm`.
+pub fn monitor_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut r = Report::new("monitor");
+    if let Err(e) = monitor_steps(port, &mut r) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn monitor_steps(port: u16, r: &mut Report) -> Result<(), String> {
+    let term = |i: &Image| read_text(i, 68, 68, 80, 24, MON_TEXT);
+    let (mx, my) = (112, 104);
+    let mut q = Qmp::connect(port)?;
+    q.wait_screen(20, |i| term(i).contains("stage>"))?;
+    q.type_text("run monitor check &\n")?;
+    let img = q.wait_screen(30, |i| monitor_header(i, mx, my).contains("domains"))?;
+    let head = monitor_header(&img, mx, my);
+    r.check(&format!("the monitor's window opens and reads \"{}\"", head.trim()), head.contains("harts") && head.contains("actors"));
+    r.check("the snapshot turned the trace on", head.contains("trace on"));
+    // A few seconds in, burn is the busiest domain.
+    let img = q.wait_screen(20, |i| monitor_names(i, mx, my).first().is_some_and(|n| n == "burn") && monitor_share(i, mx, my, 0).is_some_and(|s| s >= 40))?;
+    let names = monitor_names(&img, mx, my);
+    let share = monitor_share(&img, mx, my, 0).unwrap_or(0);
+    r.check(&format!("burn is the busiest domain, at {share}% of a hart"), names.first().is_some_and(|n| n == "burn") && share >= 40);
+    let want = ["burn", "root", "kernel"];
+    let missing: Vec<&str> = want.iter().copied().filter(|w| !names.iter().any(|n| n == w)).collect();
+    r.check(&format!("the table names the domains, busiest first ({})", names.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(", ")), missing.is_empty());
+    // The hart graphs: a column of green bars somewhere under the labels.
+    let green = (0..MON_W).filter(|&dx| (0..30).any(|dy| img.at(mx + dx, my + 42 + dy) == MON_CPU)).count();
+    r.check(&format!("the hart graphs show load ({green} columns of green)"), green > 0);
+    // Let the graphs fill a little for the picture kept, then let burn end
+    // before typing and clicking again.
+    std::thread::sleep(Duration::from_secs(3));
+    let _ = std::fs::write(super::root().join("target/monitor.ppm"), q.screendump()?.to_ppm());
+    let img = q.wait_screen(20, |i| !monitor_names(i, mx, my).first().is_some_and(|n| n == "burn"))?;
+    r.check("when burn ends, it leaves the top of the table", !monitor_names(&img, mx, my).first().is_some_and(|n| n == "burn"));
+    // The close box: 17 pixels in from the outer right edge, in the title
+    // bar.
+    let close = |q: &mut Qmp, x: usize, y: usize| -> Result<(), String> {
+        q.pointer(x + MON_W - 10, y - 10)?;
+        std::thread::sleep(Duration::from_millis(100));
+        q.button(true)?;
+        std::thread::sleep(Duration::from_millis(50));
+        q.button(false)
+    };
+    close(&mut q, mx, my)?;
+    let img = q.wait_screen(20, |i| term(i).contains("run: monitor exited with code 0"))?;
+    r.check("its close box ends it, and the shell says so", term(&img).contains("run: monitor exited with code 0"));
+    // Again, drawing through a list window, 48, 40 further on.
+    q.type_text("run monitor lists &\n")?;
+    let (nx, ny) = (mx + 48, my + 40);
+    let img = q.wait_screen(30, |i| monitor_header(i, nx, ny).contains("domains") && monitor_names(i, nx, ny).iter().any(|n| n == "monitor"))?;
+    r.check("run monitor lists & opens it again, in a list window, with its table", monitor_header(&img, nx, ny).contains("domains") && monitor_names(&img, nx, ny).iter().any(|n| n == "monitor"));
+    let _ = std::fs::write(super::root().join("target/monitor-lists.ppm"), img.to_ppm());
+    close(&mut q, nx, ny)?;
+    let img = q.wait_screen(20, |i| monitor_header(i, nx, ny).is_empty() || !monitor_header(i, nx, ny).contains("domains"))?;
+    r.check("and its close box ends it again", !monitor_header(&img, nx, ny).contains("domains"));
+    // The root actor reports as soon as it sees the window go, then waits
+    // 2 s: hand this report over in that quiet second, so that it does not
+    // land in the middle of the root actor's line.
+    std::thread::sleep(Duration::from_secs(1));
+    Ok(())
+}
+
 pub fn rwindow_check(port: u16, lose_link: &mut dyn FnMut()) -> String {
     let mut r = Report::new("rwindow");
     if let Err(e) = rwindow_steps(port, &mut r, lose_link) {
@@ -678,9 +776,25 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     q.click(tx + tw - 10, ty - 10)?;
     let img = q.wait_screen(30, |i| term(i).contains("run: term exited with code 0"))?;
     r.check("its close box ends the terminal on beta; the shell here says so", term(&img).contains("run: term exited with code 0"));
+    // Beta's system monitor, in the fourth window: beta's harts and
+    // domains, from beta's trace service, drawn here.
+    q.click(64 + 600, 64 + 360)?;
+    q.type_text("beta:run monitor &\n")?;
+    let (mx, my) = (CLOCK_X + 96, CLOCK_Y + 80);
+    let img = q.wait_screen(60, |i| monitor_header(i, mx, my).contains("domains") && monitor_names(i, mx, my).iter().any(|n| n == "kernel"))?;
+    let head = monitor_header(&img, mx, my);
+    r.check(&format!("beta:run monitor & opens beta's monitor here, reading \"{}\"", head.trim()), head.contains("domains"));
+    let label = read_text(&img, mx + 4, my - 18, 12, 1, LABEL);
+    r.check(&format!("its title bar is labelled {:?}", label.trim()), label.trim() == "beta:monitor");
+    let names = monitor_names(&img, mx, my);
+    r.check(&format!("its table lists beta's domains ({})", names.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(", ")), names.iter().any(|n| n == "kernel") && names.iter().any(|n| n == "root"));
+    let _ = std::fs::write(super::root().join("target/rwindow-monitor.ppm"), img.to_ppm());
+    q.click(mx + MON_W - 10, my - 10)?;
+    let img = q.wait_screen(30, |i| term(i).contains("run: monitor exited with code 0"))?;
+    r.check("its close box ends the monitor on beta; the shell here says so", term(&img).contains("run: monitor exited with code 0"));
     q.click(64 + 600, 64 + 360)?;
     q.type_text("beta:run clock &\n")?;
-    let (nx, ny) = (CLOCK_X + 96, CLOCK_Y + 80);
+    let (nx, ny) = (CLOCK_X + 144, CLOCK_Y + 120);
     let img = q.wait_screen(60, |i| clock_readout_at(i, nx, ny).is_some())?;
     r.check("beta:run clock & opens it again", clock_readout_at(&img, nx, ny).is_some());
     // Alpha's root polls the compositor's window count every 100 ms (on a

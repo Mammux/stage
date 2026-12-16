@@ -217,7 +217,9 @@ fn run_handler(cx: &mut Ctx, dom: &Arc<Domain>, entry: usize, state: usize, mut 
     crate::timer::end_slice(hart);
     // Exact CPU accounting: the handler pays for the time it ran, syscalls
     // and interrupts taken while it ran included.
-    dom.charge_cpu(arch::time() - start);
+    let ran = arch::time() - start;
+    dom.charge_cpu(ran);
+    hart.busy.fetch_add(ran, Relaxed);
     let window = unsafe { core::mem::replace(&mut (*u).window, [None, None, None]) };
     if verdict == FAULT || verdict == OVERRUN {
         let (scause, sepc, stval) = unsafe { (*u).fault };

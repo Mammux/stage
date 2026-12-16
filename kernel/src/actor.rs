@@ -511,6 +511,23 @@ impl ActorBox {
     }
 }
 
+/// Call `f` with every live actor (the system monitor's `#snapshot`).
+/// As with [`get`], the references are only good within the caller's
+/// pass of its scheduler loop.
+pub fn each(mut f: impl FnMut(&Actor)) {
+    for slot in table().slots.iter() {
+        let p = slot.actor.load(Acquire);
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: as in `get`.
+        let a = unsafe { &*p };
+        if a.status() != Status::Dead {
+            f(a);
+        }
+    }
+}
+
 /// Actor slots in use, freed ones excluded (for the reclamation demo).
 pub fn live() -> usize {
     MAX_ACTORS - table().free.lock().len()

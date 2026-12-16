@@ -21,6 +21,10 @@ in [protocols.md](protocols.md).
 * `rt::calendar::civil(unix_seconds)` breaks a time down into date, weekday
   and time of day; `now_ns(epoch_ns, timebase)` is the wall clock for a
   program given the epoch in `#clock` (`rt::program::Gui`).
+* `rt::trace::Tracer(cap).snapshot(first, record, buf)` copies one part
+  of the trace service's `#snapshot` into `buf`, to read with
+  `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
+  capability the root actor gives the monitor app for it.
 
 ## The executor (`rt::exec`)
 

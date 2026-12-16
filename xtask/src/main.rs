@@ -530,7 +530,7 @@ fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
     std::thread::sleep(Duration::from_millis(200));
     let text = |o: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&o.lock().unwrap()).into_owned();
     let (a_text, b_text) = (text(&alpha_out), text(&beta_out));
-    for l in b_text.lines().filter(|l| l.contains("clock: a ") || l.contains("term: a list window")) {
+    for l in b_text.lines().filter(|l| l.contains("clock: a ") || l.contains("term: a list window") || l.contains("monitor: window at")) {
         report.push_str(&format!("host: rwindow: beta says {}\n", l.split("] ").last().unwrap_or(l).trim()));
     }
     (ok, format!("{a_text}\n----- beta -----\n{b_text}\n{report}"))
@@ -1443,11 +1443,13 @@ const TESTS: &[Test] = &[
     Test { args: "demo=winrevoke", secs: 120, input: enter, expect: "winrevoke: all|winapp: no window any more", ready: "stage> ", check: None, net: None },
     Test { args: "demo=winrestart", secs: 120, input: enter, expect: "winrestart: all|compositor is back|winapp: window reopened", ready: "stage> ", check: None, net: None },
     // Remote windows: beta's clock in alpha's window (see rwindow_test).
-    Test { args: "demo=rwindow", secs: 240, input: no_input, expect: "rwindow: all|clock: a list window|clock: a tick sends|root: run clock for alpha|term: a list window|root: run term for alpha", ready: "", check: None, net: None },
+    Test { args: "demo=rwindow", secs: 240, input: no_input, expect: "rwindow: all|clock: a list window|clock: a tick sends|root: run clock for alpha|term: a list window|root: run term for alpha|root: run monitor for alpha|(a list window)", ready: "", check: None, net: None },
     Test { args: "demo=drawlist", secs: 120, input: enter, expect: "drawlist: all|drawlist: the list window shows the surface's pixels", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
+    // The system monitor (see gui::monitor_check).
+    Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

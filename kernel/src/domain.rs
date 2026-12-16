@@ -45,6 +45,11 @@ pub struct Domain {
     /// Kernel memory the domain may still hold in flight, in bytes
     /// (`i64::MAX`: unlimited): envelopes, payloads, reservations.
     pub kmem_left: AtomicI64,
+    /// The quota `kmem_left` started from, for the system monitor
+    /// (`i64::MAX`: unlimited).
+    pub kmem_quota: AtomicI64,
+    /// A name for the system monitor (spawn `#name`); empty by default.
+    name: Mutex<[u8; abi::snapshot::NAME]>,
     /// Set once the banker has been told about the quota running out;
     /// cleared when memory comes back.
     kmem_warned: AtomicBool,
@@ -98,6 +103,8 @@ impl Domain {
             cpu_used: AtomicU64::new(0),
             pages_left: AtomicI64::new(i64::MAX),
             kmem_left: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
+            kmem_quota: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
+            name: Mutex::new([0; abi::snapshot::NAME]),
             kmem_warned: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
@@ -120,6 +127,45 @@ impl Domain {
         }
         d.recv = recv;
         Ok(Arc::new(d))
+    }
+
+    /// Name the domain (cut to `abi::snapshot::NAME` bytes).
+    pub fn set_name(&self, name: &[u8]) {
+        *self.name.lock() = abi::snapshot::name_bytes(name);
+    }
+
+    /// The domain as the system monitor sees it (`#snapshot`), without
+    /// its actors' numbers.
+    pub fn stats(&self) -> abi::snapshot::Domain {
+        use abi::snapshot as s;
+        let clamp = |v: i64| if v == i64::MAX { s::UNLIMITED32 } else { v.clamp(0, u32::MAX as i64 - 1) as u32 };
+        let mut flags = 0;
+        if self.suspended.load(Relaxed) {
+            flags |= s::SUSPENDED;
+        }
+        if self.traced.load(Relaxed) {
+            flags |= s::TRACED;
+        }
+        if self.banker.lock().is_some() {
+            flags |= s::BANKER;
+        }
+        if self.dead.load(Relaxed) {
+            flags |= s::DEAD;
+        }
+        let (left, quota) = (self.kmem_left.load(Relaxed), self.kmem_quota.load(Relaxed));
+        let cpu_left = self.cpu_left.load(Relaxed);
+        s::Domain {
+            id: self.id,
+            flags,
+            cpu_used: self.cpu_used.load(Relaxed),
+            cpu_left: if cpu_left == i64::MAX { s::UNLIMITED } else { cpu_left.max(0) as u64 },
+            pages: self.frames.lock().len() as u32,
+            pages_left: clamp(self.pages_left.load(Relaxed)),
+            kmem_used: if quota == i64::MAX || left == i64::MAX { 0 } else { (quota - left).clamp(0, u32::MAX as i64) as u32 },
+            kmem_quota: clamp(quota),
+            name: *self.name.lock(),
+            ..Default::default()
+        }
     }
 
     /// The size of each hart's handler stack.

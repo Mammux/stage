@@ -11,7 +11,8 @@ are; `cargo doc` renders them.
 ```
 abi/          no_std types shared with user space: Message, CapSlot, syscall numbers
               and register map, rights, Delivery and kinds, errors, user address
-              layout, image and archive headers, the disk format (disk.rs), tag!()
+              layout, image and archive headers, the disk format (disk.rs), the
+              trace service's #snapshot layout (snapshot.rs), tag!()
 lockfree/     no_std lock-free Mailbox (Vyukov MPSC, bounded), per-hart node Pool
               with remote free lists, FIFO run queue with steal-half (runq.rs),
               and a loom model of the actor status protocol (protocol_model.rs)
@@ -88,6 +89,7 @@ winapp/       a small windowed app for the GUI demos
 term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
+monitor/      disk program: the system monitor (run monitor & in the terminal)
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor

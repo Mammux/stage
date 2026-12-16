@@ -27,6 +27,7 @@ pub mod link;
 pub mod names;
 pub mod program;
 pub mod proxy;
+pub mod trace;
 
 
 use abi::{CapSlot, Delivery, Error, Message};

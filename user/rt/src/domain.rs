@@ -83,6 +83,17 @@ impl Spawn {
         }
     }
 
+    /// Name `domain` (needs MAP) for the system monitor.
+    pub async fn name(self, domain: CapSlot, name: &str) -> Result<(), Error> {
+        let w = NameRequest::Name { domain, name: name.as_bytes() }.encode();
+        let d = ask(self.0, w).await?;
+        match SpawnReply::decode(&d, &[]).map_err(decode_err)? {
+            SpawnReply::Ok {} => Ok(()),
+            SpawnReply::Error { code: c } => Err(code(c)),
+            _ => Err(Error::BadCap),
+        }
+    }
+
     /// Destroy `domain` (needs BANK).
     pub async fn kill(self, domain: CapSlot) -> Result<(), Error> {
         self.call(SpawnRequest::Kill { domain }).await.map(drop)

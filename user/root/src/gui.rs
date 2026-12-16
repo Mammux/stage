@@ -323,15 +323,17 @@ pub async fn display_for_peer(name: &str) -> Result<CapSlot, Error> {
 /// GUI set-up before its `#start` (remote windows): `display` is that
 /// instance's display, through the bridge, and the rest is ours: the
 /// memory actor, its own domain and actor, the timer and the wall clock.
-pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot) -> Result<(), Error> {
-    setup(actor, dom, display, crate::boot::ROOT_GUEST_SHELLS)
+pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot, name: &str) -> Result<(), Error> {
+    setup(actor, dom, display, crate::boot::ROOT_GUEST_SHELLS, name)
 }
 
 /// What a graphical program gets before `#start`: `display`, the
 /// memory actor, its own domain and actor, the timer and the wall-clock
 /// epoch, and a capability to ask us for shells (badge `shells`, see
-/// [`shell_for`]) with its domain to create them under.
-fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64) -> Result<(), Error> {
+/// [`shell_for`]) with its domain to create them under. The monitor app
+/// (`name` is `monitor`, read from our own disk) also gets the trace
+/// service, through a capability that may only `#snapshot`.
+fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64, name: &str) -> Result<(), Error> {
     use rt::program::Setup;
     rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
     let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
@@ -339,6 +341,10 @@ fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64) -> Result<
     rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
     let shells = Setup::Shells { shells: crate::boot::client(crate::boot::SELF, shells & !crate::boot::CLIENT), domain: only(dom, rights::SPAWN | rights::GRANT) };
     rt::send(actor, NO_CAP, &shells.encode().message)?;
+    if name == "monitor" {
+        let tracer = rt::mint(crate::boot::TRACER, rt::abi::snapshot::OBSERVER, rights::SEND)?;
+        rt::send(actor, NO_CAP, &Setup::Observe { tracer }.encode().message)?;
+    }
     Ok(())
 }
 
@@ -350,7 +356,7 @@ pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str) -> Result<(), E
         return Ok(());
     }
     let (display, _) = display_for(name).await?;
-    setup(actor, dom, display, crate::boot::ROOT_SHELLS)
+    setup(actor, dom, display, crate::boot::ROOT_SHELLS, name)
 }
 
 /// `#shell` from a program we set up (badge `ROOT_SHELLS`, or
@@ -433,6 +439,8 @@ pub async fn test() {
         embed_test().await
     } else if t & boot::CLOCK_TEST != 0 {
         clock_test().await
+    } else if t & boot::MONITOR_TEST != 0 {
+        monitor_test().await
     } else if t & boot::DRAWLIST_TEST != 0 {
         drawlist_test().await
     } else if t & boot::RWINDOW_TEST != 0 {
@@ -940,11 +948,13 @@ async fn rwindow_test() -> Result<(), &'static str> {
     println!("rwindow: ready");
     let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
     let mut c = Checks::new("rwindow");
-    let steps: [(u64, &str); 6] = [
+    let steps: [(u64, &str); 8] = [
         (2, "beta:run clock & opens the clock's window here"),
         (1, "its close box closes it (the clock on beta exits)"),
         (2, "beta:run term & opens beta's terminal here"),
         (1, "its close box closes it (the terminal on beta exits)"),
+        (2, "beta:run monitor & opens beta's system monitor here"),
+        (1, "its close box closes it (the monitor on beta exits)"),
         (2, "beta:run clock & opens it again"),
         (1, "losing the link closes it"),
     ];
@@ -966,6 +976,7 @@ async fn rwindow_test() -> Result<(), &'static str> {
     let said = core::str::from_utf8(&text[..len]).unwrap_or("");
     c.check(said.contains("run: clock exited with code 0"), "the terminal's shell says the clock exited with code 0");
     c.check(said.contains("run: term exited with code 0"), "and that beta's terminal exited with code 0");
+    c.check(said.contains("run: monitor exited with code 0"), "and that beta's monitor exited with code 0");
     if c.failed > 0 {
         return c.finish();
     }
@@ -1031,5 +1042,56 @@ async fn clock_test() -> Result<(), &'static str> {
     crate::sessions::sleep_ms(2000).await;
     // The console shell has no display: the clock says so and exits 1.
     let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run clock\rexit\r");
+    Ok(())
+}
+
+/// `demo=monitor` (the system monitor): a terminal; the host types `run
+/// monitor check &` into it, and once the window is open the root actor
+/// runs `burn 8 quiet` from the console shell; the host reads the monitor's
+/// harts and domains off the screen, closes it, runs it again as `run
+/// monitor lists &` and closes that. The root actor follows the windows
+/// through the compositor's `#stats`, and at the end has the console
+/// shell (no display) try `run monitor`.
+async fn monitor_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let _t = start_terminal().await?;
+    println!("monitor: ready");
+    let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
+    let mut c = Checks::new("monitor");
+    for round in ["", " again"] {
+        let mut n = 0;
+        for _ in 0..900 {
+            n = windows().await;
+            if n == 2 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
+        }
+        c.check(n == 2, if round.is_empty() { "run monitor check & in the terminal opens a second window" } else { "run monitor lists & opens it again, in a list window" });
+        if round.is_empty() {
+            // Something busy for the monitor to show for a few seconds:
+            // burn, quiet, from the console shell. Only once the monitor is
+            // open: while a hog runs, at -smp 4 the host's typing sometimes
+            // reaches the terminal very late.
+            let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run burn 8 quiet &\r");
+        }
+        for _ in 0..900 {
+            n = windows().await;
+            if n == 1 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
+        }
+        c.check(n == 1, if round.is_empty() { "its close box closes it (the app exits)" } else { "and closes it again" });
+    }
+    if c.failed > 0 {
+        return c.finish();
+    }
+    println!("monitor: all {} checks passed", c.ok);
+    crate::sessions::sleep_ms(2000).await;
+    // The console shell has no display: the monitor says so and exits 1.
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run monitor\rexit\r");
     Ok(())
 }

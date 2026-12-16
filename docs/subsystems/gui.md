@@ -207,6 +207,36 @@ bridge proxy does, or when it runs as `clock lists`. A list window's
 dial goes out a band at a time (`flush`), and is drawn again into a new
 window after a compositor restart.
 
+**The system monitor** (`user/monitor`, `run monitor &`) is a 560 ×
+424 window that shows, once a second, what the harts and domains are
+doing. Besides the set-up every graphical program gets, `gui::setup`
+sends the program called `monitor` (read from this instance's disk, so
+not `run beta:monitor`) `#observe` with a capability to the kernel's
+trace service badged `abi::snapshot::OBSERVER`, through which only
+`#snapshot` works ([subsystems/trace.md](trace.md)). Each second it
+asks for a snapshot, in as many parts as the domains need, and draws:
+
+* a header (harts, domains, actors, whether the trace records) and, per
+  hart, its share of the last second spent in user handlers with a graph
+  of the last 32 seconds;
+* the 14 busiest domains: name (the file name the root actor loaded,
+  `kernel` for the kernel's actors), actors, messages waiting in their
+  mailboxes (amber; red once one mailbox holds 32), share of a hart over
+  the last second, what is left of a CPU budget (blue, red when
+  suspended; `-` for none) and pages mapped;
+* up to eight flows: messages per second from one domain to another, from
+  the trace rings. The snapshot turns recording on (`monitor notrace`
+  does not).
+
+Shares are worked out from the differences between two snapshots, so
+the first frame shows none. The monitor draws through `Draw` like the
+clock: a surface window of two frames, or a list window of two layers
+(`monitor lists`, or a display on another instance: `beta:run monitor &`
+shows beta's harts and domains, beta's budgets for a peer's program
+included). A list window's frame goes out as three draw lists, one per
+section, about 5 KB in all. `monitor check` also asks the trace service
+to `#stop` through its capability and logs that it was refused.
+
 **Time.** The root actor reads QEMU `virt`'s Goldfish real-time clock
 once at boot (`user/root/src/wall.rs`, see [boot.md](boot.md)); the
 wall clock is then that epoch plus the timer (`rt::calendar::now_ns`).
