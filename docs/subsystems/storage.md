@@ -78,12 +78,16 @@ up again with `wait` and sends it to the new driver.
   free run. Through the handle: `#write` (up to 2 KiB, wait for `#ok`
   before the next), `#commit` (write the rest, flush, write the
   directory, flush; the name now means the new version) or `#abort`.
-  `#remove(name)` deletes a file or an empty directory, `#mkdir(path)`
-  makes a directory. Commits, removes and new directories run one at a
-  time, in order; four files can be written at once, and a writer idle for 30 s
+  `#remove(name)` deletes a file or an empty directory, or with
+  `recursive` a directory and everything under it in one commit.
+  `#rename(split)` moves `paths[..split]` to `paths[split..]` in one
+  commit: a file there is replaced, a directory there is not, and a
+  directory cannot move into itself; open files read on, since the entry
+  keeps its slot. `#mkdir(path)` makes a directory. Commits, removes,
+  renames and new directories run one at a time, in order; four files can be written at once, and a writer idle for 30 s
   can lose its place.
 * **Write rights are a capability.** Only a file system capability whose
-  badge has `abi::fs::WRITE` may `#create`, `#remove` or `#mkdir`. Root gives one to
+  badge has `abi::fs::WRITE` may `#create`, `#remove`, `#rename` or `#mkdir`. Root gives one to
   the console shell (through its caretaker, so `revoke` takes writing away
   too) and to the SSH admin profile. Everyone else, including the web
   server, gets a read-only capability. A handle or directory capability
@@ -93,7 +97,7 @@ up again with `wait` and sends it to the new driver.
 ## Not done
 
 Compaction (free space can fragment), files larger than the largest free
-run, more than 511 entries, renaming or moving, appending in place, and
+run, more than 511 entries, appending in place, and
 more than one disk. Capabilities from `#dir` are not behind a caretaker. Disk data reaches readers as message
 payloads copied out of the driver's DMA buffers, not through shared
 buffers.

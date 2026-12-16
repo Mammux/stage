@@ -51,8 +51,7 @@ leaves something out.
 
 * No compaction (free space can fragment), no files larger than the
   largest free run, no appending in place, and one disk only.
-* Directories: 511 files and directories on a disk in all, no rename or
-  move, and a capability from `#dir` is not behind a caretaker, so
+* Directories: 511 files and directories on a disk in all, and a capability from `#dir` is not behind a caretaker, so
   `revoke` does not reach it.
 
 ## GUI

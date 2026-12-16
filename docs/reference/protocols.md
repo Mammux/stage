@@ -40,7 +40,7 @@ services already used, so typed and raw clients interoperate.
 
 | Module | Messages | Client in `rt` |
 |---|---|---|
-| `fs` | file system: `open`, `read`, `list` (a directory, from an entry on), `create`, `remove`, `mkdir`, `dir` (answered `directory` with a capability confined to that directory); writer `write`, `commit`, `abort`. Names are `/`-separated paths from the capability's directory | `Fs` (`list_at`, `mkdir`, `dir`), `Writer` (aborts on drop), `FsError` |
+| `fs` | file system: `open`, `read`, `list` (a directory, from an entry on), `create`, `remove` (a file, an empty directory, or with `recursive` a whole tree), `rename` (move or rename in one step), `mkdir`, `dir` (answered `directory` with a capability confined to that directory); writer `write`, `commit`, `abort`. Names are `/`-separated paths from the capability's directory | `Fs` (`list_at`, `mkdir`, `dir`, `rename`, `remove_all`), `Writer` (aborts on drop), `FsError` |
 | `blk` | block driver: `read`, `write`, `flush`, `done` (also the answer to `fs` reads) | used by `fs` |
 | `domain` | kernel spawn and memory actors | `Spawn`, `Memory` |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
@@ -63,8 +63,9 @@ for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.
 that produced them; v1 cannot tell a missing file from a missing write
 right on `#remove` (`NotFoundOrNotPermitted`). What only directories can
 go wrong with has codes of its own in `abi::fs` (`NOT_FOUND`, `NOT_DIR`,
-`IS_DIR`, `NOT_EMPTY`, `EXISTS`), which `FsError` maps to `NotFound`,
-`NotADirectory`, `IsADirectory`, `NotEmpty` and `Exists`; a request through
+`IS_DIR`, `NOT_EMPTY`, `EXISTS`, `INTO_ITSELF`), which `FsError` maps to
+`NotFound`, `NotADirectory`, `IsADirectory`, `NotEmpty`, `Exists` and
+`IntoItself`; a request through
 a directory capability whose directory was removed is `Gone`. Services decode into an
 `Incoming` (request, continuation, badge) and answer with
 `rt::respond(reply, response)`.

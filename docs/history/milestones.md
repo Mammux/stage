@@ -54,7 +54,7 @@ build log next to this file if the work had steps worth recording).
 | Link | Running programs across instances: `run beta:hello` reads the program over the link; `beta:run hello` runs it there through a runner each link offers, with a console relay, budgets, and an end with the link (six steps) | #36 | |
 | Clock | Fix: running the clock a second time (a label's forward capability kept with GRANT, `caretaker_giving`); `demo=clock` runs it twice | #37 | |
 | GUI | Remote windows: list windows drawn by the compositor from draw lists (`#listwindow`, `#draw`), the `Draw` trait, the clock on either kind of window, a display passed with `beta:run` from the terminal window; the terminal as a disk program that asks root for its shell and draws on either kind of window, so `beta:run term &` works; `demo=drawlist`, `demo=rwindow` (eight steps) | #38 | |
-| Storage | Directories: disk format v2 (one table of 511 files and directories with parents), paths, `#mkdir`, `#dir` capabilities confined to a directory, the web server reading `www` through one, the shell's `cd`, `pwd`, `mkdir`, `rmdir` (four steps) | | |
+| Storage | Directories: disk format v2 (one table of 511 files and directories with parents), paths, `#mkdir`, `#dir` capabilities confined to a directory, the web server reading `www` through one, `#rename` and recursive `#remove`, the shell's `cd`, `pwd`, `mkdir`, `rmdir`, `mv`, `rm -r` (seven steps) | | |
 
 ## Decisions worth remembering
 

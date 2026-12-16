@@ -19,13 +19,14 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `pwd` | prints the working directory | file system |
 | `mkdir <dir>` | makes a directory | writable file system |
 | `rmdir <dir>` | removes an empty directory (`rm` does too) | writable file system |
+| `mv <from> <to>` | renames or moves a file or directory in one step; into `<to>` if it is a directory. A file at `<to>` is replaced | writable file system |
 | `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window. `run beta:hello` reads the program from the linked instance beta's disk and runs it here | |
 | `NAME:run <program> [args]` | runs the program on the linked instance `NAME`, writing to this terminal: `beta:run hello`; names in the command are `NAME`'s (`beta:run alpha:hello` has beta read alpha's `hello`) | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
 | `write <file> <text>` | writes a file (replaces it if it exists) | writable file system |
 | `cp <from> <to>` | copies a file | writable file system |
 | `sum <file>` | an FNV-1a checksum, to compare copies | file system |
-| `rm <file>` | removes a file | writable file system |
+| `rm [-r] <path>` | removes a file or an empty directory; with `-r`, a directory and everything in it, in one step | writable file system |
 | `revoke` | revokes the shell's file system capability; `ls` then fails with `Dead` | console or admin |
 | `crash` | makes a helper actor in the shell's domain fault; the shell survives | |
 | `crash blk\|fs\|net\|web\|web1..web3` | makes that service fault; its supervisor restarts it and the command answers once it is back | console or admin |
