@@ -3,7 +3,8 @@
 //! checks of the GUI demos.
 //!
 //! A boot whose arguments name a GUI demo (`demo=gpu`, ...) gets a
-//! virtio-gpu (1024×768), a virtio keyboard and a virtio tablet, no
+//! virtio-gpu (1024×768; 480×360 for `demo=term`, too small for an
+//! 80 × 24 terminal), a virtio keyboard and a virtio tablet, no
 //! window, and a QMP socket at `target/qmp-<port>.sock`, through which
 //! its check takes screendumps and types and clicks. `gui=on` in the boot
 //! arguments (`cargo xtask run --gui`) adds the same devices and shows
@@ -18,6 +19,16 @@ use std::time::{Duration, Instant};
 /// The mode QEMU's GPU offers the guest.
 pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
+
+/// The mode for a boot with `args`: `demo=term` gets a screen too small
+/// for an 80 × 24 terminal (`TERM_SCREEN`).
+pub fn mode(args: &str) -> (usize, usize) {
+    if args.split_whitespace().any(|w| w == "demo=term") {
+        TERM_SCREEN
+    } else {
+        (WIDTH, HEIGHT)
+    }
+}
 
 /// Boot arguments of the demos that need the GUI devices.
 const DEMOS: [&str; 11] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist", "demo=monitor"];
@@ -67,7 +78,8 @@ pub fn add_devices(c: &mut Command, args: &str, port: u16) {
             }
         }
     }
-    c.args(["-device", &format!("virtio-gpu-device,xres={WIDTH},yres={HEIGHT}")])
+    let (w, h) = mode(args);
+    c.args(["-device", &format!("virtio-gpu-device,xres={w},yres={h}")])
         .args(["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]);
 }
 
@@ -92,6 +104,8 @@ pub struct Qmp {
     w: Stream,
     r: BufReader<Stream>,
     port: u16,
+    /// The screen's size, from the last screendump (for the tablet).
+    size: (usize, usize),
 }
 
 impl Qmp {
@@ -107,7 +121,7 @@ impl Qmp {
             }
         };
         s.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port };
+        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port, size: (WIDTH, HEIGHT) };
         let mut greeting = String::new();
         q.r.read_line(&mut greeting).map_err(|e| format!("QMP greeting: {e}"))?;
         q.execute(r#"{"execute":"qmp_capabilities"}"#)?;
@@ -137,13 +151,16 @@ impl Qmp {
         self.execute(&format!(r#"{{"execute":"screendump","arguments":{{"filename":"{}"}}}}"#, file.display()))?;
         let bytes = std::fs::read(&file).map_err(|e| format!("reading the screendump: {e}"))?;
         let _ = std::fs::remove_file(&file);
-        Image::from_ppm(&bytes)
+        let img = Image::from_ppm(&bytes)?;
+        self.size = (img.width, img.height);
+        Ok(img)
     }
 
     /// Move the tablet to screen pixel `x, y` (QEMU's absolute axes run
-    /// from 0 to 0x7fff over the screen).
+    /// from 0 to 0x7fff over the screen, as big as the last screendump).
     pub fn pointer(&mut self, x: usize, y: usize) -> Result<(), String> {
-        let (vx, vy) = (x * 32768 / WIDTH, (y * 32768 + HEIGHT - 1) / HEIGHT);
+        let (w, h) = self.size;
+        let (vx, vy) = (x * 32768 / w, (y * 32768 + h - 1) / h);
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
     }
 
@@ -405,12 +422,16 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
     s
 }
 
-/// `demo=term` (step 4): type `ls`, `run hello` and `exit` into the
-/// terminal window (the first window, surface at 64,64; text from 68,68,
-/// 80 × 24 cells) and read each answer back off the screen. Before
-/// `exit`, `run term 40 12 &` opens a second terminal from the disk (the
-/// second window, at 112,104, focused): type `exit` into it, close it
-/// with its close box, and click back into the first.
+/// `demo=term` (step 4), on a 480 × 360 screen (too small for 80 × 24
+/// cells): type `ls`, `run hello` and `exit` into the terminal window
+/// (the first window, as many cells as the root actor fits: 75 × 24,
+/// kept on screen by the compositor at 20,38) and read each answer back
+/// off the screen. Before `exit`, `run term 40 12 &` opens a second
+/// terminal from the disk (the second window, at 112,104, focused): type
+/// `exit` into it, close it with its close box, and click back into the
+/// first. Then a bare `run term &`, whose 80 × 24 would not fit the
+/// screen, must shrink to 75 × 24 (it opens over the first, at 20,38),
+/// and is closed the same way.
 pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut r = Report::new("term");
     if let Err(e) = term_steps(port, &mut r) {
@@ -419,9 +440,27 @@ pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     r.finish()
 }
 
+/// The screen `demo=term` gets (`mode`).
+const TERM_SCREEN: (usize, usize) = (480, 360);
+
+/// Where the compositor puts a `cols` × `rows` terminal opened as its
+/// `k`th window (`compositor::place`): its surface's top left and size.
+fn term_window(k: usize, cols: usize, rows: usize) -> (usize, usize, usize, usize) {
+    let (sw, sh) = TERM_SCREEN;
+    let (w, h) = (cols * CW + 8, rows * CH + 8);
+    let x = (64 + 48 * k).min((sw - w - 2).max(2));
+    let y = (64 + 40 * k).min((sh - h - 2).max(22));
+    (x, y, w, h)
+}
+
 fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     const FG: u32 = 0xdcdcdc;
-    let text = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    let (sw, sh) = TERM_SCREEN;
+    // The root actor's grid: as many cells as fit, up to 80 x 24.
+    let (cols, rows) = (((sw - 4 - 24) / CW).min(80), ((sh - 24 - 24) / CH).min(24));
+    let (x1, y1, w1, h1) = term_window(0, cols, rows);
+    let text = |i: &Image| read_text(i, x1 + 4, y1 + 4, cols, rows, FG);
+    let back = (x1 + w1 - 40, y1 + h1 - 24);
     let mut q = Qmp::connect(port)?;
     let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
     r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
@@ -431,7 +470,7 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
     // A second terminal, from the disk.
-    let (x2, y2, w2) = (112, 104, 40 * CW + 8);
+    let (x2, y2, w2, _) = term_window(1, 40, 12);
     let second = |i: &Image| read_text(i, x2 + 4, y2 + 4, 40, 12, FG);
     q.type_text("run term 40 12 &\n")?;
     let img = q.wait_screen(20, |i| second(i).contains("stage>"))?;
@@ -441,11 +480,24 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.type_text("exit\n")?;
     let img = q.wait_screen(20, |i| second(i).contains("[shell exited]"))?;
     r.check("typing exit into it ends its shell", second(&img).contains("[shell exited]"));
-    let (cx, cy) = (x2 + w2 - 10, y2 - 10);
-    q.click(cx, cy)?;
+    q.click(x2 + w2 - 10, y2 - 10)?;
     let img = q.wait_screen(20, |i| text(i).contains("run: term exited with code 0"))?;
     r.check("its close box ends it, and the first terminal's shell says so", text(&img).contains("run: term exited with code 0"));
-    q.click(TERM_SPOT.0, TERM_SPOT.1)?;
+    // A terminal of the default size, which must shrink to fit.
+    q.click(back.0, back.1)?;
+    let (x3, y3, w3, _) = term_window(2, cols, rows);
+    let third = |i: &Image| read_text(i, x3 + 4, y3 + 4, cols, rows, FG);
+    q.type_text("run term &\n")?;
+    let img = q.wait_screen(20, |i| third(i).contains("Type help."))?;
+    r.check(&format!("run term & opens a terminal that fits the {sw}x{sh} screen, with its own shell"), third(&img).contains("Type help.") && !third(&img).contains("ls"));
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| third(i).contains("[shell exited]"))?;
+    r.check("typing exit into it ends its shell", third(&img).contains("[shell exited]"));
+    q.click(x3 + w3 - 10, y3 - 10)?;
+    let exited = |i: &Image| text(i).matches("run: term exited with code 0").count() >= 2;
+    let img = q.wait_screen(20, exited)?;
+    r.check("its close box ends it too", exited(&img));
+    q.click(back.0, back.1)?;
     q.type_text("exit\n")?;
     let img = q.wait_screen(20, |i| text(i).contains("[shell exited]"))?;
     r.check("typing \"exit\" shows \"[shell exited]\" in the window", text(&img).contains("[shell exited]"));
@@ -502,6 +554,19 @@ fn on_dial(img: &Image, degrees: f64, radius: f64) -> u32 {
     img.at(x.floor() as usize, y.floor() as usize)
 }
 
+/// The clock's face.
+const CLOCK_FACE: u32 = 0xf8f6ee;
+
+/// Whether a hand covers the dial `radius` from the centre at `degrees`.
+/// The second hand, at `second` degrees, is drawn last and antialiased:
+/// where it crosses another hand its edge blends into that hand, so near
+/// it any colour but the face's counts.
+fn hand_at(img: &Image, degrees: f64, radius: f64, second: f64) -> bool {
+    let c = on_dial(img, degrees, radius);
+    let apart = (degrees - second).rem_euclid(360.0);
+    c == CLOCK_HAND || c == CLOCK_SECOND || (apart.min(360.0 - apart) < 8.0 && c != CLOCK_FACE)
+}
+
 /// Whether a pixel of colour `c` is there or next to it (a thin hand's
 /// fully covered pixels need not be the one nearest the exact point).
 fn near_dial(img: &Image, degrees: f64, radius: f64, c: impl Fn(u32) -> bool) -> bool {
@@ -533,17 +598,16 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     let hour = (h % 12) as f64 * 30.0 + m as f64 * 0.5;
     let minute = m as f64 * 6.0 + (s / 5) as f64 * 0.5;
     let second = s as f64 * 6.0;
-    let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
     let red = |c: u32| c == CLOCK_SECOND;
-    r.check(&format!("the hour hand points at {hour} degrees"), dark(on_dial(&img, hour, 30.0)) && dark(on_dial(&img, hour, 45.0)));
-    r.check(&format!("the minute hand points at {minute} degrees"), dark(on_dial(&img, minute, 50.0)) && dark(on_dial(&img, minute, 70.0)));
+    r.check(&format!("the hour hand points at {hour} degrees"), hand_at(&img, hour, 30.0, second) && hand_at(&img, hour, 45.0, second));
+    r.check(&format!("the minute hand points at {minute} degrees"), hand_at(&img, minute, 50.0, second) && hand_at(&img, minute, 70.0, second));
     r.check(&format!("the second hand points at {second} degrees"), near_dial(&img, second, 60.0, red) && near_dial(&img, second, 80.0, red));
     r.check("the dial has its rim", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
     // Antialiased edges: the hands' sides blend into the face.
     let mut blended = 0;
     for k in 0..40 {
         let px = on_dial(&img, minute + 1.0 + k as f64 * 0.1, 60.0);
-        if px != CLOCK_HAND && px != 0xf8f6ee && px != CLOCK_SECOND {
+        if px != CLOCK_HAND && px != CLOCK_FACE && px != CLOCK_SECOND {
             blended += 1;
         }
     }
@@ -717,11 +781,11 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     let label = read_text(&img, CLOCK_X + 4, CLOCK_Y - LABEL_DY, 10, 1, LABEL);
     r.check(&format!("its title bar is labelled {:?}, set by this instance", label.trim()), label.trim() == "beta:clock");
     r.check("the compositor drew its dial from beta's draw lists, rim and all", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
-    let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
     let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
     let minute = m as f64 * 6.0 + (s / 5) as f64 * 0.5;
     let hour = (h % 12) as f64 * 30.0 + m as f64 * 0.5;
-    r.check("and its hands", dark(on_dial(&img, minute, 50.0)) && dark(on_dial(&img, hour, 30.0)));
+    let second = s as f64 * 6.0;
+    r.check("and its hands", hand_at(&img, minute, 50.0, second) && hand_at(&img, hour, 30.0, second));
     let later = q.wait_screen(10, |i| clock_readout(i).is_some_and(|u| u != t))?;
     let _ = std::fs::write(super::root().join("target/rwindow.ppm"), later.to_ppm());
     r.check("a moment later it shows a later time (beta keeps drawing over the link)", clock_readout(&later).is_some_and(|u| u != t));

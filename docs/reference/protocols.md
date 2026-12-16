@@ -52,7 +52,7 @@ services already used, so typed and raw clients interoperate.
 | `grant` | `#grant` with two named capabilities | `rt::names` |
 | `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |
 | `input` | input driver to compositor: `key`, `pointer`; `ack` back | none (driver and compositor only) |
-| `display` | compositor: `window`, `listwindow` (no buffer: works over a link); windows `present`, `move`, `raise`, `title`, `ack`, `watch`, and `draw` (a draw list) for list windows; embedding `plugin`, `damage`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
+| `display` | compositor: `window`, `listwindow` (no buffer: works over a link), `size` (the screen's, for a window that fits); windows `present`, `move`, `raise`, `title`, `ack`, `watch`, and `draw` (a draw list) for list windows; embedding `plugin`, `damage`; events `key`, `pointer`, `focus`, `close` | `rt::display` (`Display`, `Window`, `Surface`) |
 | `drawlist` | not messages: the commands in a `#draw` payload (`Target`, `Fill`, `Shade`, `Frame`, `Line`, `Text`, `Disc`, `Capsule`, `Blit`), `Cmd::encode`, `decode`, `Reader` | `rt::display::Pen`, `rt::gfx::render` |
 | `bridge` | a link bridge's control capability (version 2): `start`, `grant`, `keys`, `trust`, `names`, `publish`, `offer` (a name answered with a capability for this link alone), `init` (answered `up` with the peer's name), `peer`, `linkstats`, `close`, `waitlost`, `tamper`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `why`, `peer`, `stats`) |
 | `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), version 2 with `Hello` names and keys and `Auth`, pinned by host tests | used by `user/bridge` |
