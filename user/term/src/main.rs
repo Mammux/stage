@@ -17,7 +17,8 @@
 //! U+FFFD), carriage return, newline (also returning to the first column,
 //! as a serial console would), backspace and tab; escape sequences are
 //! skipped. The grid scrolls at the bottom. Keys are turned into
-//! characters (`rt::display::ascii`) and sent to the shell as `#bytes`.
+//! characters in the compositor's layout, dead keys included
+//! (`rt::keymap::Keys`), and sent to the shell as UTF-8 in `#bytes`.
 //! The close box types `exit` into the shell; when the shell reports
 //! `#done`, the terminal shows `[shell exited]` and stops sending, and the
 //! close box then closes the window and ends the program.
@@ -37,7 +38,8 @@
 use core::fmt::Write as _;
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
-use rt::display::{ascii, events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, SHIFT};
+use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window};
+use rt::keymap::Keys;
 use rt::exec::{call, Executor};
 use rt::gfx::{rgb, Draw, Rect, CHAR_H, CHAR_W};
 use rt::program::{Gui, Shells, Started, TERMINAL_BYE as BYE, TERMINAL_TTY as TTY};
@@ -78,6 +80,8 @@ struct Term {
     row: usize,
     col: usize,
     escape: Escape,
+    /// Key presses to characters, in the compositor's layout.
+    keys: Keys,
     /// A UTF-8 sequence begun in one write and not yet ended.
     partial: [u8; 4],
     partial_len: usize,
@@ -108,6 +112,7 @@ static mut T: Term = Term {
     row: 0,
     col: 0,
     escape: Escape::None,
+    keys: Keys::new(),
     partial: [0; 4],
     partial_len: 0,
     stale: [ALL, ALL],
@@ -446,8 +451,10 @@ fn event(e: Event) {
     let t = t();
     match e {
         Event::Key { code, down, modifiers } if down != 0 => {
-            if let Some(ch) = ascii(code, modifiers & SHIFT != 0) {
-                typed(&[ch]);
+            let mut buf = [0u8; 8];
+            let n = t.keys.press(code, modifiers).encode(&mut buf);
+            if n > 0 {
+                typed(&buf[..n]);
             }
         }
         Event::Focus { on } => {

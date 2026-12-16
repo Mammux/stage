@@ -22,6 +22,7 @@ pub mod font;
 pub mod fs;
 pub mod gfx;
 pub mod gpu;
+pub mod keymap;
 pub mod nameserver;
 pub mod names;
 pub mod program;

@@ -1,7 +1,8 @@
 //! Host-side build helper: `cargo xtask <command>`.
 //!
-//! * `run [--smp N] [--release] [--args "..."] [--gui]` builds the kernel and boots it in QEMU;
-//!   `--gui` adds the GPU and input devices and shows the screen (`gui.rs`).
+//! * `run [--smp N] [--release] [--args "..."] [--gui] [--keymap us|no]` builds the kernel and boots it in QEMU;
+//!   `--gui` adds the GPU and input devices and shows the screen (`gui.rs`);
+//!   `--keymap` (or `STAGE_KEYMAP`) sets the keyboard layout.
 //! * `test [--release]` boots every kernel demo at -smp 1 and -smp 4 and checks
 //!   each one exits through SBI system reset with success and prints `PASS`.
 //! * `gdb [--smp N]` starts QEMU halted with a GDB stub and attaches GDB.
@@ -36,6 +37,9 @@ struct Opts {
     input: Option<String>,
     raw: bool,
     gui: bool,
+    /// `--keymap NAME`: the keyboard layout (`keymap=` in the boot
+    /// arguments).
+    keymap: Option<String>,
 }
 
 /// `--gui`: boot the shell with the GPU and input devices, shown in a
@@ -48,7 +52,7 @@ fn gui_args(o: &mut Opts) {
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {
-    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false, gui: false };
+    let mut o = Opts { smp: 4, release: false, args: String::new(), input: None, raw: false, gui: false, keymap: None };
     while let Some(a) = it.next() {
         match a.as_str() {
             "--smp" => o.smp = it.next().and_then(|s| s.parse().ok()).expect("--smp N"),
@@ -57,6 +61,7 @@ fn parse(mut it: impl Iterator<Item = String>) -> Opts {
             "--input" => o.input = Some(it.next().expect("--input \"...\"")),
             "--raw" => o.raw = true,
             "--gui" => o.gui = true,
+            "--keymap" => o.keymap = Some(it.next().expect("--keymap us|no")),
             other => {
                 eprintln!("unknown option {other}");
                 exit(2)
@@ -65,6 +70,11 @@ fn parse(mut it: impl Iterator<Item = String>) -> Opts {
     }
     if o.gui {
         gui_args(&mut o);
+    }
+    // `--keymap`, or for `--gui` `STAGE_KEYMAP` if the boot names none.
+    let keymap = o.keymap.clone().or_else(|| env::var("STAGE_KEYMAP").ok().filter(|_| o.gui && !o.args.contains("keymap=")));
+    if let Some(k) = keymap {
+        o.args = format!("{} keymap={k}", o.args).trim().to_string();
     }
     o
 }
@@ -1449,6 +1459,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=drawlist", secs: 120, input: enter, expect: "drawlist: all|drawlist: the list window shows the surface's pixels", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
+    Test { args: "demo=term keymap=no", secs: 120, input: enter, expect: "term: all|console shell still answers|the Norwegian text typed came back", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_no_check)) },
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     // The system monitor (see gui::monitor_check).
     Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },

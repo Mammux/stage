@@ -65,7 +65,9 @@ Type `run clock &` there for an analog clock in a window of its own
 (QEMU's real-time clock starts at the host's local time), or `run
 monitor &` for the system monitor. `STAGE_DISPLAY` picks QEMU's display instead of
 its default, for example `STAGE_DISPLAY=vnc=:0` in a container, then
-connect a VNC viewer to port 5900. See
+connect a VNC viewer to port 5900. On a Norwegian keyboard, add
+`--keymap no` (or set `STAGE_KEYMAP=no`) for æøå, AltGr and dead keys
+in the windows. See
 [subsystems/gui.md](../subsystems/gui.md).
 
 ## Other demos
@@ -80,6 +82,7 @@ arguments:
 | `trace=on` | record the event trace from boot ([tracing.md](tracing.md)) |
 | `telnet=off` | start no telnet server |
 | `gui=on` | add the GPU and input devices and a window (`cargo xtask run`'s `--gui` sets it) |
+| `keymap=no` | the keyboard layout for windows: `us` (the default) or `no`, Norwegian (`cargo xtask run`'s `--keymap` sets it) |
 
 ## Where to go next
 

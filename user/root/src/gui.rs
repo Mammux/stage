@@ -136,6 +136,7 @@ async fn start_comp_child(_: usize) -> Result<Child, Error> {
     // List windows' layers (remote windows): the compositor allocates them.
     grant(comp, tag!("memory"), 0, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
     call(comp, &Message::new(tag!("init"))).await?;
+    rt::send(comp, NO_CAP, &Message::with(tag!("keymap"), [b().keymap]))?;
     let old = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(COMP) }, only(comp, rights::SEND | rights::GRANT));
     if old != NO_CAP {
         let _ = rt::drop_cap(old);
@@ -703,6 +704,9 @@ async fn term_test() -> Result<(), &'static str> {
     check(s.contains("file(s)"), "ls lists the disk in the window");
     check(s.contains("first primes") && s.contains("exited with code 0"), "run hello writes to the terminal and exits");
     check(s.contains("[shell exited]"), "the terminal shows that its shell exited");
+    if b().keymap == 1 {
+        check(s.matches(rt::abi::boot::NORWEGIAN_TEXT).count() >= 2, "the Norwegian text typed came back (typed, and echoed by the shell)");
+    }
     if failed > 0 {
         println!("term: the window held:\n{}", s);
         println!("term: {} of {} checks failed", failed, ok + failed);

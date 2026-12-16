@@ -92,6 +92,8 @@ pub struct Qmp {
     w: Stream,
     r: BufReader<Stream>,
     port: u16,
+    /// The guest's keyboard layout, for [`Qmp::type_text`].
+    pub layout: keymap::Layout,
 }
 
 impl Qmp {
@@ -107,7 +109,7 @@ impl Qmp {
             }
         };
         s.set_read_timeout(Some(Duration::from_secs(20))).map_err(|e| e.to_string())?;
-        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port };
+        let mut q = Qmp { w: s.try_clone().map_err(|e| e.to_string())?, r: BufReader::new(s), port, layout: keymap::Layout::Us };
         let mut greeting = String::new();
         q.r.read_line(&mut greeting).map_err(|e| format!("QMP greeting: {e}"))?;
         q.execute(r#"{"execute":"qmp_capabilities"}"#)?;
@@ -179,8 +181,36 @@ impl Qmp {
         Ok(())
     }
 
-    /// Type text: lower-case letters, digits, spaces and `&`.
+    /// A key pressed at `level` of the layout: with nothing, shift or
+    /// AltGr (QEMU's `alt_r`) held.
+    pub fn chord(&mut self, qcode: &str, level: usize) -> Result<(), String> {
+        match level {
+            0 => self.key(qcode),
+            1 => self.shifted(qcode),
+            _ => {
+                let ev = |key: &str, down: bool| format!(r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{key}"}}}}}}"#);
+                for events in [[ev("alt_r", true), ev(qcode, true)], [ev(qcode, false), ev("alt_r", false)]] {
+                    self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{}]}}}}"#, events.join(",")))?;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Type text: on a US layout lower-case letters, digits, spaces, `&`
+    /// and `:`; on another, any character its keys make, through dead
+    /// keys where needed ([`presses`]).
     pub fn type_text(&mut self, s: &str) -> Result<(), String> {
+        if self.layout != keymap::Layout::Us {
+            for ch in s.chars() {
+                let keys = presses(self.layout, ch).ok_or(format!("{ch:?}: no keys type it on {:?}", self.layout))?;
+                for (code, level) in keys {
+                    self.chord(qcode(code).ok_or(format!("key {code}: no QEMU name"))?, level)?;
+                }
+            }
+            return Ok(());
+        }
         for ch in s.chars() {
             match ch {
                 ' ' => self.key("spc")?,
@@ -369,11 +399,54 @@ pub fn input_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     r.finish()
 }
 
+/// The guest's keyboard layouts (`user/rt/src/keymap.rs`), to type as a
+/// Norwegian keyboard would.
+#[path = "../../user/rt/src/keymap.rs"]
+#[allow(dead_code)]
+pub mod keymap;
+
 /// The guest's UTF-8 helpers, here for their tests.
 #[cfg(test)]
 #[path = "../../user/rt/src/utf8.rs"]
 #[allow(dead_code)]
 mod utf8;
+
+/// QEMU's name for the key with Linux key code `code`.
+fn qcode(code: u64) -> Option<&'static str> {
+    const ROW: [&str; 59] = [
+        "", "esc", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "minus", "equal", "backspace", "tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "bracket_left", "bracket_right", "ret", "ctrl", "a", "s", "d", "f", "g", "h", "j", "k", "l", "semicolon", "apostrophe", "grave_accent", "shift", "backslash", "z", "x", "c", "v", "b", "n", "m", "comma", "dot", "slash", "shift_r", "kp_multiply", "alt", "spc", "",
+    ];
+    match code {
+        86 => Some("less"),
+        c => ROW.get(c as usize).copied().filter(|n| !n.is_empty()),
+    }
+}
+
+/// The key presses (Linux key code and level: plain, shifted, AltGr) that
+/// type `ch` on `layout`: one key, or a dead key and then a letter (or
+/// Space, for the accent alone).
+pub fn presses(layout: keymap::Layout, ch: char) -> Option<Vec<(u64, usize)>> {
+    use keymap::Sym;
+    let mods = [0, keymap::SHIFT, keymap::ALTGR];
+    let all = || (1..=86u64).flat_map(|c| (0..3).map(move |l| (c, l)));
+    let sym = |(c, l): (u64, usize)| keymap::sym(layout, c, mods[l]);
+    if ch == '\n' {
+        return Some(vec![(28, 0)]);
+    }
+    if let Some(k) = all().find(|&k| sym(k) == Sym::Char(ch)) {
+        return Some(vec![k]);
+    }
+    for dead in all() {
+        let Sym::Dead(accent) = sym(dead) else { continue };
+        if accent == ch {
+            return Some(vec![dead, (57, 0)]);
+        }
+        if let Some(base) = all().find(|&k| matches!(sym(k), Sym::Char(b) if keymap::compose(accent, b) == Some(ch))) {
+            return Some(vec![dead, base]);
+        }
+    }
+    None
+}
 
 /// The guest's font (`user/rt/src/font.rs`), to read text off the screen.
 #[path = "../../user/rt/src/font.rs"]
@@ -424,22 +497,43 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
 /// with its close box, and click back into the first.
 pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut r = Report::new("term");
-    if let Err(e) = term_steps(port, &mut r) {
+    if let Err(e) = term_steps(port, &mut r, keymap::Layout::Us) {
         r.check(&format!("QMP: {e}"), false);
     }
     r.finish()
 }
 
-fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
+/// `demo=term keymap=no`: the same on a Norwegian layout, every command
+/// typed with its keys, and after `run hello` an `echo` of
+/// `abi::boot::NORWEGIAN_TEXT` (æøå, AltGr symbols and dead keys), read
+/// back off the screen in the command line and in the shell's answer.
+pub fn term_no_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut r = Report::new("term");
+    if let Err(e) = term_steps(port, &mut r, keymap::Layout::No) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), String> {
     const FG: u32 = 0xdcdcdc;
     let text = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
     let mut q = Qmp::connect(port)?;
+    q.layout = layout;
     let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
     r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
     for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0")] {
         q.type_text(typed)?;
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
+    }
+    if layout == keymap::Layout::No {
+        let want = abi::boot::NORWEGIAN_TEXT;
+        q.type_text(&format!("echo {want}\n"))?;
+        let twice = |i: &Image| text(i).matches(want).count() >= 2;
+        let img = q.wait_screen(20, twice)?;
+        let _ = std::fs::write(super::root().join("target/term-no.ppm"), img.to_ppm());
+        r.check(&format!("typing \"echo {want}\" on a Norwegian layout shows it, and the shell echoes it"), twice(&img));
     }
     // A second terminal, from the disk.
     let (x2, y2, w2) = (112, 104, 40 * CW + 8);
@@ -793,4 +887,33 @@ fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Resu
     let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_none())?;
     r.check("killing beta (the link is lost) closes the window", clock_readout_at(&img, nx, ny).is_none());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every character of the Norwegian test text has keys that type it,
+    /// and pressing them types it.
+    #[test]
+    fn norwegian_text_types_back() {
+        let mut k = keymap::Keys::new();
+        let mods = [0, keymap::SHIFT, keymap::ALTGR];
+        let mut out = String::new();
+        for ch in abi::boot::NORWEGIAN_TEXT.chars() {
+            for (code, level) in presses(keymap::Layout::No, ch).unwrap_or_else(|| panic!("{ch:?}")) {
+                assert!(qcode(code).is_some(), "key {code}");
+                out.extend(k.press(code, mods[level] | (keymap::Layout::No as u64) << keymap::LAYOUT_SHIFT).chars());
+            }
+        }
+        assert_eq!(out, abi::boot::NORWEGIAN_TEXT);
+    }
+
+    /// The font has a glyph for every character of it.
+    #[test]
+    fn font_covers_norwegian_text() {
+        for ch in abi::boot::NORWEGIAN_TEXT.chars() {
+            assert!(font::glyph(ch).is_some(), "{ch:?}");
+        }
+    }
 }

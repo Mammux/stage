@@ -435,6 +435,17 @@ static ARCHIVE: &PageAligned<[u8]> = &PageAligned(*include_bytes!(concat!(env!("
 /// 32 the host key keeper and the cryptography (step 5).
 /// `telnet=off` at boot: root starts no telnet server (SSH design, step 3).
 pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The keyboard layout from `keymap=` (`abi::boot::KEYMAP_SHIFT`).
+pub static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `keymap=`: the layout's number, if it names one.
+pub fn keymap_arg(arg: Option<&str>) -> Option<u64> {
+    match arg? {
+        "us" => Some(0),
+        "no" => Some(1),
+        _ => None,
+    }
+}
 
 /// `link=listen` or `link=connect:PORT` at boot (networked messages):
 /// root starts a bridge that waits for a peer on TCP port 4433, or
@@ -490,7 +501,7 @@ pub fn link_arg(arg: Option<&str>) -> u64 {
 }
 
 fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
-    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6;
+    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6 | KEYMAP.load(core::sync::atomic::Ordering::Relaxed) << abi::boot::KEYMAP_SHIFT;
     use crate::cap::Cap;
     use crate::domain::Domain;
     use crate::mem::{paging::PTE_R, paging::PTE_W, virt_to_phys, PAGE_SIZE};

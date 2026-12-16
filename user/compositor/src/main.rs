@@ -56,7 +56,7 @@
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::display::theme::*;
-use rt::display::{Event, Request, Response, ALT, BORDER, CTRL, EVENT_CREDIT, SHIFT, TITLE_H, TITLE_MAX};
+use rt::display::{Event, Request, Response, ALT, ALTGR, BORDER, CTRL, EVENT_CREDIT, LAYOUT_SHIFT, SHIFT, TITLE_H, TITLE_MAX};
 use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
 use rt::domain::{Memory, Spawn};
 use rt::protocols::drawlist::{self, Cmd, LAYERS_MAX};
@@ -216,6 +216,9 @@ struct Comp {
     py: i32,
     buttons: u64,
     modifiers: u64,
+    /// The keyboard layout (`rt::keymap::Layout`), from the root actor's
+    /// `#keymap`; key events carry it in their modifiers.
+    layout: u64,
     /// A window being dragged by its title bar (and where in it the
     /// pointer took hold), or one that has the pointer while a button
     /// pressed in it is held.
@@ -258,6 +261,7 @@ static mut C: Comp = Comp {
     py: -1,
     buttons: 0,
     modifiers: 0,
+    layout: 0,
     drag: None,
     grab: None,
     memory: NO_CAP,
@@ -611,7 +615,8 @@ impl Comp {
         let bit = match code {
             42 | 54 => SHIFT,
             29 | 97 => CTRL,
-            56 | 100 => ALT,
+            56 => ALT,
+            100 => ALTGR,
             _ => 0,
         };
         if down != 0 {
@@ -620,7 +625,7 @@ impl Comp {
             self.modifiers &= !bit;
         }
         if let Some(f) = self.focus {
-            let modifiers = self.modifiers;
+            let modifiers = self.modifiers | self.layout << LAYOUT_SHIFT;
             self.event(f, Event::Key { code, down, modifiers });
         }
     }
@@ -864,6 +869,10 @@ fn core(_state: usize, d: &'static Delivery) {
             if exec().spawn(task).is_err() {
                 error(k, Error::Full);
             }
+            return;
+        }
+        t if t == tag!("keymap") && d.badge == 0 => {
+            c.layout = d.data[0] & 0xff;
             return;
         }
         t if t == tag!("label") && d.badge == 0 => {

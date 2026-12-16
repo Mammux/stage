@@ -96,7 +96,10 @@ events in the device's queue and folds pointer motion into the next
 **In the compositor.** The root actor gives the compositor a capability
 to each driver (`#input(k)`, for credit) and each driver a capability to
 the compositor badged `INPUT | k`. Keys go to the focused window with
-the shift, control and alt state. The pointer moves the GPU's cursor
+the shift, control, alt and AltGr (right Alt) state and, in bits 8 to
+15 of the modifiers, the keyboard layout, which the root actor sends
+the compositor as `#keymap` from the `keymap=` boot argument (`us`, the
+default, or `no`). The pointer moves the GPU's cursor
 plane, which needs no composition. A left click raises and focuses the
 window under it; on the close box it sends `#close`, on the title bar it
 starts a drag, in the surface it sends the click and keeps the pointer
@@ -114,8 +117,11 @@ the next credit.
 domain and shares it read-only; `Display::window` opens a window;
 `Window::present(frame, damage)` returns once the frame is on screen,
 when the other frame may be drawn. `Display::list_window` opens a list
-window instead (below). `rt::display::ascii` maps evdev key codes to
-US-keyboard characters. `winapp` is the demos' app: a window of one
+window instead (below). `rt::keymap::Keys` turns key events into
+characters in the layout they carry: US, or Norwegian with æøå, AltGr
+symbols (`@ £ $ € { [ ] } µ`) and dead keys (`´`, `` ` ``, `¨`, `^` and `~` add an accent
+to the next letter, or type themselves before Space or a letter that
+takes none). `rt::display::ascii` is the old US-only map. `winapp` is the demos' app: a window of one
 colour with its name, a line of the text typed into it and a mark where
 it was last clicked.
 
@@ -151,9 +157,10 @@ terminal's capability as the shell's `console`, `tty` and `report`
   rows changed since it was last drawn, so a present redraws only those
   rows (all of them after a scroll). The cursor is a block, outlined
   while the window has no focus.
-* **Input.** Keys become characters (`rt::display::ascii`), sent to the
-  shell as `#bytes`. The shell's line editor keeps UTF-8 and deletes a
-  whole character on Backspace. The close box types `exit`; when the shell reports
+* **Input.** Keys become characters in the compositor's layout
+  (`rt::keymap::Keys`), sent to the shell as UTF-8 in `#bytes`. The
+  shell's line editor keeps UTF-8 and deletes a whole character on
+  Backspace. The close box types `exit`; when the shell reports
   `#done`, the terminal shows `[shell exited]`, and the close box then
   closes the window and the program exits with code 0.
 * **`#screen`** (unbadged, from its starter) answers the grid as UTF-8

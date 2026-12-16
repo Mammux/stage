@@ -60,8 +60,8 @@ www/          files the web server serves (copied onto the disk)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply), names.rs, caretaker.rs, supervisor.rs,
               nameserver.rs, proxy.rs, gfx.rs (drawing, antialiased discs and
-              capsules) and font.rs (generated), utf8.rs, calendar.rs (dates
-              from Unix time), and the
+              capsules) and font.rs (generated), utf8.rs, keymap.rs (keyboard
+              layouts), calendar.rs (dates from Unix time), and the
               typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
