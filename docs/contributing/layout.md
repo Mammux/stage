@@ -63,8 +63,8 @@ rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
-              grant, gpu, display and input tables, bridge.rs, and link.rs (the
-              frames between bridges)
+              grant, gpu, display and input tables, drawlist.rs (the commands of a
+              list window's #draw), bridge.rs, and link.rs (the frames between bridges)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load, also for linked instances), relay.rs (console relay and
               banker for linked instances' programs), keys.rs, and the user-mode demos (main.rs = demo=user,
@@ -85,7 +85,7 @@ gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
 input/        virtio-input driver (keyboard or tablet), events with credit
 compositor/   the compositor: display actor, window actors, composition
 winapp/       a small windowed app for the GUI demos
-term/         a terminal window running a shell
+term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
 entropy/      the entropy actor (ChaCha20, fast key erasure)

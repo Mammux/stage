@@ -18,6 +18,7 @@ pub mod caretaker;
 pub mod console;
 pub mod display;
 pub mod domain;
+pub mod drawlist;
 pub mod fs;
 pub mod grant;
 pub mod gpu;

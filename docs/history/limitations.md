@@ -69,6 +69,14 @@ leaves something out.
 * No time zones: the clock shows what the real-time clock holds (local
   time under `cargo xtask run --gui`, UTC under a plain `cargo xtask
   run`). The wall clock is read once at boot and then follows the timer.
+* Over a link, only programs that draw through `rt::gfx::Draw` (the
+  clock and the terminal) work: `winapp`'s plugin and anything that
+  writes pixels itself need a surface, which cannot cross. A remote
+  terminal's shell gets no display, so `run clock &` in it says there
+  is none. A label has at most
+  two list windows. Events to a remote window are one-way sends inside
+  the 32-event credit, so a bridge with a full transmit buffer could
+  drop one.
 * Only the terminal window's shell gives the programs it runs a display.
   A label is kept per program name: every running copy of `clock` shares
   one, so revoking it closes them all.

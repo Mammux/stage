@@ -25,6 +25,16 @@
 //! It prints `clock: window at X,Y, showing HH:MM:SS` on the kernel
 //! console once its first frame is on screen, for `demo=clock`, with the
 //! time it took to draw.
+//!
+//! Remote windows: the clock draws through `rt::gfx::Draw`, so the same
+//! code draws pixels into its surface or records draw-list commands for a
+//! list window. It opens a surface window when the display takes one, and
+//! a list window (three layers, the same frames) when it refuses the
+//! surface, as a bridge proxy does for a display on another instance, or
+//! when it is run as `clock lists`. In a list window the dial is drawn by
+//! the compositor from about 3 KB of commands, and a tick is a blit of
+//! the dial, the hands and the readout: the clock prints how many bytes
+//! a tick took on its fifth tick.
 #![no_std]
 #![no_main]
 
@@ -32,9 +42,9 @@ use core::fmt::Write;
 
 use rt::abi::{Delivery, Error, NO_CAP};
 use rt::calendar::{civil, now_ns, Civil, MONTHS, WEEKDAYS};
-use rt::display::{events_cap, reopen, Display, Event, Surface, Window};
+use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window};
 use rt::exec::{sleep, Executor};
-use rt::gfx::{cos_half_deg, rgb, sin_half_deg, Canvas, Rect, SUB};
+use rt::gfx::{cos_half_deg, rgb, sin_half_deg, Draw, Rect, SUB};
 use rt::program::{Gui, Started};
 
 /// The badge on the event capability the app gives the compositor.
@@ -61,10 +71,22 @@ pub const HAND: u32 = rgb(28, 30, 36);
 pub const SECOND: u32 = rgb(208, 48, 40);
 pub const TEXT: u32 = rgb(220, 220, 220);
 
+/// What the list window's pens record into.
+static QUEUE: Queue = Queue::new();
+
 struct Clock {
     gui: Gui,
     start: Option<Started>,
     surface: Option<Surface>,
+    /// A list window instead of the surface (remote windows).
+    list: Option<ListWindow>,
+    /// Draw-list bytes sent before the last tick, and ticks shown.
+    sent: u64,
+    ticks: u64,
+    /// The quickest and slowest present of ticks 2 to 5, in microseconds.
+    present_us: (u64, u64),
+    /// `clock lists`: open a list window even where a surface would do.
+    want_lists: bool,
     window: Option<Window>,
     /// The frame on screen, and the hands' rectangle in it.
     shown: u32,
@@ -81,6 +103,11 @@ static mut S: Clock = Clock {
     gui: Gui::new(),
     start: None,
     surface: None,
+    list: None,
+    sent: 0,
+    ticks: 0,
+    present_us: (u64::MAX, 0),
+    want_lists: false,
     window: None,
     shown: 0,
     hands: Rect::EMPTY,
@@ -106,7 +133,7 @@ fn polar(a: i32, r: i32) -> (i32, i32) {
 }
 
 /// A hand from `back` pixels behind the centre to `len` in front.
-fn hand(c: &mut Canvas, a: i32, back: i32, len: i32, width: i32, colour: u32) -> Rect {
+fn hand<D: Draw>(c: &mut D, a: i32, back: i32, len: i32, width: i32, colour: u32) -> Rect {
     let (x0, y0) = polar(a + 360, back);
     let (x1, y1) = polar(a, len);
     c.capsule(x0, y0, x1, y1, width, colour)
@@ -114,9 +141,16 @@ fn hand(c: &mut Canvas, a: i32, back: i32, len: i32, width: i32, colour: u32) ->
 
 /// Draw rows `y0..y0 + BAND` of the dial into the dial frame.
 fn dial_band(y0: i32) {
-    let Some(s) = st().surface else { return };
+    if let Some(s) = st().surface {
+        dial_rows(&s.canvas(DIAL), y0);
+    } else if let Some(l) = st().list {
+        dial_rows(&l.pen(DIAL), y0);
+    }
+}
+
+fn dial_rows<D: Draw>(dial: &D, y0: i32) {
     let rows = Rect::new(0, y0, W, BAND).intersect(&Rect::new(0, 0, W, H));
-    let mut c = s.canvas(DIAL).view(rows);
+    let mut c = dial.view(rows);
     let dy = y0 * SUB;
     c.fill(c.bounds(), BACKGROUND);
     c.disc(C * SUB, C * SUB - dy, R * SUB, RIM);
@@ -137,17 +171,25 @@ fn dial_band(y0: i32) {
 /// Draw the time `t` into frame `k`: the dial, the hands, the readout.
 /// The hands' rectangle.
 fn draw(k: u32, t: &Civil) -> Rect {
-    let Some(s) = st().surface else { return Rect::EMPTY };
-    let mut c = s.canvas(k);
-    let dial = s.canvas(DIAL);
-    c.blit(&dial, dial.bounds(), 0, 0);
+    if let Some(s) = st().surface {
+        draw_on(&mut s.canvas(k), &s.canvas(DIAL), t)
+    } else if let Some(l) = st().list {
+        draw_on(&mut l.pen(k), &l.pen(DIAL), t)
+    } else {
+        Rect::EMPTY
+    }
+}
+
+fn draw_on<D: Draw>(c: &mut D, dial: &D, t: &Civil) -> Rect {
+    let c = &mut *c;
+    c.blit(dial, dial.bounds(), 0, 0);
     let (h, m, sec) = (t.hour as i32 % 12, t.minute as i32, t.second as i32);
     // Half-degrees: the hour hand turns 60 an hour and 1 a minute, the
     // minute hand 12 a minute and 1 every 5 seconds, the second hand 12 a
     // second.
-    let mut d = hand(&mut c, h * 60 + m, 12, 52, 7 * SUB, HAND);
-    d = d.union(&hand(&mut c, m * 12 + sec / 5, 14, 80, 5 * SUB, HAND));
-    d = d.union(&hand(&mut c, sec * 12, 20, 86, 2 * SUB, SECOND));
+    let mut d = hand(c, h * 60 + m, 12, 52, 7 * SUB, HAND);
+    d = d.union(&hand(c, m * 12 + sec / 5, 14, 80, 5 * SUB, HAND));
+    d = d.union(&hand(c, sec * 12, 20, 86, 2 * SUB, SECOND));
     d = d.union(&c.disc(C * SUB, C * SUB, 6 * SUB, HAND));
     c.disc(C * SUB, C * SUB, 3 * SUB, SECOND);
     let mut text = Text::new();
@@ -203,6 +245,7 @@ fn finish(code: u64) -> ! {
     if let Some(s) = a.surface.take() {
         let _ = rt::drop_cap(s.buf);
     }
+    a.list = None;
     let g = a.gui;
     for c in [g.display, g.memory, g.timer, g.domain] {
         if c != NO_CAP {
@@ -219,22 +262,57 @@ fn finish(code: u64) -> ! {
     rt::exit()
 }
 
+/// Open a window: a surface window if the display takes the surface,
+/// else a list window. Then draw the dial.
 async fn open() -> Result<Window, Error> {
     let g = st().gui;
-    let (s, shared) = Surface::new(g.memory, g.domain, W as u32, H as u32, 3).await?;
-    st().surface = Some(s);
-    // The dial, a band at a time: a slow machine never runs a handler
-    // past its slice.
+    if !st().want_lists {
+        let (s, shared) = Surface::new(g.memory, g.domain, W as u32, H as u32, 3).await?;
+        let events = events_cap(g.me, EVENTS)?;
+        match Display(g.display).window(&s, shared, events).await {
+            Ok(w) => {
+                let a = st();
+                (a.surface, a.window) = (Some(s), Some(w));
+                dial().await?;
+                return Ok(w);
+            }
+            // A bridge proxy refuses buffer capabilities: the display is on
+            // another instance. Draw with commands instead.
+            Err(Error::BadCap) => {
+                let _ = rt::drop_cap(s.buf);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let w = open_list().await?;
+    dial().await?;
+    Ok(w)
+}
+
+/// Open a list window of three layers, as the surface's frames.
+async fn open_list() -> Result<Window, Error> {
+    let g = st().gui;
+    let events = events_cap(g.me, EVENTS)?;
+    let l = Display(g.display).list_window(W as u32, H as u32, 3, events, &QUEUE).await?;
+    let a = st();
+    (a.list, a.window) = (Some(l), Some(l.window));
+    Ok(l.window)
+}
+
+/// The dial, a band at a time: a slow machine never runs a handler past
+/// its slice. A list window's bands go out as they are recorded.
+async fn dial() -> Result<(), Error> {
+    let g = st().gui;
     let mut y = 0;
     while y < H {
         dial_band(y);
         y += BAND;
-        sleep(g.timer, 1).await;
+        match st().list {
+            Some(l) => l.flush().await?,
+            None => sleep(g.timer, 1).await,
+        }
     }
-    let events = events_cap(g.me, EVENTS)?;
-    let w = Display(g.display).window(&s, shared, events).await?;
-    st().window = Some(w);
-    Ok(w)
+    Ok(())
 }
 
 /// Draw the time into the frame not on screen and present it.
@@ -255,15 +333,33 @@ async fn tick() {
         let _ = write!(title, "{} {} {} {}", WEEKDAYS[t.weekday as usize], t.day, MONTHS[t.month as usize - 1], t.year);
         let _ = w.title(core::str::from_utf8(title.as_bytes()).unwrap_or("")).await;
     }
-    if w.present(k, damage).await.is_err() {
+    let p0 = rt::time();
+    let shown = match a.list {
+        Some(l) => l.present(k, damage).await,
+        None => w.present(k, damage).await,
+    };
+    if shown.is_err() {
         return;
     }
     let a = st();
     a.shown = k;
     a.hands = hands;
+    a.ticks += 1;
+    if (2..=5).contains(&a.ticks) {
+        let us = (rt::time() - p0) * 1_000_000 / a.start.map_or(1, |s| s.timebase.max(1));
+        a.present_us = (a.present_us.0.min(us), a.present_us.1.max(us));
+    }
+    let tick_bytes = QUEUE.sent() - a.sent;
+    a.sent = QUEUE.sent();
     if first {
         a.announced = true;
         rt::println!("clock: window at {},{}, showing {:02}:{:02}:{:02} (a frame drawn in {} us)", w.x, w.y, t.hour, t.minute, t.second, drew_us);
+        if a.list.is_some() {
+            rt::println!("clock: a list window: {} bytes of draw lists for the dial and the first frame", QUEUE.sent());
+        }
+    }
+    if a.list.is_some() && a.ticks == 5 {
+        rt::println!("clock: a tick sends {} bytes of draw lists; ticks 2 to 5 took {} to {} us to draw and show", tick_bytes, a.present_us.0, a.present_us.1);
     }
 }
 
@@ -300,12 +396,20 @@ async fn watch(mut asked: rt::exec::Asked) {
         if let Some(w) = a.window.take() {
             w.close();
         }
-        let (g, Some(mut s)) = (a.gui, a.surface) else { return };
         let tb = a.start.map_or(1, |s| s.timebase);
-        match reopen(Display(g.display), &mut s, g.memory, g.me, EVENTS, g.timer, tb / 20, 100).await {
+        let reopened = if a.list.is_some() {
+            // The compositor's layers went with the window: draw the dial
+            // into the new one.
+            reopen_list(tb / 20, 100).await
+        } else {
+            let (g, Some(mut s)) = (a.gui, a.surface) else { return };
+            let r = reopen(Display(g.display), &mut s, g.memory, g.me, EVENTS, g.timer, tb / 20, 100).await;
+            st().surface = Some(s);
+            r
+        };
+        match reopened {
             Ok(w) => {
                 let a = st();
-                a.surface = Some(s);
                 a.window = Some(w);
                 a.day = u64::MAX;
                 a.announced = false;
@@ -321,6 +425,24 @@ async fn watch(mut asked: rt::exec::Asked) {
             }
         }
     }
+}
+
+/// [`reopen`] for a list window: try again while the display answers
+/// `Dead` (a compositor restarting), then draw the dial anew.
+async fn reopen_list(pause: u64, tries: u32) -> Result<Window, Error> {
+    let timer = st().gui.timer;
+    let mut last = Error::Dead;
+    for _ in 0..tries {
+        match open_list().await {
+            Ok(w) => {
+                dial().await?;
+                return Ok(w);
+            }
+            Err(e) => last = e,
+        }
+        sleep(timer, pause).await;
+    }
+    Err(last)
 }
 
 fn event(e: Event) {
@@ -355,6 +477,7 @@ fn clock(_state: usize, d: &'static Delivery) {
     let Some(start) = Started::from(d) else { return };
     let Ok(start) = start.keep() else { return };
     a.start = Some(start);
+    a.want_lists = start.args.words().any(|w| w == "lists");
     if !a.gui.ready() || a.gui.timer == NO_CAP {
         let mut console = start.console;
         let _ = write!(console, "clock: no display here: run it from the terminal window\r\n");

@@ -20,7 +20,7 @@ pub const WIDTH: usize = 1024;
 pub const HEIGHT: usize = 768;
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 8] = ["demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock"];
+const DEMOS: [&str; 10] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist"];
 
 /// Where `demo=clock`'s real-time clock starts (it runs on from there in
 /// real time), so the host knows what the hands should show.
@@ -147,6 +147,15 @@ impl Qmp {
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
     }
 
+    /// Move the pointer to `x, y` and click the left button there.
+    pub fn click(&mut self, x: usize, y: usize) -> Result<(), String> {
+        self.pointer(x, y)?;
+        std::thread::sleep(Duration::from_millis(100));
+        self.button(true)?;
+        std::thread::sleep(Duration::from_millis(50));
+        self.button(false)
+    }
+
     pub fn button(&mut self, down: bool) -> Result<(), String> {
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"btn","data":{{"down":{down},"button":"left"}}}}]}}}}"#)).map(drop)
     }
@@ -176,6 +185,7 @@ impl Qmp {
             match ch {
                 ' ' => self.key("spc")?,
                 '&' => self.shifted("7")?,
+                ':' => self.shifted("semicolon")?,
                 '\n' => self.key("ret")?,
                 c => self.key(&c.to_string())?,
             }
@@ -385,7 +395,10 @@ pub fn read_text(img: &Image, x: usize, y: usize, cols: usize, rows: usize, fg: 
 
 /// `demo=term` (step 4): type `ls`, `run hello` and `exit` into the
 /// terminal window (the first window, surface at 64,64; text from 68,68,
-/// 80 × 24 cells) and read each answer back off the screen.
+/// 80 × 24 cells) and read each answer back off the screen. Before
+/// `exit`, `run term 40 12 &` opens a second terminal from the disk (the
+/// second window, at 112,104, focused): type `exit` into it, close it
+/// with its close box, and click back into the first.
 pub fn term_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
     let mut r = Report::new("term");
     if let Err(e) = term_steps(port, &mut r) {
@@ -400,11 +413,30 @@ fn term_steps(port: u16, r: &mut Report) -> Result<(), String> {
     let mut q = Qmp::connect(port)?;
     let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
     r.check("the shell's prompt shows in the window", text(&img).contains("stage>"));
-    for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0"), ("exit\n", "[shell exited]")] {
+    for (typed, want) in [("ls\n", "file(s)"), ("run hello\n", "exited with code 0")] {
         q.type_text(typed)?;
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
+    // A second terminal, from the disk.
+    let (x2, y2, w2) = (112, 104, 40 * 8 + 8);
+    let second = |i: &Image| read_text(i, x2 + 4, y2 + 4, 40, 12, FG);
+    q.type_text("run term 40 12 &\n")?;
+    let img = q.wait_screen(20, |i| second(i).contains("stage>"))?;
+    r.check("run term 40 12 & opens a second terminal with its own shell", second(&img).contains("stage>"));
+    let _ = std::fs::write(super::root().join("target/term2.ppm"), img.to_ppm());
+    q.click(x2 + 100, y2 + 100)?;
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| second(i).contains("[shell exited]"))?;
+    r.check("typing exit into it ends its shell", second(&img).contains("[shell exited]"));
+    let (cx, cy) = (x2 + w2 - 10, y2 - 10);
+    q.click(cx, cy)?;
+    let img = q.wait_screen(20, |i| text(i).contains("run: term exited with code 0"))?;
+    r.check("its close box ends it, and the first terminal's shell says so", text(&img).contains("run: term exited with code 0"));
+    q.click(64 + 600, 64 + 360)?;
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(20, |i| text(i).contains("[shell exited]"))?;
+    r.check("typing \"exit\" shows \"[shell exited]\" in the window", text(&img).contains("[shell exited]"));
     Ok(())
 }
 
@@ -520,13 +552,16 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.button(false)?;
     let img = q.wait_screen(20, |i| term(i).contains("run: clock exited with code 0"))?;
     r.check("its close box ends it, and the shell says so", term(&img).contains("run: clock exited with code 0"));
-    // Run it again: a second copy gets the same label and a window,
-    // which the compositor opens down and to the right of the last one
-    // (48, 40 further on).
-    q.type_text("run clock &\n")?;
+    // Run it again, drawing through a list window (remote windows): a
+    // second copy gets the same label and a window, which the compositor
+    // opens down and to the right of the last one (48, 40 further on).
+    q.type_text("run clock lists &\n")?;
     let (nx, ny) = (CLOCK_X + 48, CLOCK_Y + 40);
     let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_some())?;
-    r.check("run clock & again opens the clock again", clock_readout_at(&img, nx, ny).is_some());
+    r.check("run clock lists & opens the clock again, in a list window", clock_readout_at(&img, nx, ny).is_some());
+    let rim = |dx: f64, dy: f64| img.at((nx as f64 + DIAL_C + dx).floor() as usize, (ny as f64 + DIAL_C + dy).floor() as usize) == CLOCK_RIM;
+    let d = 97.5 * std::f64::consts::FRAC_1_SQRT_2;
+    r.check("the compositor drew its dial from the draw list, rim and all", rim(d, -d) && rim(-d, d));
     let (cx, cy) = (cx + 48, cy + 40);
     q.pointer(cx, cy)?;
     std::thread::sleep(Duration::from_millis(100));
@@ -535,5 +570,87 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.button(false)?;
     let img = q.wait_screen(20, |i| clock_readout_at(i, nx, ny).is_none())?;
     r.check("and its close box ends it again", clock_readout_at(&img, nx, ny).is_none());
+    Ok(())
+}
+
+/// `demo=rwindow` (remote windows, step 5), on alpha: type `beta:run
+/// clock &` into the terminal. The clock runs on beta and its window
+/// opens here where a local clock's would (the second window), labelled
+/// `beta:clock`: read its readout, check its rim and that a moment later
+/// it moved, then click its close box and read `run: clock exited with
+/// code 0`. Run it again, then `lose_link` (the host kills beta's QEMU):
+/// the window must close. Keeps `target/rwindow.ppm`.
+pub fn rwindow_check(port: u16, lose_link: &mut dyn FnMut()) -> String {
+    let mut r = Report::new("rwindow");
+    if let Err(e) = rwindow_steps(port, &mut r, lose_link) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn rwindow_steps(port: u16, r: &mut Report, lose_link: &mut dyn FnMut()) -> Result<(), String> {
+    const FG: u32 = 0xdcdcdc;
+    const LABEL: u32 = 0xffdc78;
+    let term = |i: &Image| read_text(i, 68, 68, 80, 24, FG);
+    let mut q = Qmp::connect(port)?;
+    q.wait_screen(30, |i| term(i).contains("stage>"))?;
+    q.type_text("beta:run clock &\n")?;
+    let img = q.wait_screen(60, |i| clock_readout(i).is_some())?;
+    let Some(t) = clock_readout(&img) else {
+        r.check("the remote clock's window shows a time", false);
+        return Ok(());
+    };
+    r.check(&format!("beta's clock opens its window here, showing {:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60), true);
+    let label = read_text(&img, CLOCK_X + 4, CLOCK_Y - 18, 10, 1, LABEL);
+    r.check(&format!("its title bar is labelled {:?}, set by this instance", label.trim()), label.trim() == "beta:clock");
+    r.check("the compositor drew its dial from beta's draw lists, rim and all", on_dial(&img, 45.0, 97.5) == CLOCK_RIM && on_dial(&img, 225.0, 97.5) == CLOCK_RIM);
+    let dark = |c: u32| c == CLOCK_HAND || c == CLOCK_SECOND;
+    let (h, m, s) = (t / 3600, t / 60 % 60, t % 60);
+    let minute = m as f64 * 6.0 + (s / 5) as f64 * 0.5;
+    let hour = (h % 12) as f64 * 30.0 + m as f64 * 0.5;
+    r.check("and its hands", dark(on_dial(&img, minute, 50.0)) && dark(on_dial(&img, hour, 30.0)));
+    let later = q.wait_screen(10, |i| clock_readout(i).is_some_and(|u| u != t))?;
+    let _ = std::fs::write(super::root().join("target/rwindow.ppm"), later.to_ppm());
+    r.check("a moment later it shows a later time (beta keeps drawing over the link)", clock_readout(&later).is_some_and(|u| u != t));
+    // Five ticks, for beta's count of bytes a tick.
+    std::thread::sleep(Duration::from_secs(5));
+    let (cx, cy) = (CLOCK_X + 220 + 2 - 2 - 17 + 7, CLOCK_Y - 20 - 2 + 2 + 3 + 7);
+    q.pointer(cx, cy)?;
+    std::thread::sleep(Duration::from_millis(100));
+    q.button(true)?;
+    std::thread::sleep(Duration::from_millis(50));
+    q.button(false)?;
+    let img = q.wait_screen(30, |i| term(i).contains("run: clock exited with code 0"))?;
+    r.check("its close box reaches the clock on beta, which exits; the shell here says so", term(&img).contains("run: clock exited with code 0"));
+    // Beta's terminal, with a shell on beta, in the third window.
+    let (tx, ty, tw) = (CLOCK_X + 48, CLOCK_Y + 40, 40 * 8 + 8);
+    let remote = |i: &Image| read_text(i, tx + 4, ty + 4, 40, 12, FG);
+    q.type_text("beta:run term 40 12 &\n")?;
+    let img = q.wait_screen(60, |i| remote(i).contains("stage>"))?;
+    r.check("beta:run term 40 12 & opens beta's terminal here, and beta's shell greets it", remote(&img).contains("stage>"));
+    let label = read_text(&img, tx + 4, ty - 18, 9, 1, LABEL);
+    r.check(&format!("its title bar is labelled {:?}", label.trim()), label.trim() == "beta:term");
+    q.click(tx + 100, ty + 100)?;
+    q.type_text("ls\n")?;
+    let img = q.wait_screen(30, |i| remote(i).contains("file(s)"))?;
+    r.check("typing ls into it lists beta's disk, drawn from beta's draw lists", remote(&img).contains("file(s)"));
+    let _ = std::fs::write(super::root().join("target/rwindow-term.ppm"), img.to_ppm());
+    q.type_text("exit\n")?;
+    let img = q.wait_screen(30, |i| remote(i).contains("[shell exited]"))?;
+    r.check("exit ends beta's shell", remote(&img).contains("[shell exited]"));
+    q.click(tx + tw - 10, ty - 10)?;
+    let img = q.wait_screen(30, |i| term(i).contains("run: term exited with code 0"))?;
+    r.check("its close box ends the terminal on beta; the shell here says so", term(&img).contains("run: term exited with code 0"));
+    q.click(64 + 600, 64 + 360)?;
+    q.type_text("beta:run clock &\n")?;
+    let (nx, ny) = (CLOCK_X + 96, CLOCK_Y + 80);
+    let img = q.wait_screen(60, |i| clock_readout_at(i, nx, ny).is_some())?;
+    r.check("beta:run clock & opens it again", clock_readout_at(&img, nx, ny).is_some());
+    // Alpha's root polls the compositor's window count every 100 ms (on a
+    // slow host, less often): give it time to see this window open.
+    std::thread::sleep(Duration::from_secs(2));
+    lose_link();
+    let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_none())?;
+    r.check("killing beta (the link is lost) closes the window", clock_readout_at(&img, nx, ny).is_none());
     Ok(())
 }

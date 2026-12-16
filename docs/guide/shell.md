@@ -65,6 +65,7 @@ Each instance runs one program at a time for each linked instance.
 | `spew` | writes 1 MiB to its terminal (for throughput) |
 | `burn [SECONDS]` | uses the CPU, a dot every 5 ms round, for SECONDS or until stopped (for budgets) |
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
+| `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. The close box types `exit`, and once the shell has exited it closes the window |
 
 `ls` shows everything else on the disk: the web server's `www/` files,
 `authorized_keys`, and whatever you have written.

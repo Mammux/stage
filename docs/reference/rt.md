@@ -175,6 +175,19 @@ all three requests, `#add(500, 1)` is rejected, and five requests sent at
 once to a slow server (it keeps each continuation and answers later) reach
 it one at a time and are answered in order.
 
+## Drawing and windows (`rt::gfx`, `rt::display`)
+
+How the GUI works is in [subsystems/gui.md](../subsystems/gui.md).
+
+| Item | What it does |
+|---|---|
+| `gfx::Canvas` | draws on 32-bit pixels: `fill`, `shade`, `frame`, `line`, `text`, `disc`, `capsule`, `blit`, `view`; each returns its damage |
+| `gfx::Draw` | the trait over `Canvas` and `display::Pen`: drawing code written against it draws pixels or records a draw list |
+| `gfx::render`, `gfx::cmd_damage` | replay one draw-list command onto a canvas; the damage it makes, from its fields alone |
+| `display::Surface`, `Display::window` | a surface (buffer of frames) and a window showing it; `Window::present(frame, damage)` |
+| `Display::list_window(w, h, layers, events, queue)` | a list window: the compositor keeps its layers; works through a bridge proxy |
+| `ListWindow::pen(k)`, `flush`, `present` | a `Pen` for layer `k` records commands into the `Queue` (a static, 8 KiB); `flush` sends them as `#draw` asks; `present` flushes and shows a layer |
+
 ## Links to other instances (`rt::bridge`)
 
 A bridge (`user/bridge`, see [subsystems/link.md](../subsystems/link.md))

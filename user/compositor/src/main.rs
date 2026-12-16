@@ -35,19 +35,31 @@
 //! are dropped and counted and its pointer motion is folded into one
 //! event that goes out with the next credit.
 //!
+//! List windows (remote windows design): `#listwindow` opens a window
+//! whose layers the compositor allocates and keeps (at most 1,024 pages
+//! each, and [`LISTS_PER_LABEL`] per label). The app sends `#draw`s,
+//! payloads of draw-list commands, which the core replays with `rt::gfx`
+//! onto the layers a band of rows at a time (`#render` to itself, about
+//! [`RENDER_BUDGET`] pixels per handler run), answering each `#draw` once
+//! it is drawn; `#present` then shows a layer as it shows a frame. No
+//! buffer capability crosses, so list windows work through bridge
+//! proxies, from another instance.
+//!
 //! Set-up by the root actor: `#start` with caps [GPU driver, spawn
 //! actor], `#grant` with caps [own domain (SPAWN, GRANT), own actor
-//! (SEND)], then `#init` with a continuation; then `#input(k)` with caps
+//! (SEND)], `#memory` with caps [memory actor, own domain (MAP)] for list
+//! windows' layers, then `#init` with a continuation; then `#input(k)` with caps
 //! [input driver `k`] for each input driver, whose events come through a
 //! capability badged `INPUT | k`.
 #![no_std]
 #![no_main]
 
-use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::display::theme::*;
 use rt::display::{Event, Request, Response, ALT, BORDER, CTRL, EVENT_CREDIT, SHIFT, TITLE_H, TITLE_MAX};
 use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
-use rt::domain::Spawn;
+use rt::domain::{Memory, Spawn};
+use rt::protocols::drawlist::{self, Cmd, LAYERS_MAX};
 use rt::exec::Executor;
 use rt::gfx::{Canvas, Rect, CHAR_W};
 use rt::gpu::Gpu;
@@ -67,6 +79,27 @@ pub const INPUT: u64 = 1 << 63 | 0x100;
 const INPUTS: usize = 2;
 /// Events from a driver before the core returns credit.
 const ACK_EVERY: u64 = 16;
+/// List windows a label may have open (each up to 4 MiB of layers).
+pub const LISTS_PER_LABEL: usize = 2;
+/// Pages of one list window's layers at most.
+const LIST_PAGES: u64 = 1024;
+/// Pixels drawn from draw lists per handler run.
+pub const RENDER_BUDGET: i64 = 24 * 1024;
+
+/// The `#draw` payload each window has waiting or being drawn.
+static mut DRAWS: [[u8; PAYLOAD_MAX]; MAX_WINDOWS] = [[0; PAYLOAD_MAX]; MAX_WINDOWS];
+
+/// A `#draw` being drawn: the window, the next command's offset, the
+/// target it draws on, and the first row not yet drawn of a command
+/// drawn in bands.
+#[derive(Clone, Copy)]
+struct Job {
+    win: usize,
+    pos: usize,
+    layer: u8,
+    view: Rect,
+    row: Option<i32>,
+}
 
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,6 +113,9 @@ enum State {
 struct Win {
     state: State,
     label: usize,
+    /// A list window: `surface` is the compositor's own buffer of
+    /// `frames` layers.
+    list: bool,
     surface: CapSlot,
     addr: u64,
     width: i32,
@@ -107,6 +143,10 @@ struct Win {
     /// The continuation of the app's `#watch`, dropped when the window
     /// closes for any reason, so the app hears `#broken`.
     watch: CapSlot,
+    /// The continuation of the `#draw` waiting or being drawn, and its
+    /// length (in `DRAWS`).
+    draw: CapSlot,
+    draw_len: usize,
 }
 
 const NO_WIN: Win = Win {
@@ -131,6 +171,9 @@ const NO_WIN: Win = Win {
     title: [0; TITLE_MAX],
     title_len: 0,
     watch: NO_CAP,
+    draw: NO_CAP,
+    draw_len: 0,
+    list: false,
 };
 
 struct Comp {
@@ -178,6 +221,14 @@ struct Comp {
     /// pressed in it is held.
     drag: Option<(usize, i32, i32)>,
     grab: Option<usize>,
+    /// The memory actor and our domain (MAP), for list windows' layers.
+    memory: CapSlot,
+    mapdom: CapSlot,
+    /// The draw list being drawn, the window drawn last, and whether a
+    /// `#render` is on its way.
+    job: Option<Job>,
+    last_job: usize,
+    rendering: bool,
 }
 
 static mut C: Comp = Comp {
@@ -209,15 +260,20 @@ static mut C: Comp = Comp {
     modifiers: 0,
     drag: None,
     grab: None,
+    memory: NO_CAP,
+    mapdom: NO_CAP,
+    job: None,
+    last_job: 0,
+    rendering: false,
 };
 
-static mut EXEC: Executor<8, 48> = Executor::new();
+static mut EXEC: Executor<8, 96> = Executor::new();
 
 fn c() -> &'static mut Comp {
     unsafe { &mut *core::ptr::addr_of_mut!(C) }
 }
 
-fn exec() -> &'static mut Executor<8, 48> {
+fn exec() -> &'static mut Executor<8, 96> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -404,13 +460,16 @@ impl Comp {
         if w.state != State::Live {
             return;
         }
-        for k in [w.surface, w.events, w.present, w.watch] {
+        for k in [w.surface, w.events, w.present, w.watch, w.draw] {
             if k != NO_CAP {
                 let _ = rt::drop_cap(k);
             }
         }
         self.wins[i] = NO_WIN;
         self.gens[i] = self.gens[i].wrapping_add(1);
+        if self.job.is_some_and(|j| j.win == i) {
+            self.job = None;
+        }
         if self.drag.is_some_and(|d| d.0 == i) {
             self.drag = None;
         }
@@ -431,6 +490,85 @@ impl Comp {
 }
 
 impl Comp {
+    /// Have the core draw from draw lists, once.
+    fn render_kick(&mut self) {
+        if !self.rendering {
+            self.rendering = true;
+            let _ = rt::send(self.core, NO_CAP, &Message::new(tag!("render")));
+        }
+    }
+
+    /// End the job on window `i`'s `#draw`, answering it with `r`.
+    fn draw_done(&mut self, i: usize, r: Result<(), Error>) {
+        let k = core::mem::replace(&mut self.wins[i].draw, NO_CAP);
+        match r {
+            Ok(()) => {
+                let _ = rt::respond(k, Response::Ok);
+            }
+            Err(e) => error(k, e),
+        }
+        self.job = None;
+    }
+
+    /// Draw from the waiting draw lists, about `RENDER_BUDGET` pixels,
+    /// windows in turn; then continue with another `#render`.
+    fn render(&mut self) {
+        self.rendering = false;
+        let mut budget = RENDER_BUDGET;
+        while budget > 0 {
+            if self.job.is_none() {
+                let next = (1..=MAX_WINDOWS).map(|k| (self.last_job + k) % MAX_WINDOWS).find(|&i| self.wins[i].state == State::Live && self.wins[i].draw != NO_CAP);
+                let Some(i) = next else { return };
+                self.last_job = i;
+                let w = &self.wins[i];
+                self.job = Some(Job { win: i, pos: 0, layer: 0, view: Rect::new(0, 0, w.width, w.height), row: None });
+            }
+            let Some(mut j) = self.job else { return };
+            let w = self.wins[j.win];
+            // SAFETY: only the core's handlers touch `DRAWS`, one at a time.
+            let buf = unsafe { &(&*core::ptr::addr_of!(DRAWS))[j.win][..w.draw_len] };
+            if j.pos >= buf.len() {
+                self.draw_done(j.win, Ok(()));
+                continue;
+            }
+            let Ok((cmd, n)) = drawlist::decode(&buf[j.pos..]) else {
+                self.draw_done(j.win, Err(Error::BadAddr));
+                continue;
+            };
+            if let Cmd::Target { layer, x, y, w: vw, h } = cmd {
+                if layer as u32 >= w.frames {
+                    self.draw_done(j.win, Err(Error::BadAddr));
+                    continue;
+                }
+                (j.layer, j.view, j.pos) = (layer, Rect::new(x, y, vw, h), j.pos + n);
+                self.job = Some(j);
+                continue;
+            }
+            let view = w.canvas(j.layer as u32).view(j.view);
+            let area = view.bounds();
+            let d = rt::gfx::cmd_damage(area, Rect::new(0, 0, w.width, w.height), &cmd);
+            if d.is_empty() {
+                j.pos += n;
+                self.job = Some(j);
+                continue;
+            }
+            // A band of the command's rows: drawn on a view of those rows,
+            // moved up to meet it (the shapes do not change with that).
+            let from = j.row.unwrap_or(d.y);
+            let rows = ((budget / d.w.max(1) as i64).max(1) as i32).min(d.bottom() - from);
+            let mut band = view.view(Rect::new(0, from, area.w, rows));
+            rt::gfx::render(&mut band, &cmd.offset(0, -from), |k| ((k as u32) < w.frames).then(|| w.canvas(k as u32)));
+            budget -= rows as i64 * d.w as i64;
+            if from + rows >= d.bottom() {
+                (j.pos, j.row) = (j.pos + n, None);
+            } else {
+                j.row = Some(from + rows);
+            }
+            self.job = Some(j);
+        }
+        self.render_kick();
+    }
+
     /// Send an event to window `i`'s app, if it has credit.
     fn event(&mut self, i: usize, e: Event) -> bool {
         let w = &mut self.wins[i];
@@ -581,32 +719,8 @@ fn open(d: &Delivery, width: u64, height: u64, stride: u64, frames: u64) {
         ..NO_WIN
     };
     let task = async move {
-        let c = crate::c();
-        let opened = async {
-            let state = i as u64 | (c.gens[i] as u64) << 8;
-            let actor = Spawn(c.spawn).actor(c.domain, window_main as *const () as u64, state).await?;
-            let cap = rt::mint(actor, WINDOW | i as u64, rights::SEND);
-            let _ = rt::drop_cap(actor);
-            cap
-        };
-        match opened.await {
-            Ok(cap) => {
-                let c = crate::c();
-                c.wins[i].state = State::Live;
-                c.z[c.nz] = i;
-                c.nz += 1;
-                let _ = rt::respond(k, Response::Window { id: i as u64, x: x as u64, y: y as u64, window: cap });
-                c.raise(i);
-            }
-            Err(e) => {
-                let c = crate::c();
-                for s in [c.wins[i].surface, c.wins[i].events] {
-                    let _ = rt::drop_cap(s);
-                }
-                c.wins[i] = NO_WIN;
-                error(k, e);
-            }
-        }
+        let r = spawn_window(i).await;
+        opened_or_not(i, k, x, y, r);
     };
     if exec().spawn(task).is_err() {
         error(k, Error::Full);
@@ -614,6 +728,98 @@ fn open(d: &Delivery, width: u64, height: u64, stride: u64, frames: u64) {
             let _ = rt::drop_cap(s);
         }
         c.wins[i] = NO_WIN;
+    }
+}
+
+/// `#listwindow` to the display actor: allocate the layers, then open
+/// the window as `open` does.
+fn open_list(d: &Delivery, width: u64, height: u64, layers: u64) {
+    let c = c();
+    let reply = d.reply;
+    if c.revoked & 1 << (d.badge & 0x1f) != 0 {
+        return error(reply, Error::Dead);
+    }
+    let s = c.screen();
+    let pages = (width * 4).saturating_mul(height).saturating_mul(layers).div_ceil(4096);
+    let fits = (1..=s.w as u64).contains(&width) && (1..=s.h as u64).contains(&height) && (1..=LAYERS_MAX).contains(&layers) && pages <= LIST_PAGES;
+    if !fits {
+        return error(reply, Error::BadAddr);
+    }
+    if c.memory == NO_CAP {
+        return error(reply, Error::BadCap);
+    }
+    let label = (d.badge & 0xff) as usize;
+    let label = if label < MAX_LABELS { label } else { 0 };
+    if c.wins.iter().filter(|w| w.state != State::Free && w.list && w.label == label).count() >= LISTS_PER_LABEL {
+        return error(reply, Error::Full);
+    }
+    let Some(i) = c.wins.iter().position(|w| w.state == State::Free) else { return error(reply, Error::Full) };
+    let Ok(k) = rt::keep(reply) else { return };
+    let events = if d.caps[0] == NO_CAP { NO_CAP } else { rt::keep(d.caps[0]).unwrap_or(NO_CAP) };
+    let (x, y) = c.place(width as i32, height as i32);
+    c.wins[i] = Win {
+        state: State::Opening,
+        label,
+        list: true,
+        width: width as i32,
+        height: height as i32,
+        stride: width as u32 * 4,
+        frames: layers as u32,
+        events,
+        x,
+        y,
+        credit: EVENT_CREDIT,
+        ..NO_WIN
+    };
+    let task = async move {
+        let c = crate::c();
+        let opened = async {
+            let (buf, addr) = Memory(c.memory).alloc_buf(c.mapdom, pages).await?;
+            let c = crate::c();
+            (c.wins[i].surface, c.wins[i].addr) = (buf, addr);
+            spawn_window(i).await
+        };
+        opened_or_not(i, k, x, y, opened.await);
+    };
+    if exec().spawn(task).is_err() {
+        error(k, Error::Full);
+        if events != NO_CAP {
+            let _ = rt::drop_cap(events);
+        }
+        c.wins[i] = NO_WIN;
+    }
+}
+
+/// The window actor of slot `i`, and the app's SEND capability to it.
+async fn spawn_window(i: usize) -> Result<CapSlot, Error> {
+    let c = crate::c();
+    let state = i as u64 | (c.gens[i] as u64) << 8;
+    let actor = Spawn(c.spawn).actor(c.domain, window_main as *const () as u64, state).await?;
+    let cap = rt::mint(actor, WINDOW | i as u64, rights::SEND);
+    let _ = rt::drop_cap(actor);
+    cap
+}
+
+/// Finish opening window `i`: answer `k` with the window, or undo.
+fn opened_or_not(i: usize, k: CapSlot, x: i32, y: i32, r: Result<CapSlot, Error>) {
+    let c = crate::c();
+    match r {
+        Ok(cap) => {
+            c.wins[i].state = State::Live;
+            c.z[c.nz] = i;
+            c.nz += 1;
+            let _ = rt::respond(k, Response::Window { id: i as u64, x: x as u64, y: y as u64, window: cap });
+            c.raise(i);
+        }
+        Err(e) => {
+            for s in [c.wins[i].surface, c.wins[i].events] {
+                if s != NO_CAP {
+                    let _ = rt::drop_cap(s);
+                }
+            }
+            c.wins[i] = NO_WIN;
+            error(k, e);
+        }
     }
 }
 
@@ -631,6 +837,11 @@ fn core(_state: usize, d: &'static Delivery) {
         t if t == tag!("grant") && d.badge == 0 => {
             c.domain = rt::keep(d.caps[0]).expect("domain cap");
             c.core = rt::keep(d.caps[1]).expect("own cap");
+            return;
+        }
+        t if t == tag!("memory") && d.badge == 0 => {
+            c.memory = rt::keep(d.caps[0]).expect("memory cap");
+            c.mapdom = rt::keep(d.caps[1]).expect("domain cap");
             return;
         }
         t if t == tag!("init") && d.badge == 0 && d.is_request() => {
@@ -698,6 +909,7 @@ fn core(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("compose") => return c.start(),
         t if t == tag!("band") && c.composing => return c.next_band(),
+        t if t == tag!("render") => return c.render(),
         _ => {}
     }
     if d.badge & !0xff == INPUT && ((d.badge & 0xff) as usize) < INPUTS {
@@ -713,6 +925,7 @@ fn core(_state: usize, d: &'static Delivery) {
     match rt::display::decode_request(d, payload) {
         Ok(Some(r)) => match r.request {
             Request::Window { width, height, stride, frames, .. } if d.badge & 1 << 63 != 0 => open(d, width, height, stride, frames),
+            Request::ListWindow { width, height, layers, .. } if d.badge & 1 << 63 != 0 => open_list(d, width, height, layers),
             _ => error(r.reply, Error::BadCap),
         },
         Ok(None) => {}
@@ -795,7 +1008,22 @@ fn window(i: usize, mine: bool, d: &'static Delivery) {
                 c.wins[i].watch = k;
             }
         }
-        Request::Window { .. } => error(r.reply, Error::BadCap),
+        Request::Draw { cmds } => {
+            if !w.list {
+                return error(r.reply, Error::BadCap);
+            }
+            if w.draw != NO_CAP {
+                return error(r.reply, Error::Full);
+            }
+            let Ok(k) = rt::keep(r.reply) else { return };
+            let n = cmds.len().min(PAYLOAD_MAX);
+            // SAFETY: only the compositor's handlers touch `DRAWS`, one at
+            // a time (the domain runs on one hart).
+            unsafe { (&mut *core::ptr::addr_of_mut!(DRAWS))[i][..n].copy_from_slice(&cmds[..n]) };
+            (c.wins[i].draw, c.wins[i].draw_len) = (k, n);
+            c.render_kick();
+        }
+        Request::Window { .. } | Request::ListWindow { .. } => error(r.reply, Error::BadCap),
     }
 }
 

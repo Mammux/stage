@@ -211,3 +211,277 @@ pub async fn reopen(display: Display, s: &mut Surface, memory: CapSlot, me: CapS
     }
     Err(last)
 }
+
+// ---- List windows (remote windows design) ----
+
+use core::cell::{Cell, UnsafeCell};
+
+use crate::gfx::{blit_rects, cmd_damage, Cmd, Draw};
+pub use protocols::drawlist::{LAYERS_MAX, TEXT_MAX};
+
+/// Bytes a [`Queue`] holds: four `#draw` messages.
+pub const QUEUE: usize = 8192;
+const CHUNKS: usize = QUEUE / abi::PAYLOAD_MAX;
+
+/// Draw-list commands recorded and not yet sent, in `#draw`-sized
+/// chunks. An app keeps one in a static per list window (it is too big
+/// for an executor slot) and hands [`Display::list_window`] a reference.
+pub struct Queue {
+    buf: UnsafeCell<[u8; QUEUE]>,
+    len: Cell<usize>,
+    /// Where each closed chunk ends.
+    ends: [Cell<u16>; CHUNKS],
+    chunks: Cell<usize>,
+    /// The target the open chunk draws on (layer, view), once it set one.
+    target: Cell<Option<(u8, Rect)>>,
+    overflow: Cell<bool>,
+    /// Bytes sent in `#draw`s so far.
+    sent: Cell<u64>,
+}
+
+// SAFETY: an actor's handlers run one at a time.
+unsafe impl Sync for Queue {}
+
+impl Queue {
+    pub const fn new() -> Queue {
+        Queue {
+            buf: UnsafeCell::new([0; QUEUE]),
+            len: Cell::new(0),
+            ends: [const { Cell::new(0) }; CHUNKS],
+            chunks: Cell::new(0),
+            target: Cell::new(None),
+            overflow: Cell::new(false),
+            sent: Cell::new(0),
+        }
+    }
+
+    /// Bytes of commands sent so far.
+    pub fn sent(&self) -> u64 {
+        self.sent.get()
+    }
+
+    /// Bytes waiting to be sent.
+    pub fn pending(&self) -> usize {
+        self.len.get()
+    }
+
+    fn start(&self) -> usize {
+        match self.chunks.get() {
+            0 => 0,
+            n => self.ends[n - 1].get() as usize,
+        }
+    }
+
+    fn put(&self, cmd: &Cmd) -> bool {
+        let n = cmd.len();
+        let len = self.len.get();
+        // SAFETY: no other reference to the buffer is live.
+        let buf = unsafe { &mut *self.buf.get() };
+        if len + n > QUEUE || cmd.encode(&mut buf[len..]).is_none() {
+            return false;
+        }
+        self.len.set(len + n);
+        true
+    }
+
+    /// Append `cmd`, drawn on `layer` through `view`: a `Target` first if
+    /// the open chunk draws elsewhere, and a new chunk if it is full.
+    fn record(&self, layer: u8, view: Rect, cmd: &Cmd) {
+        if self.overflow.get() {
+            return;
+        }
+        let target = Cmd::Target { layer, x: view.x, y: view.y, w: view.w, h: view.h };
+        let need = |t: Option<(u8, Rect)>| cmd.len() + if t == Some((layer, view)) { 0 } else { target.len() };
+        if self.len.get() - self.start() + need(self.target.get()) > abi::PAYLOAD_MAX {
+            let k = self.chunks.get();
+            if k + 1 >= CHUNKS {
+                self.overflow.set(true);
+                return;
+            }
+            self.ends[k].set(self.len.get() as u16);
+            self.chunks.set(k + 1);
+            self.target.set(None);
+        }
+        if self.target.get() != Some((layer, view)) {
+            if !self.put(&target) {
+                self.overflow.set(true);
+                return;
+            }
+            self.target.set(Some((layer, view)));
+        }
+        if !self.put(cmd) {
+            self.overflow.set(true);
+        }
+    }
+
+    fn clear(&self) {
+        self.len.set(0);
+        self.chunks.set(0);
+        self.target.set(None);
+        self.overflow.set(false);
+    }
+
+    /// Send what is recorded to `window` as `#draw` asks, one after the
+    /// other; each is answered once the compositor has drawn it. `Full` if
+    /// more was drawn than the queue holds since the last flush (what did
+    /// not fit is lost: flush more often).
+    pub async fn flush(&self, window: CapSlot) -> Result<(), Error> {
+        let overflow = self.overflow.get();
+        let (len, chunks) = (self.len.get(), self.chunks.get());
+        let mut from = 0;
+        for k in 0..=chunks {
+            let to = if k < chunks { self.ends[k].get() as usize } else { len };
+            if to > from {
+                // SAFETY: the bytes stay put until `clear` below; the
+                // kernel copies them at the send.
+                let cmds = unsafe { &(&*self.buf.get())[from..to] };
+                let w = Request::Draw { cmds }.encode();
+                let r = ask_buf(window, &w.message, w.payload);
+                match r {
+                    Ok(a) => {
+                        if let Err(e) = answer(&a.await) {
+                            self.clear();
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        self.clear();
+                        return Err(e);
+                    }
+                }
+                self.sent.set(self.sent.get() + (to - from) as u64);
+            }
+            from = to;
+        }
+        self.clear();
+        if overflow {
+            Err(Error::Full)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Default for Queue {
+    fn default() -> Queue {
+        Queue::new()
+    }
+}
+
+/// A list window: a window whose pixels the compositor draws from the
+/// commands its [`Pen`]s record.
+#[derive(Clone, Copy)]
+pub struct ListWindow {
+    pub window: Window,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub queue: &'static Queue,
+}
+
+impl Display {
+    /// Open a list window of `layers` layers (at most [`LAYERS_MAX`]) of
+    /// `width` × `height` pixels, recording into `queue` (which starts
+    /// empty), with events going to `events` (as for [`Display::window`]).
+    pub async fn list_window(self, width: u32, height: u32, layers: u32, events: CapSlot, queue: &'static Queue) -> Result<ListWindow, Error> {
+        queue.clear();
+        let m = Request::ListWindow { width: width as u64, height: height as u64, layers: layers as u64, events }.encode().message;
+        let r = ask(self.0, &m)?.await;
+        match answer(&r)? {
+            Response::Window { id, x, y, window } => {
+                let window = Window { cap: crate::keep(window)?, id, x: x as i32, y: y as i32 };
+                Ok(ListWindow { window, width, height, layers, queue })
+            }
+            _ => Err(Error::BadCap),
+        }
+    }
+}
+
+impl ListWindow {
+    /// The pen of layer `k`.
+    pub fn pen(&self, k: u32) -> Pen {
+        Pen { queue: self.queue, layer: k.min(self.layers - 1) as u8, view: Rect::new(0, 0, self.width as i32, self.height as i32), layer_size: Rect::new(0, 0, self.width as i32, self.height as i32) }
+    }
+
+    /// Send what the pens recorded; see [`Queue::flush`].
+    pub async fn flush(&self) -> Result<(), Error> {
+        self.queue.flush(self.window.cap).await
+    }
+
+    /// Send what the pens recorded, then show layer `layer`, of which
+    /// `damage` changed; returns once it is on screen.
+    pub async fn present(&self, layer: u32, damage: Rect) -> Result<(), Error> {
+        self.flush().await?;
+        self.window.present(layer, damage).await
+    }
+}
+
+/// Draws on one layer of a [`ListWindow`] by recording commands
+/// (implements [`Draw`]); [`Draw::view`] gives a pen for part of it.
+#[derive(Clone, Copy)]
+pub struct Pen {
+    queue: &'static Queue,
+    layer: u8,
+    /// The view, in layer coordinates.
+    view: Rect,
+    layer_size: Rect,
+}
+
+impl Pen {
+    fn area(&self) -> Rect {
+        Rect::new(0, 0, self.view.w, self.view.h)
+    }
+
+    fn draw(&mut self, cmd: Cmd) -> Rect {
+        let d = cmd_damage(self.area(), self.layer_size, &cmd);
+        if !d.is_empty() {
+            self.queue.record(self.layer, self.view, &cmd);
+        }
+        d
+    }
+}
+
+impl Draw for Pen {
+    fn bounds(&self) -> Rect {
+        self.area()
+    }
+    fn fill(&mut self, r: Rect, c: u32) -> Rect {
+        self.draw(Cmd::Fill { x: r.x, y: r.y, w: r.w, h: r.h, colour: c })
+    }
+    fn shade(&mut self, r: Rect, c: u32, alpha: u32) -> Rect {
+        self.draw(Cmd::Shade { x: r.x, y: r.y, w: r.w, h: r.h, colour: c, alpha: alpha.min(255) as u8 })
+    }
+    fn frame(&mut self, r: Rect, t: i32, c: u32) -> Rect {
+        self.draw(Cmd::Frame { x: r.x, y: r.y, w: r.w, h: r.h, t, colour: c })
+    }
+    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> Rect {
+        self.draw(Cmd::Line { x0, y0, x1, y1, colour: c })
+    }
+    fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect {
+        let mut d = Rect::EMPTY;
+        for (k, part) in s.chunks(TEXT_MAX).enumerate() {
+            let px = x + (k * TEXT_MAX) as i32 * crate::gfx::CHAR_W;
+            d = d.union(&self.draw(Cmd::Text { x: px, y, fg, bg, text: part }));
+        }
+        d
+    }
+    fn disc(&mut self, cx: i32, cy: i32, r: i32, c: u32) -> Rect {
+        self.draw(Cmd::Disc { cx, cy, r, colour: c })
+    }
+    fn capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: u32) -> Rect {
+        self.draw(Cmd::Capsule { x0, y0, x1, y1, width, colour: c })
+    }
+    fn blit(&mut self, src: &Pen, from: Rect, x: i32, y: i32) -> Rect {
+        // As `Canvas::blit`: clip the source to its view first, then name
+        // it in the source layer's coordinates.
+        let Some((to, sx, sy)) = blit_rects(src.area(), self.area(), from, x, y) else { return Rect::EMPTY };
+        let cmd = Cmd::Blit { src: src.layer, x: sx + src.view.x, y: sy + src.view.y, w: to.w, h: to.h, to_x: to.x, to_y: to.y };
+        self.queue.record(self.layer, self.view, &cmd);
+        to
+    }
+    fn view(&self, r: Rect) -> Pen {
+        let r = r.intersect(&self.area());
+        let view = if r.is_empty() { Rect::new(self.view.x, self.view.y, 0, 0) } else { r.offset(self.view.x, self.view.y) };
+        Pen { view, ..*self }
+    }
+}

@@ -453,6 +453,82 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     (ok, format!("{a_text}\n----- beta -----\n{peer_text}\n----- gamma -----\n{gamma_text}\n----- the impostor -----\n{impostor_text}\n{report}"))
 }
 
+/// `demo=rwindow` (remote windows): beta listens for links with a plain
+/// shell; alpha boots with a display, links to beta and runs the GUI
+/// test, whose host side (`gui::rwindow_check`) types `beta:run clock &`
+/// into alpha's terminal, checks the window, and kills beta to lose the
+/// link.
+fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
+    use std::io::Read;
+    use std::sync::{Arc, Mutex};
+
+    let link_port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(4433);
+    let spawn = |mut cmd: Command| {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run qemu");
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        for r in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
+            let (out, mut r) = (out.clone(), r);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+        (child, out)
+    };
+    let has = |out: &Arc<Mutex<Vec<u8>>>, what: &str| String::from_utf8_lossy(&out.lock().unwrap()).contains(what);
+    let wait = |out: &Arc<Mutex<Vec<u8>>>, what: &str, limit: Duration| {
+        let start = Instant::now();
+        while !has(out, what) && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        has(out, what)
+    };
+    let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
+    let beta_boot = boot.replace("demo=rwindow", "demo=shell");
+    let (mut beta, beta_out) = spawn(qemu_with(k, smp, &format!("{beta_boot} name=beta link=listen"), free_port(), None, None, &fwd));
+    let mut ok = wait(&beta_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let port = free_port();
+    let (mut alpha, alpha_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), port, None, None));
+    ok &= wait(&alpha_out, "rwindow: ready", Duration::from_secs(60));
+    ok &= wait(&alpha_out, "link: up with beta", Duration::from_secs(30));
+    let beta_pid = beta.id();
+    let mut report = if ok {
+        gui::rwindow_check(port, &mut || {
+            let _ = Command::new("kill").args(["-KILL", &beta_pid.to_string()]).status();
+        })
+    } else {
+        "host: rwindow: alpha linked to beta and showed its terminal FAILED\n".to_string()
+    };
+    let _ = beta.kill();
+    let _ = beta.wait();
+    // Alpha's root ends its boot itself once its checks are done.
+    let start = Instant::now();
+    ok = loop {
+        if let Some(st) = alpha.try_wait().unwrap() {
+            break ok && st.success();
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            let _ = alpha.kill();
+            let _ = alpha.wait();
+            alpha_out.lock().unwrap().extend_from_slice(b"\n<timed out>");
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let text = |o: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&o.lock().unwrap()).into_owned();
+    let (a_text, b_text) = (text(&alpha_out), text(&beta_out));
+    for l in b_text.lines().filter(|l| l.contains("clock: a ") || l.contains("term: a list window")) {
+        report.push_str(&format!("host: rwindow: beta says {}\n", l.split("] ").last().unwrap_or(l).trim()));
+    }
+    (ok, format!("{a_text}\n----- beta -----\n{b_text}\n{report}"))
+}
+
 /// What the listening instance's shell (`beta`) types in `demo=link`:
 /// alpha's disk, through `alpha:` names. Root publishes the read-only
 /// `fs`, so the write is refused.
@@ -1351,9 +1427,12 @@ const TESTS: &[Test] = &[
     Test { args: "demo=input", secs: 120, input: just_exit, expect: "winapp: typed hi|winapp: click at 100,100", ready: "stage> ", check: None, net: Some(("", "input: ready", gui::input_check)) },
     Test { args: "demo=winrevoke", secs: 120, input: enter, expect: "winrevoke: all|winapp: no window any more", ready: "stage> ", check: None, net: None },
     Test { args: "demo=winrestart", secs: 120, input: enter, expect: "winrestart: all|compositor is back|winapp: window reopened", ready: "stage> ", check: None, net: None },
+    // Remote windows: beta's clock in alpha's window (see rwindow_test).
+    Test { args: "demo=rwindow", secs: 240, input: no_input, expect: "rwindow: all|clock: a list window|clock: a tick sends|root: run clock for alpha|term: a list window|root: run term for alpha", ready: "", check: None, net: None },
+    Test { args: "demo=drawlist", secs: 120, input: enter, expect: "drawlist: all|drawlist: the list window shows the surface's pixels", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
-    Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
+    Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
@@ -1433,6 +1512,8 @@ fn main() {
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
                     let (ok, out) = if args.contains("disk=keep") {
                         storage_test(&k, smp, &boot, t)
+                    } else if args.starts_with("demo=rwindow") {
+                        rwindow_test(&k, smp, &boot)
                     } else if args.starts_with("demo=link") {
                         link_test(&k, smp, &boot, t)
                     } else {

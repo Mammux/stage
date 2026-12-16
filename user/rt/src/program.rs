@@ -68,10 +68,11 @@ impl Started {
         Some(Started { console: Console(console), reply: i.reply, timebase, args: Args::new(args) })
     }
 
-    /// Keep the console and the continuation past this delivery.
+    /// Keep the console and the continuation past this delivery (a
+    /// one-way `#start` has none).
     pub fn keep(self) -> Result<Started, Error> {
         let console = Console(crate::keep(self.console.0)?);
-        let reply = crate::keep(self.reply)?;
+        let reply = if self.reply == NO_CAP { NO_CAP } else { crate::keep(self.reply)? };
         Ok(Started { console, reply, ..self })
     }
 
@@ -90,6 +91,10 @@ pub struct Gui {
     pub domain: CapSlot,
     pub me: CapSlot,
     pub timer: CapSlot,
+    /// For asking for shells, and the domain to create them under
+    /// ([`Setup::Shells`], the terminal app); `NO_CAP` if not given.
+    pub shells: CapSlot,
+    pub spawn_domain: CapSlot,
     /// Unix time in nanoseconds at timer tick 0 (0 without a real-time
     /// clock); see [`crate::calendar::now_ns`].
     pub epoch_ns: u64,
@@ -97,7 +102,7 @@ pub struct Gui {
 
 impl Gui {
     pub const fn new() -> Gui {
-        Gui { display: NO_CAP, memory: NO_CAP, domain: NO_CAP, me: NO_CAP, timer: NO_CAP, epoch_ns: 0 }
+        Gui { display: NO_CAP, memory: NO_CAP, domain: NO_CAP, me: NO_CAP, timer: NO_CAP, shells: NO_CAP, spawn_domain: NO_CAP, epoch_ns: 0 }
     }
 
     /// Keep the capabilities of a [`Setup`] message; false if `d` is none.
@@ -107,6 +112,7 @@ impl Gui {
             Ok(Some(Setup::Display { display, memory })) => (self.display, self.memory) = (keep(display), keep(memory)),
             Ok(Some(Setup::Own { domain, actor })) => (self.domain, self.me) = (keep(domain), keep(actor)),
             Ok(Some(Setup::Clock { epoch_ns, timer })) => (self.epoch_ns, self.timer) = (epoch_ns, keep(timer)),
+            Ok(Some(Setup::Shells { shells, domain })) => (self.shells, self.spawn_domain) = (keep(shells), keep(domain)),
             _ => return false,
         }
         true
