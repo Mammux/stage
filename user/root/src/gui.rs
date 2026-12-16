@@ -833,7 +833,7 @@ async fn clock_test() -> Result<(), &'static str> {
             }
             crate::sessions::sleep_ms(100).await;
         }
-        c.check(n == 2, if round.is_empty() { "run clock & in the terminal opens a second window" } else { "run clock & again opens it again" });
+        c.check(n == 2, if round.is_empty() { "run clock & in the terminal opens a second window" } else { "run clock lists & opens it again, in a list window" });
         for _ in 0..600 {
             n = windows().await;
             if n == 1 {

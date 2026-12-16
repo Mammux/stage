@@ -520,13 +520,16 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.button(false)?;
     let img = q.wait_screen(20, |i| term(i).contains("run: clock exited with code 0"))?;
     r.check("its close box ends it, and the shell says so", term(&img).contains("run: clock exited with code 0"));
-    // Run it again: a second copy gets the same label and a window,
-    // which the compositor opens down and to the right of the last one
-    // (48, 40 further on).
-    q.type_text("run clock &\n")?;
+    // Run it again, drawing through a list window (remote windows): a
+    // second copy gets the same label and a window, which the compositor
+    // opens down and to the right of the last one (48, 40 further on).
+    q.type_text("run clock lists &\n")?;
     let (nx, ny) = (CLOCK_X + 48, CLOCK_Y + 40);
     let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_some())?;
-    r.check("run clock & again opens the clock again", clock_readout_at(&img, nx, ny).is_some());
+    r.check("run clock lists & opens the clock again, in a list window", clock_readout_at(&img, nx, ny).is_some());
+    let rim = |dx: f64, dy: f64| img.at((nx as f64 + DIAL_C + dx).floor() as usize, (ny as f64 + DIAL_C + dy).floor() as usize) == CLOCK_RIM;
+    let d = 97.5 * std::f64::consts::FRAC_1_SQRT_2;
+    r.check("the compositor drew its dial from the draw list, rim and all", rim(d, -d) && rim(-d, d));
     let (cx, cy) = (cx + 48, cy + 40);
     q.pointer(cx, cy)?;
     std::thread::sleep(Duration::from_millis(100));

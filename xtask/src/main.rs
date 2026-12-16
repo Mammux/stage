@@ -1354,7 +1354,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=drawlist", secs: 120, input: enter, expect: "drawlist: all|drawlist: the list window shows the surface's pixels", ready: "stage> ", check: None, net: None },
     Test { args: "demo=embed", secs: 120, input: enter, expect: "embed: all|plugin: drawn|winapp: plugin down", ready: "stage> ", check: None, net: None },
     Test { args: "demo=term", secs: 120, input: enter, expect: "term: all|console shell still answers", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_check)) },
-    Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
+    Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 
