@@ -56,6 +56,7 @@ build log next to this file if the work had steps worth recording).
 | GUI | Remote windows: list windows drawn by the compositor from draw lists (`#listwindow`, `#draw`), the `Draw` trait, the clock on either kind of window, a display passed with `beta:run` from the terminal window; the terminal as a disk program that asks root for its shell and draws on either kind of window, so `beta:run term &` works; `demo=drawlist`, `demo=rwindow` (eight steps) | #38 | |
 | Storage | Directories: disk format v2 (one table of 511 files and directories with parents), paths, `#mkdir`, `#dir` capabilities confined to a directory, the web server reading `www` through one, `#rename` and recursive `#remove`, the shell's `cd`, `pwd`, `mkdir`, `rmdir`, `mv`, `rm -r` (seven steps) | | |
 | Monitor | The system monitor: the trace service's `#snapshot` (harts, domains with mailboxes, CPU, budgets and pages, flows between domains from the trace rings; `abi::snapshot`), open to a badged capability that cannot stop, dump or clear the trace; spawn `#name` for domains; `user/monitor`, given that capability by the root actor, on surface or list windows (so `beta:run monitor &` works); `burn quiet`; `demo=monitor`, and the monitor in `demo=rwindow`; a scheduler fix it found (the pinned queue starved behind LIFO-slot pairs) (four steps) | #40 | |
+| GUI | Fix: `run term` from the terminal window failed with "could not open a window (BadAddr)" on QEMU's 640 × 480 window, as 80 × 24 cells do not fit; the display answers `#size` and the terminal fits its grid to the screen. `demo=term` runs at 640 × 480 with a bare `run term &`, and `cargo xtask test` waits for a host check's report before judging a test | | |
 
 ## Decisions worth remembering
 
@@ -111,4 +112,3 @@ build log next to this file if the work had steps worth recording).
   paths cannot leave, rather than paths alone with every capability
   seeing the whole disk. The disk format is version 2; version 1 disks
   are not read (the build makes a new image).
-| GUI | Fix: `run term` from the terminal window failed with "could not open a window (BadAddr)" on QEMU's 640 × 480 window, as 80 × 24 cells do not fit; the display answers `#size` and the terminal fits its grid to the screen. `demo=term` runs at 640 × 480 with a bare `run term &`, and `cargo xtask test` waits for a host check's report before judging a test | | |
