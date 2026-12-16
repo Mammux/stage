@@ -189,21 +189,13 @@ impl Canvas {
                 y += sy;
             }
         }
-        Rect::new(x0.min(x1), y0.min(y1), dx + 1, -dy + 1).intersect(&self.bounds())
+        line_box(x0, y0, x1, y1).intersect(&self.bounds())
     }
 
     /// Copy `from` (a rectangle of `src`) to `x, y` on this canvas.
     pub fn blit(&mut self, src: &Canvas, from: Rect, x: i32, y: i32) -> Rect {
-        // Clip the source to its canvas, then the destination to ours.
-        let asked = from;
-        let from = from.intersect(&src.bounds());
-        let (x, y) = (x + from.x - asked.x, y + from.y - asked.y);
-        let to = Rect::new(x, y, from.w, from.h).intersect(&self.bounds());
-        let (sx, sy) = (from.x + to.x - x, from.y + to.y - y);
+        let Some((to, sx, sy)) = blit_rects(src.bounds(), self.bounds(), from, x, y) else { return Rect::EMPTY };
         let (w, h) = (to.w, to.h);
-        if to.is_empty() {
-            return Rect::EMPTY;
-        }
         for r in 0..h {
             // SAFETY: both rows are inside their canvases; distinct
             // canvases or, for the same one, copy semantics of `copy`.
@@ -262,7 +254,7 @@ impl Canvas {
     /// A filled disc, antialiased: centre `cx, cy` and radius `r` in
     /// [`SUB`]ths of a pixel, blended over what is there. The damage.
     pub fn disc(&mut self, cx: i32, cy: i32, r: i32, c: u32) -> Rect {
-        let b = Rect::new((cx - r) / SUB - 1, (cy - r) / SUB - 1, 2 * r / SUB + 3, 2 * r / SUB + 3).intersect(&self.bounds());
+        let b = disc_box(cx, cy, r).intersect(&self.bounds());
         let (inner, outer) = (sq(r - SUB / 2), sq(r + SUB / 2));
         for y in b.y..b.bottom() {
             let dy = (y * SUB + SUB / 2 - cy) as i64;
@@ -280,9 +272,7 @@ impl Canvas {
     /// The damage.
     pub fn capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: u32) -> Rect {
         let hw = width / 2;
-        let (lx, ly) = (x0.min(x1) - hw, y0.min(y1) - hw);
-        let (hx, hy) = (x0.max(x1) + hw, y0.max(y1) + hw);
-        let b = Rect::new(lx / SUB - 1, ly / SUB - 1, (hx - lx) / SUB + 3, (hy - ly) / SUB + 3).intersect(&self.bounds());
+        let b = capsule_box(x0, y0, x1, y1, width).intersect(&self.bounds());
         let (vx, vy) = ((x1 - x0) as i64, (y1 - y0) as i64);
         let vv = (vx * vx + vy * vy).max(1);
         let (inner, outer) = (sq(hw - SUB / 2), sq(hw + SUB / 2));
@@ -336,7 +326,134 @@ impl Canvas {
 
 /// Coordinates of the antialiased shapes ([`Canvas::disc`],
 /// [`Canvas::capsule`]) are in 256ths of a pixel.
-pub const SUB: i32 = 256;
+pub const SUB: i32 = protocols::drawlist::SUB;
+
+/// The pixels [`Canvas::line`] may touch, before clipping.
+pub const fn line_box(x0: i32, y0: i32, x1: i32, y1: i32) -> Rect {
+    let (lx, ly) = (if x0 < x1 { x0 } else { x1 }, if y0 < y1 { y0 } else { y1 });
+    Rect::new(lx, ly, (x1 - x0).abs() + 1, (y1 - y0).abs() + 1)
+}
+
+/// The pixels [`Canvas::disc`] may touch, before clipping.
+pub const fn disc_box(cx: i32, cy: i32, r: i32) -> Rect {
+    Rect::new((cx - r) / SUB - 1, (cy - r) / SUB - 1, 2 * r / SUB + 3, 2 * r / SUB + 3)
+}
+
+/// The pixels [`Canvas::capsule`] may touch, before clipping.
+pub const fn capsule_box(x0: i32, y0: i32, x1: i32, y1: i32, width: i32) -> Rect {
+    let hw = width / 2;
+    let (lx, ly) = (if x0 < x1 { x0 } else { x1 } - hw, if y0 < y1 { y0 } else { y1 } - hw);
+    let (hx, hy) = (if x0 > x1 { x0 } else { x1 } + hw, if y0 > y1 { y0 } else { y1 } + hw);
+    Rect::new(lx / SUB - 1, ly / SUB - 1, (hx - lx) / SUB + 3, (hy - ly) / SUB + 3)
+}
+
+/// How [`Canvas::blit`] clips: `from` of a source with bounds `src` to
+/// `x, y` of a destination with bounds `dst`. The destination rectangle
+/// and the source's top left, or `None` if nothing is copied.
+pub fn blit_rects(src: Rect, dst: Rect, from: Rect, x: i32, y: i32) -> Option<(Rect, i32, i32)> {
+    // Clip the source to its canvas, then the destination to ours.
+    let asked = from;
+    let from = from.intersect(&src);
+    let (x, y) = (x + from.x - asked.x, y + from.y - asked.y);
+    let to = Rect::new(x, y, from.w, from.h).intersect(&dst);
+    if to.is_empty() {
+        return None;
+    }
+    Some((to, from.x + to.x - x, from.y + to.y - y))
+}
+
+/// Something to draw on: a [`Canvas`] (pixels), or a list window's pen
+/// (`rt::display::Pen`, which records draw-list commands for the
+/// compositor). Drawing code written against it serves both, and every
+/// call returns the same damage either way.
+pub trait Draw: Sized {
+    /// The whole drawing area, at `0, 0`.
+    fn bounds(&self) -> Rect;
+    fn fill(&mut self, r: Rect, c: u32) -> Rect;
+    fn shade(&mut self, r: Rect, c: u32, alpha: u32) -> Rect;
+    fn frame(&mut self, r: Rect, t: i32, c: u32) -> Rect;
+    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> Rect;
+    fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect;
+    fn disc(&mut self, cx: i32, cy: i32, r: i32, c: u32) -> Rect;
+    #[allow(clippy::too_many_arguments)]
+    fn capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: u32) -> Rect;
+    /// Copy `from` of `src` (of the same kind: another frame or layer of
+    /// the same window) to `x, y`.
+    fn blit(&mut self, src: &Self, from: Rect, x: i32, y: i32) -> Rect;
+    /// A sub-area sharing the pixels, as [`Canvas::view`].
+    fn view(&self, r: Rect) -> Self;
+}
+
+impl Draw for Canvas {
+    fn bounds(&self) -> Rect {
+        Canvas::bounds(self)
+    }
+    fn fill(&mut self, r: Rect, c: u32) -> Rect {
+        Canvas::fill(self, r, c)
+    }
+    fn shade(&mut self, r: Rect, c: u32, alpha: u32) -> Rect {
+        Canvas::shade(self, r, c, alpha)
+    }
+    fn frame(&mut self, r: Rect, t: i32, c: u32) -> Rect {
+        Canvas::frame(self, r, t, c)
+    }
+    fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) -> Rect {
+        Canvas::line(self, x0, y0, x1, y1, c)
+    }
+    fn text(&mut self, x: i32, y: i32, s: &[u8], fg: u32, bg: Option<u32>) -> Rect {
+        Canvas::text(self, x, y, s, fg, bg)
+    }
+    fn disc(&mut self, cx: i32, cy: i32, r: i32, c: u32) -> Rect {
+        Canvas::disc(self, cx, cy, r, c)
+    }
+    fn capsule(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, c: u32) -> Rect {
+        Canvas::capsule(self, x0, y0, x1, y1, width, c)
+    }
+    fn blit(&mut self, src: &Canvas, from: Rect, x: i32, y: i32) -> Rect {
+        Canvas::blit(self, src, from, x, y)
+    }
+    fn view(&self, r: Rect) -> Canvas {
+        Canvas::view(self, r)
+    }
+}
+
+pub use protocols::drawlist::Cmd;
+
+/// The damage `cmd` makes on a drawing area of `area` (its bounds, at
+/// `0, 0`): what the [`Canvas`] call would return. A blit's source is a
+/// layer the same size as the area's layer, `layer`.
+pub fn cmd_damage(area: Rect, layer: Rect, cmd: &Cmd) -> Rect {
+    let r = match *cmd {
+        Cmd::Target { .. } => Rect::EMPTY,
+        Cmd::Fill { x, y, w, h, .. } | Cmd::Shade { x, y, w, h, .. } | Cmd::Frame { x, y, w, h, .. } => Rect::new(x, y, w, h),
+        Cmd::Line { x0, y0, x1, y1, .. } => line_box(x0, y0, x1, y1),
+        Cmd::Text { x, y, text, .. } => Rect::new(x, y, text.len() as i32 * CHAR_W, CHAR_H),
+        Cmd::Disc { cx, cy, r, .. } => disc_box(cx, cy, r),
+        Cmd::Capsule { x0, y0, x1, y1, width, .. } => capsule_box(x0, y0, x1, y1, width),
+        Cmd::Blit { x, y, w, h, to_x, to_y, .. } => return blit_rects(layer, area, Rect::new(x, y, w, h), to_x, to_y).map_or(Rect::EMPTY, |r| r.0),
+    };
+    r.intersect(&area)
+}
+
+/// Draw `cmd` on `c`; `layer(k)` is layer `k` for a blit's source (`None`
+/// if there is no such layer: the blit does nothing). The damage.
+/// `Target` does nothing here: the caller picks the canvas.
+pub fn render(c: &mut Canvas, cmd: &Cmd, layer: impl Fn(u8) -> Option<Canvas>) -> Rect {
+    match *cmd {
+        Cmd::Target { .. } => Rect::EMPTY,
+        Cmd::Fill { x, y, w, h, colour } => c.fill(Rect::new(x, y, w, h), colour),
+        Cmd::Shade { x, y, w, h, colour, alpha } => c.shade(Rect::new(x, y, w, h), colour, alpha as u32),
+        Cmd::Frame { x, y, w, h, t, colour } => c.frame(Rect::new(x, y, w, h), t, colour),
+        Cmd::Line { x0, y0, x1, y1, colour } => c.line(x0, y0, x1, y1, colour),
+        Cmd::Text { x, y, fg, bg, text } => c.text(x, y, text, fg, bg),
+        Cmd::Disc { cx, cy, r, colour } => c.disc(cx, cy, r, colour),
+        Cmd::Capsule { x0, y0, x1, y1, width, colour } => c.capsule(x0, y0, x1, y1, width, colour),
+        Cmd::Blit { src, x, y, w, h, to_x, to_y } => match layer(src) {
+            Some(s) => c.blit(&s, Rect::new(x, y, w, h), to_x, to_y),
+            None => Rect::EMPTY,
+        },
+    }
+}
 
 const fn sq(v: i32) -> i64 {
     let v = if v < 0 { 0 } else { v as i64 };

@@ -31,6 +31,15 @@ crate::messages! {
         /// `width` × `height` pixels, rows `stride` bytes apart; frame `k`
         /// starts `k × stride × height` bytes into the buffer.
         Window("window") { word width @ 0, word height @ 1, word stride @ 2, word frames @ 3, cap surface @ 0, cap events @ 1 },
+        /// To the display (remote windows): a list window of `layers`
+        /// layers of `width` × `height` pixels that the compositor keeps
+        /// and draws into from `#draw`s; no buffer capability, so it
+        /// works through a bridge proxy. Answered like `#window`.
+        ListWindow("listwindow") { word width @ 0, word height @ 1, word layers @ 2, cap events @ 0 },
+        /// To a list window: draw `cmds` (a `drawlist`, at most 2 KiB).
+        /// Answered `#ok` once drawn. `#present` then shows a layer, as a
+        /// frame of a surface.
+        Draw("draw") { payload cmds },
         /// To a window: show `frame`, of which `x, y, w, h` changed.
         Present("present") { word frame @ 0, word x @ 1, word y @ 2, word w @ 3, word h @ 4 },
         /// To a window: put the surface's top left at `x, y` on screen.
@@ -119,6 +128,10 @@ mod tests {
         assert_eq!((e.tag, e.data[..3] == [160, 100, 640], e.caps), (tag!("plugin"), true, [CapSlot(2), CapSlot(3)]));
         let page = delivery(tag!("damage"), kind::REQUEST, [1, 2, 3, 4, 0], &[]);
         assert_eq!(Embed::decode(page.delivery(), &[]), Ok(Some(Embed::Damage { x: 1, y: 2, w: 3, h: 4 })));
+        let l = Request::ListWindow { width: 220, height: 248, layers: 3, events: CapSlot(5) }.encode().message;
+        assert_eq!((l.tag, l.data[..3] == [220, 248, 3], l.caps[0]), (tag!("listwindow"), true, CapSlot(5)));
+        let page = delivery(tag!("draw"), kind::REQUEST, [0; 5], &[2, 0]);
+        assert_eq!(decode_request(page.delivery(), page.payload()).unwrap().unwrap().request, Request::Draw { cmds: &[2, 0] });
         let r = Response::Window { id: 3, x: 40, y: 60, window: CapSlot(9) }.encode().message;
         assert_eq!((r.data[0], r.data[1], r.data[2], r.caps[0]), (3, 40, 60, CapSlot(9)));
     }
