@@ -51,6 +51,7 @@ build log next to this file if the work had steps worth recording).
 | Link | The shell uses the linked instance's disk through `peer:` names (`ls peer:`, `cat peer:FILE`, `cp peer:A B`); root registers the peer's `fs` as `peerfs` (three steps) | #33 | 2026-12-14 |
 | Link | Named, authenticated links: `name=`, many links, `link connect` and `links`, link host keys and `peers`, an X25519 and Ed25519 handshake with ChaCha20-Poly1305 frames (link wire v2), `NAME:` files in the shell (six steps) | #34 | |
 | Clock | The first graphical app: wall-clock time from the Goldfish RTC, programs run from the terminal window get a display (`run clock &`), an antialiased analog clock, `demo=clock` (four steps) | #35 | |
+| Clock | Fix: running the clock a second time (a label's forward capability kept with GRANT, `caretaker_giving`); `demo=clock` runs it twice | #37 | |
 | Link | Running programs across instances: `run beta:hello` reads the program over the link; `beta:run hello` runs it there through a runner each link offers, with a console relay, budgets, and an end with the link (six steps) | #36 | |
 
 ## Decisions worth remembering

@@ -437,7 +437,12 @@ const DIAL_C: f64 = 110.0;
 
 /// The time on the clock's readout, as seconds since midnight.
 fn clock_readout(img: &Image) -> Option<u32> {
-    let t = read_text(img, CLOCK_X + 78, CLOCK_Y + 226, 8, 1, CLOCK_TEXT);
+    clock_readout_at(img, CLOCK_X, CLOCK_Y)
+}
+
+/// The same for a clock window whose surface is at `x, y`.
+fn clock_readout_at(img: &Image, x: usize, y: usize) -> Option<u32> {
+    let t = read_text(img, x + 78, y + 226, 8, 1, CLOCK_TEXT);
     let t = t.trim();
     let mut p = t.split(':').map(|v| v.parse::<u32>().ok());
     let (h, m, s) = (p.next()??, p.next()??, p.next()??);
@@ -515,5 +520,20 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
     q.button(false)?;
     let img = q.wait_screen(20, |i| term(i).contains("run: clock exited with code 0"))?;
     r.check("its close box ends it, and the shell says so", term(&img).contains("run: clock exited with code 0"));
+    // Run it again: a second copy gets the same label and a window,
+    // which the compositor opens down and to the right of the last one
+    // (48, 40 further on).
+    q.type_text("run clock &\n")?;
+    let (nx, ny) = (CLOCK_X + 48, CLOCK_Y + 40);
+    let img = q.wait_screen(30, |i| clock_readout_at(i, nx, ny).is_some())?;
+    r.check("run clock & again opens the clock again", clock_readout_at(&img, nx, ny).is_some());
+    let (cx, cy) = (cx + 48, cy + 40);
+    q.pointer(cx, cy)?;
+    std::thread::sleep(Duration::from_millis(100));
+    q.button(true)?;
+    std::thread::sleep(Duration::from_millis(50));
+    q.button(false)?;
+    let img = q.wait_screen(20, |i| clock_readout_at(i, nx, ny).is_none())?;
+    r.check("and its close box ends it again", clock_readout_at(&img, nx, ny).is_none());
     Ok(())
 }

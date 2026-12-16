@@ -83,6 +83,11 @@ give(client, r.forward);
 rt::caretaker::revoke(r.revoke, REPLY_NEW)?;   // answered #ok once it is dead
 ```
 
+A grantor that hands the same caretaker to many clients asks for a
+forward capability with GRANT (`caretaker_giving(..., SEND | GRANT)`),
+keeps it, and gives each client `mint(forward, 0, SEND)`: the copies keep
+the `FORWARD` badge, which `mint` cannot change.
+
 In `demo=shell` the root actor puts a caretaker in front of the file
 system and gives the shell only its forward capability; `ls` goes through
 it. `revoke` asks the root actor to revoke it; the next `ls` fails with

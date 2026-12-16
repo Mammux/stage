@@ -158,8 +158,10 @@ program's name and the memory actor, `#own` with the program's own
 domain (MAP, GRANT) and actor (SEND, GRANT), and `#clock` with the timer
 and the Unix time at timer tick 0. `rt::program::Gui` collects them. A
 label is looked up by name first, and one that was not revoked is reused
-(another forward capability to its caretaker, minted from the revoke
-capability), so running a program again does not use up the
+(another SEND-only forward capability to its caretaker, minted from one
+the root actor keeps with GRANT, made by `rt::caretaker::caretaker_giving`;
+the revoke capability is badged, and a badged capability cannot be
+minted with another badge), so running a program again does not use up the
 compositor's 16 labels. The program's domain is under the shell's, so it
 ends with the terminal. The console shell and remote sessions give no
 display.
@@ -310,6 +312,8 @@ show the cursor plane.
   the hands' edges blend into the face, and that a second later the
   readout and second hand have moved; it keeps that screendump as
   `target/clock.ppm`. Then it clicks the close box and reads
-  `run: clock exited with code 0` in the terminal. The root actor follows
+  `run: clock exited with code 0` in the terminal. It runs the clock a
+  second time, finds its window 48, 40 further on and closes it too. The
+  root actor follows
   the window count through `#stats` and the grid through `#screen`, then
   has the console shell `run clock`, which has no display.
