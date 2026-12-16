@@ -85,6 +85,14 @@ pub struct Window {
 }
 
 impl Display {
+    /// The screen's size in pixels: a window must fit it.
+    pub async fn size(self) -> Result<(u32, u32), Error> {
+        match answer(&ask(self.0, &Request::Size.encode().message)?.await)? {
+            Response::Size { width, height } => Ok((width as u32, height as u32)),
+            _ => Err(Error::BadCap),
+        }
+    }
+
     /// Open a window for `s`, given the surface's read-only capability
     /// (`shared`, which moves to the compositor) and the capability events
     /// go to (SEND; copied if it has GRANT, else moved).

@@ -938,6 +938,10 @@ fn core(_state: usize, d: &'static Delivery) {
         Ok(Some(r)) => match r.request {
             Request::Window { width, height, stride, frames, .. } if d.badge & 1 << 63 != 0 => open(d, width, height, stride, frames),
             Request::ListWindow { width, height, layers, .. } if d.badge & 1 << 63 != 0 => open_list(d, width, height, layers),
+            Request::Size if d.badge & 1 << 63 != 0 => {
+                let s = c.screen();
+                let _ = rt::send(r.reply, NO_CAP, &Response::Size { width: s.w as u64, height: s.h as u64 }.encode().message);
+            }
             _ => error(r.reply, Error::BadCap),
         },
         Ok(None) => {}
@@ -1036,7 +1040,7 @@ fn window(i: usize, mine: bool, d: &'static Delivery) {
             (c.wins[i].draw, c.wins[i].draw_len) = (k, n);
             c.render_kick();
         }
-        Request::Window { .. } | Request::ListWindow { .. } => error(r.reply, Error::BadCap),
+        Request::Window { .. } | Request::ListWindow { .. } | Request::Size => error(r.reply, Error::BadCap),
     }
 }
 

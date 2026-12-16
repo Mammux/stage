@@ -133,8 +133,12 @@ terminal opens another (`run term COLS ROWS &` for a smaller grid). At
 boot (`gui=on`, `demo=term`) the root actor loads it from the disk
 itself (`run::load_file`), asks the GPU driver for the mode and passes
 as many cells as fit as its arguments (QEMU's GTK window can start the
-guest at 640 × 480, which gets 77 × 24), and keeps its actor for
-`#screen`.
+guest at 640 × 480, where 80 × 24 cells of 6 × 13 fit), and keeps its
+actor for `#screen`. Before it opens its window the terminal asks the
+display for the screen's size (`#size`) and takes fewer cells than it
+was asked for if the window would not fit: the compositor answers a
+`#window` larger than the screen with `#error(BadAddr)`, which a bare
+`run term` on a 640 × 480 screen used to get with the 8 × 16 font.
 
 Besides what every graphical program gets, `setup_app` sends
 `#shells` (`program::Setup::Shells`): a root capability for asking for
@@ -412,9 +416,13 @@ show the cursor plane.
   Enter and drags it by the title bar through QMP, then checks that it
   moved, that the mark and the text are drawn and that the app printed
   what it received.
-* `demo=term`: one terminal, loaded from the disk. The host types `ls`,
-  `run hello`, `run term 40 12 &` (a second terminal: it types `exit`
-  into that one and clicks its close box) and `exit` into it through
+* `demo=term`: one terminal, loaded from the disk, on a 480 × 360
+  screen, too small for 80 × 24 cells (the root actor gives it 75 × 24).
+  The host types `ls`, `run hello`, `run term 40 12 &` (a second
+  terminal: it types `exit` into that one and clicks its close box),
+  `run term &` (a third, which must shrink to 75 × 24 to fit; closed
+  the same way) and
+  `exit` into it through
   QMP and reads each answer back off the screendump,
   matching every 6 × 13 cell against the guest's font
   (`xtask/src/gui.rs` includes `user/rt/src/font.rs`). The root actor

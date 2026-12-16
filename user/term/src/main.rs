@@ -2,7 +2,8 @@
 //!
 //! A program on the disk, run like the clock app: `run term &` from a
 //! terminal's shell (`run term COLS ROWS` for another grid than 80 × 24),
-//! and by the root actor at boot when the screen is shown. Before
+//! and by the root actor at boot when the screen is shown. A grid that
+//! would not fit the screen (`#size` to the display) gets fewer cells. Before
 //! `#start` it gets what a graphical program gets (`rt::program::Gui`):
 //! a display, the memory actor, its own domain and actor, the timer, and
 //! a capability for asking for shells with its domain to create them
@@ -38,7 +39,7 @@
 use core::fmt::Write as _;
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
-use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window};
+use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, BORDER, TITLE_H};
 use rt::keymap::Keys;
 use rt::exec::{call, Executor};
 use rt::gfx::{rgb, Draw, Rect, CHAR_H, CHAR_W};
@@ -538,8 +539,22 @@ fn finish(code: u64) -> ! {
     rt::exit()
 }
 
-/// Open the window, then ask for a shell.
+/// Fewer cells if the grid would not fit the screen: QEMU's window can
+/// make it as small as 640 × 480, and a window larger than the screen is
+/// refused. A display that does not answer `#size` keeps the grid.
+async fn fit_screen() {
+    let Ok((w, h)) = Display(t().gui.display).size().await else { return };
+    // The border, the title bar, and some desktop around the window.
+    const MARGIN: i32 = 16;
+    let fit = |px: u32, chrome: i32, cell: i32| ((px as i32 - chrome - 2 * PAD - MARGIN) / cell).max(8) as usize;
+    let t = t();
+    t.cols = t.cols.min(fit(w, 2 * BORDER, CHAR_W));
+    t.rows = t.rows.min(fit(h, TITLE_H + 2 * BORDER, CHAR_H));
+}
+
+/// Fit the grid to the screen, open the window, then ask for a shell.
 async fn run() {
+    fit_screen().await;
     let w = match open().await {
         Ok(w) => w,
         Err(e) => {
