@@ -14,7 +14,11 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `echo <text>` | prints the text | |
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
-| `ls [NAME:]` | lists the disk and its free space; `ls beta:` the linked instance beta's | file system |
+| `ls [DIR]` | lists a directory (the working one by default) and the free space; `ls beta:` the linked instance beta's | file system |
+| `cd [DIR]` | changes the working directory (`cd` alone: the top) | file system |
+| `pwd` | prints the working directory | file system |
+| `mkdir <dir>` | makes a directory | writable file system |
+| `rmdir <dir>` | removes an empty directory (`rm` does too) | writable file system |
 | `run <program> [args] [&]` | loads a program from the disk into a new domain and waits for it to exit; up to 112 bytes of arguments. With `&` the prompt comes back at once, and the shell says when the program exits (two at a time). In the terminal window, the program also gets a display, so a graphical program opens a window. `run beta:hello` reads the program from the linked instance beta's disk and runs it here | |
 | `NAME:run <program> [args]` | runs the program on the linked instance `NAME`, writing to this terminal: `beta:run hello`; names in the command are `NAME`'s (`beta:run alpha:hello` has beta read alpha's `hello`) | |
 | `cat <file>` | prints the first 16 KiB of a file | file system |
@@ -67,13 +71,16 @@ Each instance runs one program at a time for each linked instance.
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. The close box types `exit`, and once the shell has exited it closes the window |
 
-`ls` shows everything else on the disk: the web server's `www/` files,
-`authorized_keys`, and whatever you have written.
+`ls` shows everything else on the disk: the web server's directory
+`www`, `authorized_keys`, and whatever you have written.
 
 ## Files
 
-The disk is 16 MiB with a flat directory of up to 127 files; names may
-contain `/`. A write becomes visible only when it is complete: a crash or
+The disk is 16 MiB with up to 511 files and directories. A name is 1 to
+32 bytes with no spaces or `/`; a path is names separated by `/`, from
+the working directory, or from the top if it starts with `/`. The shell
+works out `.` and `..` itself. `ls` shows a directory as `name/` with
+how many entries it has. A write becomes visible only when it is complete: a crash or
 a killed QEMU leaves the old file intact. A file needs one free run of
 disk as long as itself, so after many writes a large file may not fit
 even when `ls` shows enough free space. See
