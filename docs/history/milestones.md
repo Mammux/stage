@@ -111,3 +111,4 @@ build log next to this file if the work had steps worth recording).
   paths cannot leave, rather than paths alone with every capability
   seeing the whole disk. The disk format is version 2; version 1 disks
   are not read (the build makes a new image).
+| GUI | Font: Cozette's ASCII glyphs in 6 × 13 cells replace the doubled 8 × 8 font (`rt::font`, `CHAR_W`/`CHAR_H`); the terminal keeps 80 × 24 cells in a smaller window; the clock, title bars, root's terminal size and xtask's screen OCR follow the cell (two steps) | | |

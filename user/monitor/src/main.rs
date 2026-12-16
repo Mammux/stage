@@ -51,7 +51,8 @@ const EVENTS: u64 = 1 << 63 | 0x30;
 /// The window, in pixels.
 const W: i32 = 560;
 const H: i32 = 424;
-/// Text cells are 8 × 16.
+/// The layout's grid: columns 8 pixels apart and rows 16, which leaves
+/// room around the font's smaller cells (`rt::gfx::CHAR_W`, `CHAR_H`).
 const CW: i32 = 8;
 const LH: i32 = 16;
 /// Where the harts' graphs start, and each one's size.
