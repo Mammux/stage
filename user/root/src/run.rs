@@ -25,7 +25,10 @@
 //! `#run` at a time; another while one is in progress fails with "busy".
 //! A desktop shell's `#run` (badge `ROOT_DESKTOP`, the terminal
 //! window's shell) also gives the program a display before `#start`
-//! (`gui::setup_app`, the clock app).
+//! (`gui::setup_app`, the clock app). A peer's `#run` from its desktop
+//! shell carries the peer's display in caps[1] instead of a domain; the
+//! program gets it, with our memory actor, before `#start`
+//! (`gui::give_display`, remote windows).
 //!
 //! `#revoke` (and `#crash`, in `boot.rs`) answer `#failed("not
 //! permitted")` unless they come through an admin client badge.

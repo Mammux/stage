@@ -38,6 +38,11 @@
 //! through QMP and reads the text back off a screendump, and the root
 //! actor checks the terminal's grid (`#screen`) once the shell has
 //! exited.
+//!
+//! Remote windows: `demo=drawlist` (a list window shows what a surface
+//! window shows) and `demo=rwindow` (a linked instance's clock in a
+//! window here); `display_for_peer` and `give_display` pass a display
+//! with a desktop shell's `HOST:run` and hand it to the program there.
 
 use rt::abi::{boot, rights, tag, CapSlot, Error, Message, NO_CAP};
 use rt::display::{theme, BORDER, TITLE_H};

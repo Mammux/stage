@@ -55,8 +55,10 @@ pinned to hart 0, so they never run at the same time and share the scene
   window actor (state = the window's number), mints a SEND-only
   capability to it badged with the number, drops its own, and answers
   `#window(id, x, y)`. Windows open down and to the right of the last.
-* **A window actor** takes `#present`, `#move`, `#raise`, `#title` and
-  `#ack`. When the app drops its window capability or its domain dies,
+* **`#listwindow`** (remote windows, below) opens a window whose layers
+  the compositor allocates itself and draws from `#draw` commands.
+* **A window actor** takes `#present`, `#move`, `#raise`, `#title`,
+  `#ack` and, for a list window, `#draw`. When the app drops its window capability or its domain dies,
   the window actor gets `#unreferenced`: it drops the surface, the event
   capability and any unanswered present, damages the window's area and
   ends. No close protocol is needed.
@@ -111,7 +113,8 @@ the next credit.
 `Surface::new` allocates a buffer of one or more frames in the app's
 domain and shares it read-only; `Display::window` opens a window;
 `Window::present(frame, damage)` returns once the frame is on screen,
-when the other frame may be drawn. `rt::display::ascii` maps evdev key codes to
+when the other frame may be drawn. `Display::list_window` opens a list
+window instead (below). `rt::display::ascii` maps evdev key codes to
 US-keyboard characters. `winapp` is the demos' app: a window of one
 colour with its name, a line of the text typed into it and a mark where
 it was last clicked.
@@ -183,6 +186,14 @@ domain holds (they outlive the actor otherwise, and the window with
 them), answers `#exited(0)` and exits. A window closed under it (a
 compositor restart) is reopened with `rt::display::reopen`.
 
+The clock draws through `rt::gfx::Draw` (below), so one set of drawing
+routines serves a surface and a list window. It opens a surface window
+when the display takes the surface, and a list window of three layers
+(the same frames) when the display refuses it with `BadCap`, as a
+bridge proxy does, or when it runs as `clock lists`. A list window's
+dial goes out a band at a time (`flush`), and is drawn again into a new
+window after a compositor restart.
+
 **Time.** The root actor reads QEMU `virt`'s Goldfish real-time clock
 once at boot (`user/root/src/wall.rs`, see [boot.md](boot.md)); the
 wall clock is then that epoch plus the timer (`rt::calendar::now_ns`).
@@ -249,6 +260,53 @@ app's but that buffer. When it goes down for any reason, the monitor
 answers `#down` and the app draws a grey placeholder in the rectangle;
 the rest of its window, and the compositor, never notice.
 
+## List windows and remote windows
+
+The design is the Claude Doc "Stage remote windows: graphical apps over
+the link" (see [history/design-docs.md](../history/design-docs.md)): a
+retained display list, as the GUI design planned for remote windows. A
+list window takes drawing commands instead of a buffer capability, so
+nothing in its protocol needs to be local, and its display and window
+capabilities work through bridge proxies like any other.
+
+* **Draw lists** (`stage-protocols::drawlist`). A `#draw` carries up to
+  2 KiB of commands: `Target` (layer and view), `Fill`, `Shade`,
+  `Frame`, `Line`, `Text`, `Disc`, `Capsule` and `Blit` (from another
+  layer), an opcode byte and little-endian fields each. A message starts
+  on the whole of layer 0, so each stands alone.
+* **The compositor's side.** `#listwindow(w, h, layers)` allocates the
+  layers in the compositor's domain (root grants it the memory actor and
+  MAP on its domain with `#memory`): at most 1,024 pages a window and 2
+  list windows per label, so a peer cannot use up the compositor's
+  memory. A `#draw` is copied into the window's 2 KiB slot (one at a
+  time; a second gets `Full`) and replayed by the core with
+  `rt::gfx::render`, about 24 K pixels per handler run (`#render` to
+  itself); a command bigger than that is drawn in bands of rows, each on
+  a view of those rows with the command moved up to meet it, which gives
+  the same pixels. The `#draw` is answered when it is drawn, a malformed
+  list with `#error(BadAddr)`. `#present(layer, damage)` then shows a
+  layer as it shows a surface's frame.
+* **The app's side.** `ListWindow::pen(k)` is a `Pen` for layer `k`:
+  it implements `Draw` by recording commands into a `Queue` (8 KiB in
+  four 2 KiB chunks, kept in a static by the app) and returns the damage
+  the `Canvas` call would (`rt::gfx::cmd_damage`, from the same box
+  functions `Canvas` uses). `flush` sends the chunks as `#draw` asks one
+  after another; `present` flushes, then presents. A queue that
+  overflows makes the next flush fail with `Full`.
+* **Over a link.** The terminal's shell sends `#runon("beta clock")`;
+  because it comes through `ROOT_DESKTOP`, root asks for a display
+  labelled `beta:clock` (`gui::display_for_peer`, with GRANT) and sends
+  it with the `#run` in caps[1]. Beta's root gives the program `#display`
+  (that proxy and beta's memory actor), `#own` and `#clock`
+  (`gui::give_display`) before its relay sends `#start`
+  ([link.md](link.md)). The clock's surface is refused by the proxy, so
+  it opens a list window; the event capability crosses the other way.
+  Draws, presents and window calls are asks through the bridge, so the
+  frame callback carries backpressure across the link. Events are
+  one-way sends inside the 32-event credit. When the link goes, beta
+  kills the program, and alpha's bridge drops the window capability, so
+  the compositor closes the window.
+
 ## Drawing (`rt::gfx`)
 
 A `Canvas` is a pointer, a size and a stride over 32-bit pixels
@@ -257,6 +315,11 @@ blits from another canvas, makes sub-canvases (`view`) and draws text
 from an 8 × 8 public-domain bitmap font with its rows doubled into 8 × 16
 cells (`rt::font`). Every call clips and returns the rectangle it
 changed, which is what a client flushes or presents.
+
+`Draw` is the trait over a `Canvas` and a list window's `Pen`, so
+drawing code can serve both; `render` replays one draw-list command
+onto a canvas and `cmd_damage` gives the damage it makes without
+drawing.
 
 `disc` and `capsule` (a line with round ends) are antialiased, with
 coordinates in 256ths of a pixel (`SUB`) and integer arithmetic only
@@ -316,4 +379,20 @@ show the cursor plane.
   second time, finds its window 48, 40 further on and closes it too. The
   root actor follows
   the window count through `#stats` and the grid through `#screen`, then
-  has the console shell `run clock`, which has no display.
+  has the console shell `run clock`, which has no display. The second
+  run is `run clock lists &`, a list window, whose readout and rim the
+  host checks too.
+* `demo=drawlist`: one `winapp` draws a test scene (every command, a
+  blit from a second frame, a view, shapes big enough to be drawn in
+  bands) into its surface and into a list window beside it (`#scene`).
+  The root actor compares the two windows on the framebuffer pixel by
+  pixel, and checks that a malformed list, a `#draw` to a surface window
+  and a label's third list window are refused.
+* `demo=rwindow`: two QEMUs. Beta listens with a plain shell; alpha has
+  the display, links to beta at boot and opens a terminal. The host
+  types `beta:run clock &` into alpha's terminal and checks the window:
+  its `beta:clock` label, the dial, rim and hands drawn by alpha's
+  compositor, the time moving. Its close box ends the clock on beta and
+  alpha's shell reports `exited with code 0`; a second run's window
+  closes when the host kills beta's QEMU. Alpha's root follows the
+  windows through `#stats`.

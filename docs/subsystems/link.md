@@ -227,6 +227,17 @@ link is lost, root tells the relay and kills the guest domain, so the
 peer's programs end with the link. One program runs at a time for each
 link.
 
+**Graphical programs.** A `#runon` from the terminal window's shell
+(`ROOT_DESKTOP`) also carries a display labelled `HOST:PROGRAM` in the
+`#run`'s caps[1] (it would be the caller's domain for a local `#run`,
+which means nothing to a peer). The peer's root gives it to the program
+in `#display`, with its own memory actor, `#own` and `#clock`, before the
+relay's `#start`; without it a graphical program has no display, as
+from the console shell. The program draws through list windows, whose
+commands, presents and events are ordinary proxied messages
+([gui.md](gui.md#list-windows-and-remote-windows)); a bridge proxy
+refuses the surface buffer a surface window would need.
+
 ## Not done
 
 Signed binaries (a program from a pinned peer is trusted as a local

@@ -63,8 +63,8 @@ rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
-              grant, gpu, display and input tables, bridge.rs, and link.rs (the
-              frames between bridges)
+              grant, gpu, display and input tables, drawlist.rs (the commands of a
+              list window's #draw), bridge.rs, and link.rs (the frames between bridges)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load, also for linked instances), relay.rs (console relay and
               banker for linked instances' programs), keys.rs, and the user-mode demos (main.rs = demo=user,

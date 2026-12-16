@@ -92,6 +92,14 @@ stage> run alpha:hello          (reads hello from alpha, runs it here)
 stage> alpha:run hello          (runs hello on alpha, writing here)
 ```
 
+Graphical programs run across links too. With `cargo xtask run --gui
+--args "name=alpha"` and alpha linked to beta, type `beta:run clock &`
+in alpha's terminal window: the clock runs on beta and its window,
+labelled `beta:clock`, shows on alpha's screen, where its close box
+ends it. Only the terminal window's shell gives a display; from the
+console shell the clock says it has none. The terminal itself does not
+run across a link yet.
+
 Any number of instances can link to one that listens, and an instance
 can link to several (up to 8 links). Two links to the same name, or a
 link to an instance's own name, are refused. The other instances' file
