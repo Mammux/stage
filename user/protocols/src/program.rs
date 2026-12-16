@@ -44,6 +44,10 @@ crate::messages! {
         /// app), and its own domain with SPAWN and GRANT, to create them
         /// under.
         Shells("shells") { cap shells @ 0, cap domain @ 1 },
+        /// The trace service, through a capability that may only
+        /// `#snapshot` (badge `abi::snapshot::OBSERVER`): for the monitor
+        /// app alone.
+        Observe("observe") { cap tracer @ 0 },
     }
 }
 
@@ -96,6 +100,8 @@ mod tests {
     fn keeps_setup_layout() {
         let m = Setup::Display { display: CapSlot(4), memory: CapSlot(5) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("display"), [CapSlot(4), CapSlot(5)]));
+        let m = Setup::Observe { tracer: CapSlot(3) }.encode().message;
+        assert_eq!((m.tag, m.caps[0]), (tag!("observe"), CapSlot(3)));
         let m = Setup::Own { domain: CapSlot(6), actor: CapSlot(7) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("own"), [CapSlot(6), CapSlot(7)]));
         let m = Setup::Clock { epoch_ns: 1_765_000_000_000_000_000, timer: CapSlot(8) }.encode().message;

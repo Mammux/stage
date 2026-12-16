@@ -62,7 +62,8 @@ keyboard and tablet and shows the screen in QEMU's window (the console
 stays in the terminal). A terminal window on the screen runs a second
 shell, with the `user` profile of a remote session; click in it to type.
 Type `run clock &` there for an analog clock in a window of its own
-(QEMU's real-time clock starts at the host's local time). `STAGE_DISPLAY` picks QEMU's display instead of
+(QEMU's real-time clock starts at the host's local time), or `run
+monitor &` for the system monitor. `STAGE_DISPLAY` picks QEMU's display instead of
 its default, for example `STAGE_DISPLAY=vnc=:0` in a container, then
 connect a VNC viewer to port 5900. See
 [subsystems/gui.md](../subsystems/gui.md).

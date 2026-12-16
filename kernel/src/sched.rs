@@ -50,6 +50,8 @@ pub struct Hart {
     seq: AtomicU64,
     rng: AtomicU64,
     pub delivered: AtomicU64,
+    /// Ticks spent in user handlers (the system monitor's CPU graph).
+    pub busy: AtomicU64,
     pub steals: AtomicU64,
     /// This hart's timer queue. Touched by actor handlers on this hart and
     /// by its timer interrupt, which never interrupts a handler.
@@ -91,6 +93,7 @@ impl Hart {
             seq: AtomicU64::new(0),
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15 ^ (id as u64 + 1)),
             delivered: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
             steals: AtomicU64::new(0),
             // Room for every actor that could be pinned here, so that a
             // wake-up from an interrupt never allocates.
@@ -276,13 +279,19 @@ fn take_lifo(hart: &Hart) -> Option<ActorId> {
 }
 
 fn next(hart: &Hart) -> Option<ActorId> {
+    if let Some(id) = take_lifo(hart) {
+        return Some(id);
+    }
     let pinned = || hart.pinned.lock().pop_front().map(ActorId::unpack);
     let local = || hart.runq.pop().map(ActorId::unpack).or_else(|| hart.overflow.lock().pop_front().map(ActorId::unpack));
+    // The turn flips only on picks from the queues: flipped on LIFO picks
+    // too, a pair that fills the LIFO slot (a program and the console it
+    // flushes, `LIFO_LIMIT` picks then one from the queues) always came
+    // back to the same turn, and the pinned queue (the compositor) waited
+    // for as long as the pair ran.
     let turn = !hart.turn.load(Relaxed);
     hart.turn.store(turn, Relaxed);
-    take_lifo(hart)
-        .or_else(|| if turn { pinned().or_else(local) } else { local().or_else(pinned) })
-        .or_else(|| steal(hart))
+    if turn { pinned().or_else(local) } else { local().or_else(pinned) }.or_else(|| steal(hart))
 }
 
 /// The scheduler loop. From here on, everything is message delivery.

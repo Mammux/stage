@@ -45,6 +45,16 @@ crate::messages! {
 }
 
 crate::messages! {
+    /// Naming a domain for the system monitor (a spawn actor request with
+    /// a payload, kept apart from [`SpawnRequest`], which has none).
+    pub request enum NameRequest<'a> {
+        /// Call `domain` (needs MAP) `name`, cut to
+        /// `abi::snapshot::NAME` bytes. Answers `#ok`.
+        Name("name") { cap domain @ 0, payload name },
+    }
+}
+
+crate::messages! {
     /// Requests to the memory actor. Those that name a domain need MAP.
     pub request enum MemoryRequest<'a> {
         /// Map `pages` zeroed pages at `va` with `prot` (`abi::prot`).
@@ -105,6 +115,8 @@ mod tests {
         let w = MemoryRequest::Load { va: 0x2000, domain: CapSlot(4), data: b"elf" }.encode();
         assert_eq!((w.message.tag, w.message.data[0], w.payload), (tag!("load"), 0x2000, &b"elf"[..]));
         assert_eq!(MemoryRequest::Sync.encode().message.tag, tag!("sync"));
+        let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();
+        assert_eq!((w.message.tag, w.message.caps[0], w.payload), (tag!("name"), CapSlot(4), &b"clock"[..]));
     }
 
     #[test]

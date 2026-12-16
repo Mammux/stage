@@ -212,7 +212,7 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.copied().unwrap_or(Args::empty());
         // SAFETY: set by `handle` for this run, which is the only one.
         let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
-        if display != NO_CAP && crate::gui::give_display(actor, dom, display).is_err() {
+        if display != NO_CAP && crate::gui::give_display(actor, dom, display, label).is_err() {
             let _ = rt::drop_cap(actor);
             let _ = rt::drop_cap(dom);
             return Err("no display for it");

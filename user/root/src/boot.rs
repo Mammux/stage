@@ -58,7 +58,7 @@ const UART_MMIO: CapSlot = CapSlot(5);
 pub const SELF: CapSlot = CapSlot(6);
 pub const ROOT_DOMAIN: CapSlot = CapSlot(7);
 /// The kernel's trace service (milestone 8).
-const TRACER: CapSlot = CapSlot(8);
+pub const TRACER: CapSlot = CapSlot(8);
 // Only with a disk or a network card:
 pub(crate) const DMA: CapSlot = CapSlot(9);
 // Only with a disk (the register capability moves to a new slot each time
@@ -415,6 +415,11 @@ pub async fn load_elf(elf: &[u8], name: &str, parent: CapSlot, kmem: u64, slice_
 /// [`load_elf`] into a domain made with `opts` (budgets, a banker).
 pub async fn load_elf_with(elf: &[u8], name: &str, opts: DomainOpts) -> Result<(CapSlot, CapSlot), Error> {
     let dom = Spawn(SPAWN).domain(opts).await?;
+    // Its name for the system monitor (the file name, without a `HOST:`),
+    // sent one-way so that this future stays small.
+    let short = name.rsplit(':').next().unwrap_or(name);
+    let named = rt::domain::NameRequest::Name { domain: dom, name: short.as_bytes() }.encode();
+    let _ = rt::send_buf(SPAWN, NO_CAP, &named.message, named.payload);
     let started = async {
         let entry = load(elf, dom).map_err(|e| {
             println!("root: {}: {}", name, e);

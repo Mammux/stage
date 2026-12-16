@@ -91,6 +91,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "winrestart" => shell_demo(cx, done, tb, abi::boot::WINRESTART_TEST),
         "embed" => shell_demo(cx, done, tb, abi::boot::EMBED_TEST),
         "clock" => shell_demo(cx, done, tb, abi::boot::CLOCK_TEST),
+        "monitor" => shell_demo(cx, done, tb, abi::boot::MONITOR_TEST),
         "drawlist" => shell_demo(cx, done, tb, abi::boot::DRAWLIST_TEST),
         "rwindow" => shell_demo(cx, done, tb, abi::boot::RWINDOW_TEST),
         "bench" => bench_demo(cx, done, tb),
@@ -504,6 +505,8 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     let dom = Domain::new().expect("out of memory");
     // The root domain has no kernel-memory limit (it loads every program).
     dom.kmem_left.store(i64::MAX, core::sync::atomic::Ordering::SeqCst);
+    dom.kmem_quota.store(i64::MAX, core::sync::atomic::Ordering::SeqCst);
+    dom.set_name(b"root");
     let h = dom.load_image(USER_IMAGE).expect("bad user image");
     let archive = &ARCHIVE.0;
     let base = virt_to_phys(archive.as_ptr() as usize);

@@ -46,7 +46,12 @@ the host and under loom.
   An actor of a domain with a home hart is queued on that hart's pinned
   queue, which no other hart steals from, and a wake-up from another hart
   sends an IPI if the home hart is idle. The scheduler alternates between
-  the pinned queue and the run queue. The network stack shards use this
+  the pinned queue and the run queue on the picks it makes from them, not
+  on LIFO picks: when it flipped on every pick, a program and the console
+  it flushes after each round (`burn`) took the LIFO slot three times and
+  then the queues once, always on the same turn, and the compositor,
+  pinned to hart 0, waited until the program ended (found with the system
+  monitor). The network stack shards and the compositor use home harts
   (see [network.md](network.md)).
 
 ## Waking and stealing

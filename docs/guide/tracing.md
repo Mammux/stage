@@ -18,6 +18,15 @@ stage> trace dump
 has written everything else. Boot with `trace=on` to record from the
 start. Each hart keeps its last 4,096 events.
 
+## Live, in a window
+
+In the terminal window (`cargo xtask run --gui`), `run monitor &` opens
+the system monitor: each hart's load, the busiest domains with their
+mailboxes, CPU and budgets, and the messages per second between domains,
+counted from the same rings once a second. It turns recording on if it
+is off. Its capability to the trace service only reads: it cannot stop,
+dump or clear the trace.
+
 ## As graphs
 
 `cargo xtask trace` boots the shell with tracing on, types `run hello`
