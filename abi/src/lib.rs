@@ -68,6 +68,7 @@ pub const fn window_index(s: CapSlot) -> Option<u32> {
 /// 32 bits), `t2`/`t3` an optional buffer pointer and length. Result in
 /// `a0` (0 or a negative [`Error`]), second value in `a1`.
 pub mod disk;
+pub mod snapshot;
 
 pub mod syscall {
     pub const SEND: usize = 0;

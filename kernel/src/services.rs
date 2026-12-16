@@ -92,6 +92,15 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 _ => Err(Error::BadCap),
             },
+            // `#name` with a domain capability (MAP) and the name as
+            // payload: what the system monitor calls the domain.
+            t if t == tag!("name") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::MAP != 0 => {
+                    dom.set_name(env.payload.as_deref().unwrap_or(&[]));
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
             t if t == tag!("kill") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
                     dom.destroy();
@@ -141,6 +150,7 @@ pub fn budget(dom: &Domain, cpu_ms: u64, pages: u64, kmem: u64, slice_ms: u64, b
     }
     if kmem != 0 {
         dom.kmem_left.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
+        dom.kmem_quota.store(kmem.min(i64::MAX as u64) as i64, core::sync::atomic::Ordering::SeqCst);
     }
     if let Some(Cap::Actor(a)) = banker {
         *dom.banker.lock() = Some(actor::ActorRef::new(a.id()));

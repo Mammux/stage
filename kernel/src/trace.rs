@@ -212,11 +212,138 @@ fn names() {
     }
 }
 
+/// Messages between domains in the rings since `cursors` (one per hart),
+/// which move to the rings' heads: the busiest [`abi::snapshot::MAX_FLOWS`].
+fn flows(cursors: &mut Vec<usize>) -> Vec<abi::snapshot::Flow> {
+    use abi::snapshot::{Flow, INTERRUPTS, MAX_FLOWS};
+    let mut out: Vec<Flow> = Vec::new();
+    let Some(rings) = RINGS.get() else { return out };
+    cursors.resize(rings.len(), 0);
+    let dom = |w: u64| if w == IRQ { INTERRUPTS } else { (w >> 32) as u32 };
+    for (r, cursor) in rings.iter().zip(cursors.iter_mut()) {
+        let head = r.head.load(Acquire);
+        // `#start` and `#dump` empty the rings.
+        if head < *cursor {
+            *cursor = 0;
+        }
+        let events = r.events.get();
+        for i in (*cursor).max(head.saturating_sub(RING))..head {
+            // SAFETY: the ring is never freed; a slot its hart is writing
+            // now reads as a torn event, which only miscounts one flow.
+            let e = unsafe { core::ptr::read_volatile(&(&*events)[i % RING]) };
+            if e.seq == 0 && e.target == 0 {
+                continue;
+            }
+            let (from, to) = (dom(e.sender), dom(e.target));
+            match out.iter_mut().find(|f| f.from == from && f.to == to) {
+                Some(f) => f.count += 1,
+                None => out.push(Flow { from, to, count: 1 }),
+            }
+        }
+        *cursor = head;
+    }
+    out.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.from.cmp(&b.from)).then(a.to.cmp(&b.to)));
+    out.truncate(MAX_FLOWS);
+    out
+}
+
+/// The system monitor's view (`#snapshot(first, record)`): harts,
+/// domains from number `first` on, and, in the first part, the flows
+/// since the last snapshot. `record` turns recording on if it is off.
+/// The layout is `abi::snapshot`'s.
+fn snapshot(first: usize, record: bool, cursors: &mut Vec<usize>) -> alloc::boxed::Box<[u8]> {
+    use abi::snapshot as s;
+    if record {
+        ENABLED.store(true, SeqCst);
+    }
+    // Every domain with a live actor, the kernel's actors as domain 0.
+    let mut domains: Vec<s::Domain> = Vec::new();
+    let mut seen = |id: u32, d: Option<&alloc::sync::Arc<crate::domain::Domain>>, queued: u32| {
+        let i = match domains.iter().position(|x| x.id == id) {
+            Some(i) => i,
+            None => {
+                domains.push(match d {
+                    Some(d) => d.stats(),
+                    None => s::Domain {
+                        id: s::KERNEL,
+                        cpu_left: s::UNLIMITED,
+                        pages_left: s::UNLIMITED32,
+                        kmem_quota: s::UNLIMITED32,
+                        name: s::name_bytes(b"kernel"),
+                        ..Default::default()
+                    },
+                });
+                domains.len() - 1
+            }
+        };
+        let x = &mut domains[i];
+        x.actors = x.actors.saturating_add(1);
+        x.queued = x.queued.saturating_add(queued);
+        x.deepest = x.deepest.max(queued);
+    };
+    crate::actor::each(|a| {
+        let q = a.mailbox.len() as u32;
+        match &a.domain {
+            Some(d) => seen(d.id, Some(d), q),
+            None => seen(s::KERNEL, None, q),
+        }
+    });
+    domains.sort_unstable_by_key(|d| d.id);
+    let harts = sched::harts();
+    let nh = harts.len().min(sched::MAX_HARTS);
+    let fl = if first == 0 { flows(cursors) } else { Vec::new() };
+    let first = first.min(domains.len());
+    let n = (domains.len() - first).min(s::room(nh, fl.len()));
+    let h = s::Header {
+        version: s::VERSION,
+        flags: if ENABLED.load(Relaxed) { s::RECORDING } else { 0 },
+        harts: nh as u8,
+        flows: fl.len() as u8,
+        domains_total: domains.len() as u16,
+        first: first as u16,
+        domains: n as u16,
+        actors: crate::actor::live() as u16,
+        now: crate::arch::time(),
+        timebase: crate::timer::timebase(),
+    };
+    let mut buf = alloc::vec![0u8; abi::PAYLOAD_MAX];
+    let mut w = s::Writer::new(&mut buf, &h);
+    for hart in &harts[..nh] {
+        w.hart(&s::Hart { busy: hart.busy.load(Relaxed), delivered: hart.delivered.load(Relaxed) });
+    }
+    for f in &fl {
+        w.flow(f);
+    }
+    for d in &domains[first..first + n] {
+        w.domain(d);
+    }
+    let len = w.len();
+    buf.truncate(len);
+    buf.into_boxed_slice()
+}
+
 /// Behaviour of the trace service: `#start` (empty the rings and record),
-/// `#stop`, `#dump` (print the rings and empty them; answers `#ok(events)`).
+/// `#stop`, `#dump` (print the rings and empty them; answers `#ok(events)`)
+/// and `#snapshot(first, record)` (the system monitor's view, answered
+/// `#snapshot` with an `abi::snapshot` payload).
+///
+/// Only `#snapshot` is open to a badged capability: the root actor gives
+/// the monitor app one, so it can watch the system without stopping,
+/// dumping or clearing the trace.
 pub fn behaviour() -> impl FnMut(&mut crate::actor::Ctx, crate::actor::Envelope) + Send {
-    use abi::{tag, Message};
+    use abi::{tag, Error, Message};
+    let mut cursors: Vec<usize> = Vec::new();
     move |cx, mut env| {
+        if env.msg.tag == tag!("snapshot") {
+            let Some(r) = env.reply.take() else { return };
+            let payload = snapshot(env.msg.data[0] as usize, env.msg.data[1] != 0, &mut cursors);
+            r.send_with(Message::new(tag!("snapshot")), [None, None], None, Some(payload), None);
+            return;
+        }
+        if env.badge != 0 {
+            let _ = cx.reply(&mut env, Message::with(tag!("error"), [Error::BadCap.code() as u64]));
+            return;
+        }
         let n = match env.msg.tag {
             t if t == tag!("start") => {
                 if let Some(rings) = RINGS.get() {

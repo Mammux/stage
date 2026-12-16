@@ -50,6 +50,8 @@ pub struct Hart {
     seq: AtomicU64,
     rng: AtomicU64,
     pub delivered: AtomicU64,
+    /// Ticks spent in user handlers (the system monitor's CPU graph).
+    pub busy: AtomicU64,
     pub steals: AtomicU64,
     /// This hart's timer queue. Touched by actor handlers on this hart and
     /// by its timer interrupt, which never interrupts a handler.
@@ -91,6 +93,7 @@ impl Hart {
             seq: AtomicU64::new(0),
             rng: AtomicU64::new(0x9E37_79B9_7F4A_7C15 ^ (id as u64 + 1)),
             delivered: AtomicU64::new(0),
+            busy: AtomicU64::new(0),
             steals: AtomicU64::new(0),
             // Room for every actor that could be pinned here, so that a
             // wake-up from an interrupt never allocates.
