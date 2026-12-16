@@ -279,13 +279,19 @@ fn take_lifo(hart: &Hart) -> Option<ActorId> {
 }
 
 fn next(hart: &Hart) -> Option<ActorId> {
+    if let Some(id) = take_lifo(hart) {
+        return Some(id);
+    }
     let pinned = || hart.pinned.lock().pop_front().map(ActorId::unpack);
     let local = || hart.runq.pop().map(ActorId::unpack).or_else(|| hart.overflow.lock().pop_front().map(ActorId::unpack));
+    // The turn flips only on picks from the queues: flipped on LIFO picks
+    // too, a pair that fills the LIFO slot (a program and the console it
+    // flushes, `LIFO_LIMIT` picks then one from the queues) always came
+    // back to the same turn, and the pinned queue (the compositor) waited
+    // for as long as the pair ran.
     let turn = !hart.turn.load(Relaxed);
     hart.turn.store(turn, Relaxed);
-    take_lifo(hart)
-        .or_else(|| if turn { pinned().or_else(local) } else { local().or_else(pinned) })
-        .or_else(|| steal(hart))
+    if turn { pinned().or_else(local) } else { local().or_else(pinned) }.or_else(|| steal(hart))
 }
 
 /// The scheduler loop. From here on, everything is message delivery.
