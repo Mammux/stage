@@ -64,6 +64,10 @@ static mut REMOTE: Option<usize> = None;
 /// The `#run` came from a desktop shell (the terminal window).
 static mut DESKTOP: bool = false;
 
+/// For a peer's `#run` from its desktop shell, the peer's display
+/// (remote windows), which the program gets before `#start`.
+static mut PEER_DISPLAY: CapSlot = NO_CAP;
+
 fn failed(k: CapSlot, why: &str) {
     let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
 }
@@ -130,14 +134,17 @@ pub fn start(d: &Delivery, remote: Option<usize>) {
         *core::ptr::addr_of_mut!(DESKTOP) = remote.is_none() && d.badge == crate::boot::ROOT_DESKTOP;
     }
     let keep = |c: CapSlot| if c != NO_CAP { rt::keep(c).unwrap_or(NO_CAP) } else { NO_CAP };
-    // A peer's domain capability would mean nothing here.
+    // A peer's domain capability would mean nothing here; from a peer,
+    // caps[1] is its display instead (remote windows).
     let (given, parent) = (keep(d.caps[0]), if remote.is_some() { NO_CAP } else { keep(d.caps[1]) });
+    unsafe { *core::ptr::addr_of_mut!(PEER_DISPLAY) = if remote.is_some() { keep(d.caps[1]) } else { NO_CAP } };
     *running = true;
     let (fs, console) = (Fs(crate::boot::disk_fs()), crate::boot::b().console);
     if crate::boot::exec().spawn(run(fs, cont, given, parent, console)).is_err() {
         *running = false;
         failed(cont, "busy");
-        for c in [given, parent] {
+        let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
+        for c in [given, parent, display] {
             if c != NO_CAP {
                 let _ = rt::drop_cap(c);
             }
@@ -200,6 +207,13 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
         // SAFETY: set by `handle` for this run, which is the only one.
         let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.copied().unwrap_or(Args::empty());
+        // SAFETY: set by `handle` for this run, which is the only one.
+        let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
+        if display != NO_CAP && crate::gui::give_display(actor, dom, display).is_err() {
+            let _ = rt::drop_cap(actor);
+            let _ = rt::drop_cap(dom);
+            return Err("no display for it");
+        }
         if let Some(i) = remote {
             // The relay takes the peer's console, its continuation and the
             // domain, and starts the program (`relay.rs`).
@@ -240,7 +254,9 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         }
     }
     // `parent` is the caller's; a link's guest domain stays with the link.
-    for c in [given, parent] {
+    // A peer's display that was not handed on goes too.
+    let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
+    for c in [given, parent, display] {
         if c != NO_CAP {
             let _ = rt::drop_cap(c);
         }

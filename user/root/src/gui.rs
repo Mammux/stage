@@ -296,6 +296,33 @@ pub async fn revoke_display(id: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Whether there is a compositor to open windows on.
+pub fn has_display() -> bool {
+    unsafe { COMP != NO_CAP }
+}
+
+/// A display labelled `name` for a program a linked instance runs for a
+/// desktop shell here (remote windows): as [`display_for`], with GRANT,
+/// so that the bridge can pass it on.
+pub async fn display_for_peer(name: &str) -> Result<CapSlot, Error> {
+    let (display, id) = display_for(name).await?;
+    let _ = rt::drop_cap(display);
+    rt::mint(labels()[id as usize].forward, 0, rights::SEND | rights::GRANT)
+}
+
+/// Give a program that a linked instance's desktop shell runs here the
+/// GUI set-up before its `#start` (remote windows): `display` is that
+/// instance's display, through the bridge, and the rest is ours: the
+/// memory actor, its own domain and actor, the timer and the wall clock.
+pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot) -> Result<(), Error> {
+    use rt::program::Setup;
+    rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
+    let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
+    rt::send(actor, NO_CAP, &own.encode().message)?;
+    rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    Ok(())
+}
+
 /// A program that a desktop shell runs (the clock app), between loading
 /// and `#start`: a display labelled with its name, the memory actor, its
 /// own domain and actor, the timer and the wall-clock epoch. Nothing if
@@ -342,6 +369,7 @@ pub async fn test() {
         clock_test().await
     } else if t & boot::DRAWLIST_TEST != 0 {
         drawlist_test().await
+
     } else {
         // The screen is shown: open a terminal on it.
         if unsafe { COMP } != NO_CAP {

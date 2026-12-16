@@ -508,11 +508,29 @@ fn runner(d: &Delivery) {
     }
 }
 
+/// A desktop shell's `#runon` waiting for its display (remote windows):
+/// the link, the command, the console and the continuation.
+struct RunOn {
+    busy: bool,
+    link: usize,
+    line: [u8; 128],
+    len: usize,
+    console: CapSlot,
+    cont: CapSlot,
+}
+
+static mut RUN_ON: RunOn = RunOn { busy: false, link: 0, line: [0; 128], len: 0, console: NO_CAP, cont: NO_CAP };
+
 /// `#runon` from a shell: payload `HOST COMMAND`, caps[0] the console to
 /// give the program (a session's `tty`), or none for ours. The command
 /// goes to `HOST`'s runner as `#run`, with the shell's continuation, so
 /// the program's answer reaches the shell from there. Any client that
 /// may `#run` may run on a linked instance.
+///
+/// Remote windows: from a desktop shell (the terminal window, badge
+/// `ROOT_DESKTOP`) the `#run` also carries, in caps[1], a display
+/// labelled `HOST:PROGRAM` (`gui::display_for_peer`), so a graphical
+/// program there opens its window here, through the bridge.
 fn run_on(d: &Delivery) {
     // SAFETY: the payload belongs to this delivery.
     let line = unsafe { d.payload() };
@@ -539,13 +557,71 @@ fn run_on(d: &Delivery) {
         let _ = rt::drop_cap(console);
         return;
     };
+    let ro = unsafe { &mut *core::ptr::addr_of_mut!(RUN_ON) };
+    if d.badge == crate::boot::ROOT_DESKTOP && crate::gui::has_display() && !ro.busy {
+        let link = links().table.iter().position(|x| core::ptr::eq(x, l)).unwrap_or(0);
+        let n = line.len().min(ro.line.len());
+        ro.line[..n].copy_from_slice(&line[..n]);
+        (ro.busy, ro.link, ro.len, ro.console, ro.cont) = (true, link, n, console, cont);
+        if crate::boot::exec().spawn(run_on_desktop()).is_ok() {
+            return;
+        }
+        ro.busy = false;
+    }
+    send_run(l.run, cont, console, NO_CAP, cmd);
+}
+
+/// Send `#run` with `cmd` to a peer's runner; the capabilities have
+/// GRANT, so they are copied: ours go.
+fn send_run(run: CapSlot, cont: CapSlot, console: CapSlot, display: CapSlot, cmd: &[u8]) {
     let mut m = Message::new(tag!("run"));
-    m.caps[0] = console;
-    if rt::send_buf(l.run, cont, &m, cmd).is_err() {
+    m.caps = [console, display];
+    if rt::send_buf(run, cont, &m, cmd).is_err() {
         let _ = rt::send_buf(cont, NO_CAP, &Message::new(tag!("failed")), b"the link is busy or gone");
     }
-    // With GRANT, so copied: ours goes.
-    let _ = rt::drop_cap(console);
+    for c in [console, display] {
+        if c != NO_CAP {
+            let _ = rt::drop_cap(c);
+        }
+    }
+}
+
+/// The desktop shell's `#runon` in `RUN_ON`: a display labelled
+/// `HOST:PROGRAM` for it, then the `#run`.
+async fn run_on_desktop() {
+    let (link, host_len) = {
+        let ro = unsafe { &*core::ptr::addr_of!(RUN_ON) };
+        (ro.link, ro.line[..ro.len].iter().position(|&c| c == b' ').unwrap_or(ro.len))
+    };
+    let display = {
+        let ro = unsafe { &*core::ptr::addr_of!(RUN_ON) };
+        let mut label = [0u8; 24];
+        let cmd = ro.line[..ro.len].get(host_len + 1..).unwrap_or(&[]).trim_ascii();
+        let prog = cmd.split(|&c| c == b' ').next().unwrap_or(&[]);
+        let mut n = 0;
+        for &c in ro.line[..host_len].iter().chain(b":").chain(prog) {
+            if n < label.len() {
+                label[n] = c;
+                n += 1;
+            }
+        }
+        let label = core::str::from_utf8(&label[..n]).unwrap_or("remote");
+        crate::gui::display_for_peer(label).await.unwrap_or(NO_CAP)
+    };
+    let ro = unsafe { &mut *core::ptr::addr_of_mut!(RUN_ON) };
+    ro.busy = false;
+    let l = &links().table[link];
+    let cmd = ro.line[..ro.len].get(host_len + 1..).unwrap_or(&[]).trim_ascii();
+    if l.state != State::Up || l.run == NO_CAP {
+        let _ = rt::send_buf(ro.cont, NO_CAP, &Message::new(tag!("failed")), b"the link is gone");
+        for c in [ro.console, display] {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+        return;
+    }
+    send_run(l.run, ro.cont, ro.console, display, cmd);
 }
 
 /// Link `i`'s peer's name, for messages.
