@@ -24,6 +24,7 @@ pub mod grant;
 pub mod gpu;
 pub mod input;
 pub mod link;
+pub mod manifest;
 pub mod names;
 pub mod program;
 pub mod proxy;

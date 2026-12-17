@@ -11,5 +11,8 @@ SECTIONS
     . = ALIGN(4096);
     .data : { *(.data .data.* .sdata .sdata.*) }
     .bss : { *(.bss .bss.* .sbss .sbss.*) }
+    /* The capability manifest (rt::manifest!): read by the root actor
+       from the file, never loaded. */
+    .stage.manifest 0 (INFO) : { KEEP(*(.stage.manifest)) }
     /DISCARD/ : { *(.eh_frame .eh_frame_hdr .comment) }
 }

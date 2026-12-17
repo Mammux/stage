@@ -27,9 +27,10 @@ crate::messages! {
 }
 
 crate::messages! {
-    /// To a graphical program, before `#start` (the clock app): what it
-    /// needs besides a console. Sent by the root actor to programs that
-    /// a desktop shell (the terminal's) runs.
+    /// To a program, before `#start`: what its manifest
+    /// ([`crate::manifest`]) asks for besides a console. `Display`, `Own`
+    /// and `Clock` (manifest `window`) come only when a desktop shell (the
+    /// terminal's) runs it.
     pub request enum Setup {
         /// A display capability, labelled with the program's name, and the
         /// memory actor, for its surface.
@@ -45,19 +46,24 @@ crate::messages! {
         /// under.
         Shells("shells") { cap shells @ 0, cap domain @ 1 },
         /// The trace service, through a capability that may only
-        /// `#snapshot` (badge `abi::snapshot::OBSERVER`): for the monitor
-        /// app alone.
+        /// `#snapshot` (badge `abi::snapshot::OBSERVER`): for a program
+        /// whose manifest lists `observe` (the monitor app).
         Observe("observe") { cap tracer @ 0 },
         /// For starting actors of its own (worker actors, `pprimes`): the
         /// spawn actor through a capability that may only start, stop and
         /// watch actors (badge `abi::spawn::ACTORS`), its own domain with
-        /// SPAWN and GRANT, and how many harts there are. Sent to every
-        /// program the root actor runs from a disk.
+        /// SPAWN and GRANT, and how many harts there are. For a program whose
+        /// manifest lists `workers` (see [`crate::manifest`]).
         Workers("workers") { word harts @ 0, cap spawn @ 0, cap domain @ 1 },
         /// The kernel's timer actor (SEND only), for `#after`: time-outs
-        /// and sleeps. Sent to every program the root actor runs from a
-        /// disk, after `Workers`.
+        /// and sleeps (manifest `timer`).
         Timer("timer") { cap timer @ 0 },
+        /// The program's own read-write directory, `data/NAME` on the
+        /// disk (manifest `data`).
+        Data("data") { cap dir @ 0 },
+        /// A read-only view of directory `dir` number `index` of its
+        /// manifest (`dir PATH`).
+        Dir("dir") { word index @ 0, cap dir @ 0 },
     }
 }
 
@@ -123,6 +129,10 @@ mod tests {
         assert_eq!((m.tag, m.data[0], m.caps[0], m.caps[1]), (tag!("workers"), 4, CapSlot(12), CapSlot(13)));
         let m = Setup::Timer { timer: CapSlot(5) }.encode().message;
         assert_eq!((m.tag, m.caps[0]), (tag!("timer"), CapSlot(5)));
+        let m = Setup::Data { dir: CapSlot(6) }.encode().message;
+        assert_eq!((m.tag, m.caps[0]), (tag!("data"), CapSlot(6)));
+        let m = Setup::Dir { index: 1, dir: CapSlot(7) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps[0]), (tag!("dir"), 1, CapSlot(7)));
         let m = Setup::Shells { shells: CapSlot(10), domain: CapSlot(11) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("shells"), [CapSlot(10), CapSlot(11)]));
         let m = Shells::Shell { terminal: CapSlot(12), domain: CapSlot(13) }.encode().message;
