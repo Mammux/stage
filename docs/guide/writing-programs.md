@@ -79,32 +79,46 @@ when the answer comes. Use the same pattern for any long computation.
 
 One actor runs on one hart at a time, so a program that wants several
 harts starts more actors. Before `#start`, every program gets
-`Setup::Workers`: the number of harts and what it needs to start actors
-in its own domain. Collect it with `rt::program::Workers::take` in the
-handler and start each actor with `workers.start(entry, state)`, where
-`entry` is the program's own handler entry (`_start as *const () as
-u64`) and `state` tells the handler which actor it is running as.
-`user/pprimes` is the example:
+`Setup::Workers`, the number of harts and what it needs to start actors
+in its own domain, and `Setup::Timer`, the kernel's timer. Collect both
+with `rt::program::Workers::take` in the handler. `user/pprimes` is the
+example:
 
+* **Say what the workers do as a trait.** `rt::actor!` turns
+  `fn block(lo: u64, hi: u64, round: u64, trouble: u64) -> (u64, u64,
+  Bytes<PAYLOAD_MAX>)` into a `Sieve` trait, which a worker implements,
+  and a `SieveClient` the main actor asks with
+  `SieveClient(cap).block(..).await`. A worker's handler is one line,
+  `Worker.serve(d)`; no tags or data words by hand.
+* **Let a team start and restart them.** An `rt::team::Team` starts each
+  worker from an entry (the program's own `_start`) and a state word
+  that tells the handler which actor it runs as, watches them, and
+  restarts one that dies: `team.add(_start, i + 1, Restart::Permanent)`,
+  `team.start(&workers)`, and `team.handle(d)` in the handler.
 * The actors share the program's memory but can run at the same time on
   different harts, so a worker must not touch the main actor's statics.
-  Its handler works from the message and answers it; `pprimes`'s workers
-  are plain functions with no executor.
-* The main actor asks each worker with `rt::send(worker, REPLY_NEW, ..)`
-  and recognises the answers by their badge in its handler, so it never
-  waits on one worker while others answer. It keeps two requests queued
-  at each worker, so a worker has the next one while its last answer
-  travels.
+* **One task per request.** The main actor picks a worker from the team
+  (`team.pick(2)`: the least busy, at most two requests each, so a
+  worker has the next one while its last answer travels) and spawns an
+  `rt::exec` task that asks, files the answer and ends. It never waits on
+  one worker while others answer, and a task holds one ask, well inside
+  the four an `exec` task can wait for.
+* **Time out.** Each ask runs inside `rt::exec::within(timer, ticks,
+  ..)`: a worker that keeps a request unanswered for a second is stopped
+  with `team.kill(i)` and restarted, and the request is asked again. A
+  request whose worker died breaks with `#broken`, and is asked again
+  too, so `run pprimes 5000 4 crash` and `hang` print exactly what
+  `primes` does.
 * Work cut into requests of a few milliseconds spreads by itself: once a
   hart's run queue holds more than one woken worker, an idle hart steals
-  them. 100,000 primes take a quarter of the time with four workers on
-  four harts (`demo=shell pprimes`).
+  them. 100,000 primes take about a third of the time with four workers
+  on four harts (`demo=shell pprimes`).
 * Answers come back in any order. `pprimes` keeps a bounded window of
   blocks, prints a block once every block below it is printed, and hands
   out nothing past the window, so a slow worker holds the others up
   rather than filling memory.
-* The workers end once nothing refers to them: drop their capabilities,
-  and the `Workers` ones (`drop_caps`), before answering `#exited`.
+* Before answering `#exited`, `team.stop()` the workers and drop the
+  `Workers` capabilities (`drop_caps`).
 
 ## Putting it on the disk
 
