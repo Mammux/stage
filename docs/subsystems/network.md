@@ -89,6 +89,15 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   actors), with 32 messages of credit of its own. Up to 255 routes.
 * **Statistics-only clients.** A client capability with badge bit 61
   (`STATS_BADGE`) may only `#ping` and ask for statistics.
+* **Program clients.** A client capability with badge bit 60
+  (`PROGRAM_BADGE`), which root grants a disk program whose manifest
+  lists `service("net")`, may only `#connect` and `#ping`. Each such
+  badge may have 16 connections open at once (32 programs at once);
+  past that `#connect` answers `Full`.
+* **Dead holders.** When an event for a routed or actively opened
+  connection cannot be sent because its holder has died (a program that
+  ended without closing it), the stack resets the connection at the end
+  of that handler run. `#routestats` counts these as its third word.
 
 * **Active open.** `#connect(ip, port)` to shard 0, with a holder
   capability and a continuation, opens a connection from an ephemeral

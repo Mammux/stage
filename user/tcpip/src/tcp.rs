@@ -154,7 +154,13 @@ pub struct Tcb {
     /// The route its events take instead of the listener (`#route`): the
     /// index + 1 in `Tcp::routes`, 0 for none.
     route: u8,
-    _pad2: [u8; 2],
+    /// The program client that opened it (`#connect` through a
+    /// `PROGRAM_BADGE` capability): the index + 1 in `Tcp::owners`, 0 for
+    /// none.
+    owner: u8,
+    /// Its holder is gone (an event to it failed with `Dead`): reset it
+    /// at the end of this handler run (`Stack::reap`).
+    doomed: bool,
     /// Acknowledged bytes the listener has not been told about.
     unreported: u32,
     /// Timer wheel links (index + 1), slot (0 = none, 1 + slot) and
@@ -213,6 +219,20 @@ pub const MAX_ROUTES: usize = 255;
 /// Messages a new holder may get before it gives some back with
 /// `#credit(0, n)` through the connection capability.
 pub const ROUTE_CREDIT: i64 = 32;
+
+/// Program clients (capability manifests, `service("net")`) with
+/// connections open at once, and connections each may have.
+pub const MAX_OWNERS: usize = 32;
+pub const OWNER_CONNS: u16 = 16;
+/// Connections whose holder died, reset at the end of a handler run.
+const MAX_DOOMED: usize = 32;
+
+/// A program client and how many connections it has open.
+#[derive(Clone, Copy)]
+pub struct Owner {
+    pub badge: u64,
+    pub conns: u16,
+}
 
 /// A connection's own holder: where its `#data`, `#sent` and `#closed`
 /// go, with credit of its own, so one session cannot use up the
@@ -289,6 +309,12 @@ pub struct Tcp {
     pub routes: [Route; MAX_ROUTES],
     pub routed: u64,
     connects: [Connect; MAX_CONNECTS],
+    pub owners: [Owner; MAX_OWNERS],
+    /// Connections to reset (index + 1, generation): their holder died.
+    doomed: [(u32, u16); MAX_DOOMED],
+    doomed_n: usize,
+    /// Connections reset because their holder died.
+    pub orphans: u64,
     next_port: u16,
     pub connected: u64,
     secret: u64,
@@ -329,6 +355,10 @@ impl Tcp {
             routes: [Route { cap: NO_CAP, credit: 0 }; MAX_ROUTES],
             routed: 0,
             connects: [Connect { conn: 0, gen: 0, reply: NO_CAP }; MAX_CONNECTS],
+            owners: [Owner { badge: 0, conns: 0 }; MAX_OWNERS],
+            doomed: [(0, 0); MAX_DOOMED],
+            doomed_n: 0,
+            orphans: 0,
             next_port: 0,
             connected: 0,
             secret: 0,
@@ -1147,8 +1177,9 @@ impl Stack {
                 Self::q_peek(&tcb(i).rq, 0, &mut buf[..n]);
                 let m = Message::with(tag!("data"), [i as u64, 0, Self::badge(i)]);
                 let cap = self.target(i).0;
-                if rt::send_buf(cap, NO_CAP, &m, &buf[..n]).is_err() {
+                if let Err(e) = rt::send_buf(cap, NO_CAP, &m, &buf[..n]) {
                     self.refund_credit(i);
+                    self.send_failed(i, e);
                     break;
                 }
                 self.q_pop(&mut tcb(i).rq, n);
@@ -1160,8 +1191,9 @@ impl Stack {
                 }
                 let m = Message::with(tag!("sent"), [i as u64, tcb(i).unreported as u64, Self::badge(i)]);
                 let cap = self.target(i).0;
-                if rt::send(cap, NO_CAP, &m).is_err() {
+                if let Err(e) = rt::send(cap, NO_CAP, &m) {
                     self.refund_credit(i);
+                    self.send_failed(i, e);
                     break;
                 }
                 tcb(i).unreported = 0;
@@ -1237,6 +1269,43 @@ impl Stack {
         let _ = rt::send(cap, NO_CAP, &Message::with(tag!("closed"), [i as u64, 0, Self::badge(i)]));
     }
 
+    /// An event for connection `i` could not be sent. If it has a holder
+    /// of its own and that holder is gone (a program that ended without
+    /// closing it), reset the connection at the end of this handler run:
+    /// nobody is left to read or close it.
+    fn send_failed(&mut self, i: usize, e: Error) {
+        let c = tcb(i);
+        if e != Error::Dead || c.route == 0 || c.doomed {
+            return;
+        }
+        c.doomed = true;
+        let t = &mut self.tcp;
+        if t.doomed_n < MAX_DOOMED {
+            t.doomed[t.doomed_n] = (i as u32 + 1, c.gen);
+            t.doomed_n += 1;
+        }
+    }
+
+    /// Reset the connections whose holder died (`send_failed`). One that
+    /// did not fit the list stays doomed and is reset by its next event.
+    pub fn reap(&mut self) {
+        while self.tcp.doomed_n > 0 {
+            self.tcp.doomed_n -= 1;
+            let (k, gen) = self.tcp.doomed[self.tcp.doomed_n];
+            let i = k as usize - 1;
+            let c = tcb(i);
+            if c.gen != gen || !c.doomed || c.state == State::Free {
+                continue;
+            }
+            if c.state != State::TimeWait {
+                let (ip, l, r, nxt) = (c.ip, c.lport, c.rport, c.snd_nxt);
+                self.tcp_segment(ip, l, r, nxt, 0, RST, 0, &[]);
+            }
+            self.tcp.orphans += 1;
+            self.free(i, false);
+        }
+    }
+
     fn free(&mut self, i: usize, tell: bool) {
         let c = tcb(i);
         if c.state == State::Free {
@@ -1262,6 +1331,11 @@ impl Stack {
         }
         self.unroute(i);
         let c = tcb(i);
+        if c.owner > 0 {
+            let o = &mut self.tcp.owners[c.owner as usize - 1];
+            o.conns = o.conns.saturating_sub(1);
+            c.owner = 0;
+        }
         c.state = State::Free;
         c.in_pend = false;
         c.sq.head = self.tcp.conn_free;
@@ -1437,10 +1511,14 @@ impl Stack {
                 if c.rq.len == 0 && self.ring_of(i).is_none() && self.take_credit(i) {
                     let cap = self.target(i).0;
                     let m = Message::with(tag!("data"), [i as u64, 0, Self::badge(i)]);
-                    taken = rt::send_buf(cap, NO_CAP, &m, data).is_ok();
-                    if !taken {
-                        self.refund_credit(i);
-                    }
+                    taken = match rt::send_buf(cap, NO_CAP, &m, data) {
+                        Ok(_) => true,
+                        Err(e) => {
+                            self.refund_credit(i);
+                            self.send_failed(i, e);
+                            false
+                        }
+                    };
                 }
                 if !taken && self.q_push(&mut tcb(i).rq, data).is_ok() {
                     taken = true;
@@ -1531,11 +1609,24 @@ impl Stack {
     /// ip, port, badge)` with the connection capability once the handshake
     /// is done, or `#error(Dead)` after a reset or `SYN_RETRIES`
     /// retransmissions. A failure to start answers at once.
-    pub fn tcp_connect(&mut self, ip: u32, port: u16, holder: CapSlot, reply: CapSlot) -> Result<(), Error> {
+    ///
+    /// `owner` is the badge of a program client (`PROGRAM_BADGE`), which
+    /// may have `OWNER_CONNS` connections open at once.
+    pub fn tcp_connect(&mut self, ip: u32, port: u16, holder: CapSlot, reply: CapSlot, owner: Option<u64>) -> Result<(), Error> {
         if reply == NO_CAP || holder == NO_CAP || port == 0 {
             return Err(Error::BadCap);
         }
         let slot = self.tcp.connects.iter().position(|c| c.conn == 0).ok_or(Error::Full)?;
+        let (owner, badge) = match owner {
+            None => (0, 0),
+            Some(b) => {
+                let o = self.tcp.owners.iter().position(|o| o.conns > 0 && o.badge == b).or_else(|| self.tcp.owners.iter().position(|o| o.conns == 0)).ok_or(Error::Full)?;
+                if self.tcp.owners[o].conns >= OWNER_CONNS {
+                    return Err(Error::Full);
+                }
+                (o + 1, b)
+            }
+        };
         let route = self.tcp.routes.iter().position(|r| r.cap == NO_CAP).ok_or(Error::Full)?;
         // A local port no connection to this peer uses.
         let mut lport = 0;
@@ -1569,6 +1660,12 @@ impl Stack {
         let c = tcb(i);
         c.state = State::SynSent;
         c.route = route as u8 + 1;
+        if owner > 0 {
+            let o = &mut self.tcp.owners[owner - 1];
+            o.badge = badge;
+            o.conns += 1;
+            c.owner = owner as u8;
+        }
         c.ip = ip;
         c.rport = port;
         c.lport = lport;

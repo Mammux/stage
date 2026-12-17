@@ -70,9 +70,16 @@
 //!   credit of their own; the holder gives credit back with `#credit(0,
 //!   n)` through the connection capability. Up to 255 routed connections
 //!   at once (`Full` past that). `#routestats`: `(connections ever
-//!   routed, routes in use)`.
+//!   routed, routes in use, connections reset because their holder
+//!   died)`.
 //! - A client capability with the `STATS_BADGE` bit may only `#ping` and
 //!   ask for statistics; anything else is refused with `BadCap`.
+//! - A client capability with the `PROGRAM_BADGE` bit (what the root
+//!   actor grants a program whose manifest lists `service("net")`) may
+//!   only `#connect` and `#ping`, and have `tcp::OWNER_CONNS` connections
+//!   open at once (`Full` past that; up to `tcp::MAX_OWNERS` such
+//!   clients). A connection whose holder has died (an event to it fails
+//!   with `Dead`: the program ended without closing it) is reset.
 //! - `#lossy(n)`: for testing, throw away every `n`th TCP data segment
 //!   this stack sends (0 turns it off), so retransmission has work to do.
 #![no_std]
@@ -98,6 +105,12 @@ const LISTENERS: usize = 8;
 /// step 2): `#ping`, `#stats` and the other `*stats` only. Root mints it
 /// as `CLIENT | STATS_BADGE | n`; never on a connection capability.
 pub const STATS_BADGE: u64 = 1 << 61;
+
+/// The badge bit of a program's client capability (capability manifests,
+/// `service("net")`): `#connect` and `#ping` only, with a limit on open
+/// connections per badge. Root mints it as `CLIENT | PROGRAM_BADGE | n`
+/// with a number of its own for each program.
+pub const PROGRAM_BADGE: u64 = 1 << 60;
 
 struct Pending {
     next_hop: u32,
@@ -583,6 +596,7 @@ fn stack(state: usize, d: &Delivery) {
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
     s.ring_wakes();
     s.fring_wake();
+    s.reap();
 }
 
 fn handle(_state: usize, d: &Delivery) {
@@ -633,6 +647,13 @@ fn handle(_state: usize, d: &Delivery) {
     if d.badge & (tcp::CONN_BADGE | STATS_BADGE) == STATS_BADGE
         && ![tag!("ping"), tag!("stats"), tag!("tcpstats"), tag!("ringstats"), tag!("refstats"), tag!("routestats")].contains(&d.tag)
     {
+        if d.reply != NO_CAP {
+            answer(d.reply, Err(Error::BadCap));
+        }
+        return;
+    }
+    // A program may open connections and ping, nothing else.
+    if d.badge & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE && ![tag!("connect"), tag!("ping")].contains(&d.tag) {
         if d.reply != NO_CAP {
             answer(d.reply, Err(Error::BadCap));
         }
@@ -723,7 +744,8 @@ fn handle(_state: usize, d: &Delivery) {
         t if t == tag!("connect") => {
             // Active open (networked messages, step 1). On success the
             // stack keeps the continuation and answers after the handshake.
-            if let Err(e) = s.tcp_connect(d.data[0] as u32, d.data[1] as u16, d.caps[0], d.reply) {
+            let owner = (d.badge & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE).then_some(d.badge);
+            if let Err(e) = s.tcp_connect(d.data[0] as u32, d.data[1] as u16, d.caps[0], d.reply, owner) {
                 answer(d.reply, Err(e));
             }
         }
@@ -755,7 +777,7 @@ fn handle(_state: usize, d: &Delivery) {
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringstats"), [n, sub, comp, wakes, rx]));
         }
         t if t == tag!("routestats") => {
-            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("routestats"), [s.tcp.routed, s.routes_used()]));
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("routestats"), [s.tcp.routed, s.routes_used(), s.tcp.orphans]));
         }
         t if t == tag!("refstats") => {
             let (n, bytes, copied) = s.ref_stats();
