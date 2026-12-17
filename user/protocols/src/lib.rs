@@ -28,6 +28,7 @@ pub mod names;
 pub mod program;
 pub mod proxy;
 pub mod trace;
+pub mod wire;
 
 
 use abi::{CapSlot, Delivery, Error, Message};
@@ -109,6 +110,8 @@ pub enum DecodeError {
     UnknownTag(u64),
     Broken(u64),
     PayloadLength { expected: usize, actual: usize },
+    /// A text field that is not UTF-8.
+    NotUtf8,
 }
 
 /// The payload of `d`, checked against the length the kernel recorded.
