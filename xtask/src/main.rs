@@ -1612,7 +1612,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=term keymap=no", secs: 120, input: enter, expect: "term: all|console shell still answers|the Norwegian text typed came back", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_no_check)) },
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     // The system monitor (see gui::monitor_check).
-    Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
+    Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: granted to monitor: console window observe|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

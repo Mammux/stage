@@ -18,7 +18,11 @@
 //! * the domains, busiest first: their name, actors, messages waiting in
 //!   their mailboxes (and in the fullest), their share of one hart over
 //!   the last second, what is left of a CPU budget (`#exhausted`
-//!   suspends them; they show in red), and their pages;
+//!   suspends them; they show in red), their pages, and what the root
+//!   actor granted a program it ran from the disk, by its manifest
+//!   (`abi::snapshot::grant`: `console` and the rest, such as `window
+//!   observe` for the monitor itself; `-` for the services root started
+//!   itself);
 //! * the flows: messages from one domain to another per second, from the
 //!   kernel's trace rings. The snapshot turns recording on if it is off
 //!   (`monitor notrace` does not; then there are no flows).
@@ -49,7 +53,7 @@ use rt::trace::Tracer;
 const EVENTS: u64 = 1 << 63 | 0x30;
 
 /// The window, in pixels.
-const W: i32 = 560;
+const W: i32 = 800;
 const H: i32 = 424;
 /// The layout's grid: columns 8 pixels apart and rows 16, which leaves
 /// room around the font's smaller cells (`rt::gfx::CHAR_W`, `CHAR_H`).
@@ -77,6 +81,9 @@ const COL_MAIL: i32 = X + 18 * CW;
 const COL_CPU: i32 = X + 30 * CW;
 const COL_BUDGET: i32 = X + 45 * CW;
 const COL_PAGES: i32 = X + 60 * CW;
+const COL_GRANTS: i32 = X + 67 * CW;
+/// Characters of grants shown; longer lists end in `+`.
+const GRANTS_W: usize = ((W - COL_GRANTS) / CW) as usize - 1;
 /// Bars in the table: mailbox and CPU, both 10 cells wide.
 const BAR_W: i32 = 10 * CW;
 
@@ -352,7 +359,7 @@ fn draw_harts<D: Draw>(c: &mut D) {
 fn draw_table<D: Draw>(c: &mut D) {
     let s = &st().s;
     c.fill(Rect::new(0, TABLE_Y - 4, W, FLOWS_Y - TABLE_Y), BACKGROUND);
-    let cols = [(COL_NAME, "domain"), (COL_ACT, "act"), (COL_MAIL, "mail"), (COL_CPU, "cpu"), (COL_BUDGET, "budget"), (COL_PAGES, "pages")];
+    let cols = [(COL_NAME, "domain"), (COL_ACT, "act"), (COL_MAIL, "mail"), (COL_CPU, "cpu"), (COL_BUDGET, "budget"), (COL_PAGES, "pages"), (COL_GRANTS, "granted")];
     for (x, t) in cols {
         c.text(x, TABLE_Y, t.as_bytes(), DIM, Some(BACKGROUND));
     }
@@ -382,7 +389,28 @@ fn draw_table<D: Draw>(c: &mut D) {
             c.text(COL_BUDGET + 7 * CW, y, text!("{}.{}s", left_ms / 1000, left_ms % 1000 / 100).as_bytes(), TEXT, Some(bg));
         }
         c.text(COL_PAGES, y, text!("{:5}", d.pages).as_bytes(), TEXT, Some(bg));
+        let g = grants(d.grants);
+        let colour = if d.grants & snap::grant::RUN != 0 { TEXT } else { DIM };
+        c.text(COL_GRANTS, y, &g.as_bytes()[..g.as_bytes().len().min(GRANTS_W + 1)], colour, Some(bg));
     }
+}
+
+/// What a domain was granted, as words: `-` for one root did not run
+/// from the disk, else `console` and its manifest's grants, cut to
+/// `GRANTS_W` characters with a `+`.
+fn grants(g: u32) -> Text {
+    if g & snap::grant::RUN == 0 {
+        return text!("-");
+    }
+    let mut t = text!("console");
+    snap::grant::each(g, |n| {
+        let _ = write!(t, " {}", n);
+    });
+    if t.len > GRANTS_W + 1 {
+        t.len = GRANTS_W;
+        let _ = t.write_str("+");
+    }
+    t
 }
 
 /// The busiest flows.
@@ -533,6 +561,10 @@ async fn run() {
             let s = &st().s;
             let busiest = if s.n > 0 { name_of(s, s.domains[0].id) } else { text!("none") };
             rt::println!("monitor: busiest domain {} at {}% of a hart; {} flows", busiest.as_str(), (s.share[0] + 5) / 10, s.flow_n);
+            // What the snapshot says root granted the monitor itself.
+            if let Some(d) = s.domains[..s.n].iter().find(|d| d.name() == "monitor") {
+                rt::println!("monitor: granted to monitor: {}", grants(d.grants).as_str());
+            }
         }
         sleep(timer, tb).await;
     }

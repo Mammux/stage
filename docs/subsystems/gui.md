@@ -222,7 +222,7 @@ bridge proxy does, or when it runs as `clock lists`. A list window's
 dial goes out a band at a time (`flush`), and is drawn again into a new
 window after a compositor restart.
 
-**The system monitor** (`user/monitor`, `run monitor &`) is a 560 ×
+**The system monitor** (`user/monitor`, `run monitor &`) is an 800 ×
 424 window that shows, once a second, what the harts and domains are
 doing. Besides the set-up every graphical program gets, `gui::setup`
 sends the program called `monitor` (read from this instance's disk, so
@@ -238,7 +238,11 @@ asks for a snapshot, in as many parts as the domains need, and draws:
   `kernel` for the kernel's actors), actors, messages waiting in their
   mailboxes (amber; red once one mailbox holds 32), share of a hart over
   the last second, what is left of a CPU budget (blue, red when
-  suspended; `-` for none) and pages mapped;
+  suspended; `-` for none), pages mapped, and what the root actor
+  granted it (the snapshot's `grants`): `console` and its manifest's
+  grants for a program run from the disk (`console window observe` for
+  the monitor itself, `console data dir` for `notes`, `console net` for
+  `nc`), a dim `-` for the services root started itself;
 * up to eight flows: messages per second from one domain to another, from
   the trace rings. The snapshot turns recording on (`monitor notrace`
   does not).
