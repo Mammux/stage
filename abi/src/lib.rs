@@ -263,6 +263,13 @@ pub mod boot {
     /// A real-time clock is there: its registers follow the input
     /// devices' in the root actor's capability table.
     pub const RTC: u64 = 1 << 18;
+    /// The keyboard layout (`keymap=`: 0 US, 1 Norwegian, as
+    /// `rt::keymap::Layout`), in 2 bits at this bit.
+    pub const KEYMAP_SHIFT: u64 = 22;
+    /// What the host types into the terminal on a Norwegian layout in
+    /// `demo=term keymap=no` (after `echo `), for the root actor to find
+    /// echoed in the window: letters, AltGr symbols and dead keys.
+    pub const NORWEGIAN_TEXT: &str = "Blåbær på Ærø: @£$€{[]}|§\\<>~^`´¨ é è ü ê ñ µ ¤";
 }
 
 /// Why a monitored actor went down (`#down(reason)`, badge of the monitor).

@@ -130,6 +130,8 @@ pub struct Boot {
     /// A virtio GPU and how many input devices (GUI design), and which
     /// GUI test to run after boot (`abi::boot::*_TEST` bits).
     pub gpu: bool,
+    /// The keyboard layout (`keymap=`), for the compositor.
+    pub keymap: u64,
     pub inputs: u64,
     /// A real-time clock (the clock app), read by `wall::start`.
     pub rtc: bool,
@@ -178,6 +180,7 @@ static mut B: Boot = Boot {
     keys_test: false,
     telnet_off: false,
     gpu: false,
+    keymap: 0,
     inputs: 0,
     rtc: false,
     gui_test: 0,
@@ -1126,6 +1129,7 @@ pub fn handle(d: &'static Delivery) {
         b.inputs = (d.data[2] >> rt::abi::boot::INPUT_SHIFT) & 3;
         b.gui_test = d.data[2] & rt::abi::boot::GUI_TESTS;
         b.rtc = d.data[2] & rt::abi::boot::RTC != 0;
+        b.keymap = (d.data[2] >> rt::abi::boot::KEYMAP_SHIFT) & 3;
         b.harts = d.data[3].max(1);
         b.link = d.data[4];
         println!(

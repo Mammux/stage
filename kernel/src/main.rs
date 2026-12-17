@@ -173,6 +173,11 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         (Some(bad), None) => kprintln!("name={}: a name is 1 to 16 of a-z, 0-9 and -; ignored", bad),
         _ => {}
     }
+    match (info.arg("keymap"), demos::keymap_arg(info.arg("keymap"))) {
+        (_, Some(k)) => demos::KEYMAP.store(k, core::sync::atomic::Ordering::Relaxed),
+        (Some(bad), None) => kprintln!("keymap={}: not a layout (us or no); ignored", bad),
+        _ => {}
+    }
     match demos::key_arg(info.arg("linkkey")) {
         Some(k) => {
             demos::LINK_KEY.call_once(|| k);

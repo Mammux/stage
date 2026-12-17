@@ -56,7 +56,7 @@
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::display::theme::*;
-use rt::display::{Event, Request, Response, ALT, BORDER, CTRL, EVENT_CREDIT, SHIFT, TITLE_H, TITLE_MAX};
+use rt::display::{Event, Request, Response, ALT, ALTGR, BORDER, CTRL, EVENT_CREDIT, LAYOUT_SHIFT, SHIFT, TITLE_H, TITLE_MAX};
 use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
 use rt::domain::{Memory, Spawn};
 use rt::protocols::drawlist::{self, Cmd, LAYERS_MAX};
@@ -216,6 +216,9 @@ struct Comp {
     py: i32,
     buttons: u64,
     modifiers: u64,
+    /// The keyboard layout (`rt::keymap::Layout`), from the root actor's
+    /// `#keymap`; key events carry it in their modifiers.
+    layout: u64,
     /// A window being dragged by its title bar (and where in it the
     /// pointer took hold), or one that has the pointer while a button
     /// pressed in it is held.
@@ -258,6 +261,7 @@ static mut C: Comp = Comp {
     py: -1,
     buttons: 0,
     modifiers: 0,
+    layout: 0,
     drag: None,
     grab: None,
     memory: NO_CAP,
@@ -427,13 +431,15 @@ impl Comp {
             v.fill(Rect::new(o.x, o.bottom() - BORDER, o.w, BORDER), frame);
             let (tx, ty) = (o.x + BORDER + 4, o.y + BORDER + (TITLE_H - CHAR_H) / 2);
             let label = &self.labels[w.label][..self.label_len[w.label]];
+            // In cells: titles are UTF-8, a character a cell.
             let room = ((o.w - 2 * BORDER - 28) / CHAR_W).max(0) as usize;
-            let label = &label[..label.len().min(room)];
+            let label = rt::utf8::prefix(label, room);
+            let cells = rt::utf8::count(label);
             v.text(tx, ty, label, LABEL_TEXT, None);
-            let left = room.saturating_sub(label.len() + 1);
+            let left = room.saturating_sub(cells + 1);
             if w.title_len > 0 && left > 0 {
-                let t = &w.title[..w.title_len.min(left)];
-                v.text(tx + (label.len() as i32 + 1) * CHAR_W, ty, t, TITLE_TEXT, None);
+                let t = rt::utf8::prefix(&w.title[..w.title_len], left);
+                v.text(tx + (cells as i32 + 1) * CHAR_W, ty, t, TITLE_TEXT, None);
             }
             let cb = w.close_box().offset(-ox, -oy);
             v.fill(cb, CLOSE_BOX);
@@ -609,7 +615,8 @@ impl Comp {
         let bit = match code {
             42 | 54 => SHIFT,
             29 | 97 => CTRL,
-            56 | 100 => ALT,
+            56 => ALT,
+            100 => ALTGR,
             _ => 0,
         };
         if down != 0 {
@@ -618,7 +625,7 @@ impl Comp {
             self.modifiers &= !bit;
         }
         if let Some(f) = self.focus {
-            let modifiers = self.modifiers;
+            let modifiers = self.modifiers | self.layout << LAYOUT_SHIFT;
             self.event(f, Event::Key { code, down, modifiers });
         }
     }
@@ -864,12 +871,17 @@ fn core(_state: usize, d: &'static Delivery) {
             }
             return;
         }
+        t if t == tag!("keymap") && d.badge == 0 => {
+            c.layout = d.data[0] & 0xff;
+            return;
+        }
         t if t == tag!("label") && d.badge == 0 => {
             let i = d.data[0] as usize;
             if i < MAX_LABELS {
                 let p = unsafe { d.payload() };
-                let n = p.len().min(LABEL_MAX);
-                c.labels[i][..n].copy_from_slice(&p[..n]);
+                let p = rt::utf8::floor(p, LABEL_MAX);
+                let n = p.len();
+                c.labels[i][..n].copy_from_slice(p);
                 c.label_len[i] = n;
             }
             return;
@@ -989,8 +1001,9 @@ fn window(i: usize, mine: bool, d: &'static Delivery) {
             let _ = rt::respond(r.reply, Response::Ok);
         }
         Request::Title { text } => {
-            let n = text.len().min(TITLE_MAX);
-            c.wins[i].title[..n].copy_from_slice(&text[..n]);
+            let text = rt::utf8::floor(text, TITLE_MAX);
+            let n = text.len();
+            c.wins[i].title[..n].copy_from_slice(text);
             c.wins[i].title_len = n;
             let o = w.outer();
             c.damage(Rect::new(o.x, o.y, o.w, TITLE_H + BORDER));

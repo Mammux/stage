@@ -22,12 +22,14 @@ pub mod font;
 pub mod fs;
 pub mod gfx;
 pub mod gpu;
+pub mod keymap;
 pub mod nameserver;
 pub mod names;
 pub mod program;
 pub mod proxy;
 pub mod supervisor;
 pub mod trace;
+pub mod utf8;
 
 use abi::{syscall, CapSlot, Error, Message};
 use core::arch::asm;

@@ -136,6 +136,7 @@ async fn start_comp_child(_: usize) -> Result<Child, Error> {
     // List windows' layers (remote windows): the compositor allocates them.
     grant(comp, tag!("memory"), 0, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
     call(comp, &Message::new(tag!("init"))).await?;
+    rt::send(comp, NO_CAP, &Message::with(tag!("keymap"), [b().keymap]))?;
     let old = core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(COMP) }, only(comp, rights::SEND | rights::GRANT));
     if old != NO_CAP {
         let _ = rt::drop_cap(old);
@@ -470,7 +471,7 @@ async fn gpu_test() -> Result<(), &'static str> {
         return Err("no GPU driver (is there a virtio-gpu device?)");
     }
     let gpu = Gpu(gpu);
-    let m = gpu.mode().await.map_err(|_| "#mode")?;
+    let m = mode().await?;
     // SAFETY: the driver's answer maps the framebuffer here while we hold it.
     let mut c = unsafe { Canvas::new(m.addr, m.width, m.height, m.stride) };
     let (w, h) = (c.width / 2, c.height / 2);
@@ -510,9 +511,23 @@ async fn start_app(name: &str, colour: u32, w: u32, h: u32) -> Result<App, &'sta
     Ok(App { domain: dom, actor, label, x: r.data[1] as i32, y: r.data[2] as i32 })
 }
 
+/// The GPU's mode and framebuffer. The driver answers `Full` while it is
+/// busy with another `#mode` or a flush (the compositor's, as windows
+/// draw), so ask again for up to a second.
+async fn mode() -> Result<Mode, &'static str> {
+    for _ in 0..100 {
+        match Gpu(unsafe { GPU }).mode().await {
+            Ok(m) => return Ok(m),
+            Err(Error::Full) => crate::sessions::sleep_ms(10).await,
+            Err(_) => break,
+        }
+    }
+    Err("#mode")
+}
+
 /// The root actor's own view of the framebuffer.
 async fn screen() -> Result<(Mode, Canvas), &'static str> {
-    let m = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
+    let m = mode().await?;
     // SAFETY: mapped while we hold `m.framebuffer`.
     Ok((m, unsafe { Canvas::new(m.addr, m.width, m.height, m.stride) }))
 }
@@ -611,7 +626,7 @@ struct Terminal {
 async fn start_terminal() -> Result<Terminal, &'static str> {
     // As many cells as fit the screen, up to 80 x 24: QEMU's window can
     // make the mode smaller than asked for (640 x 480 with GTK).
-    let mode = Gpu(unsafe { GPU }).mode().await.map_err(|_| "#mode")?;
+    let mode = mode().await?;
     let _ = rt::drop_cap(mode.framebuffer);
     let cols = (mode.width as i32 - 2 * BORDER - 24) / CHAR_W;
     let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / CHAR_H;
@@ -703,6 +718,9 @@ async fn term_test() -> Result<(), &'static str> {
     check(s.contains("file(s)"), "ls lists the disk in the window");
     check(s.contains("first primes") && s.contains("exited with code 0"), "run hello writes to the terminal and exits");
     check(s.contains("[shell exited]"), "the terminal shows that its shell exited");
+    if b().keymap == 1 {
+        check(s.matches(rt::abi::boot::NORWEGIAN_TEXT).count() >= 2, "the Norwegian text typed came back (typed, and echoed by the shell)");
+    }
     if failed > 0 {
         println!("term: the window held:\n{}", s);
         println!("term: {} of {} checks failed", failed, ok + failed);
