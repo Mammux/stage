@@ -142,20 +142,29 @@ pub struct Workers {
     pub spawn: CapSlot,
     /// The program's own domain, with SPAWN and GRANT.
     pub domain: CapSlot,
+    /// The kernel's timer actor, for [`exec::within`](crate::exec::within)
+    /// and [`exec::sleep`](crate::exec::sleep) ([`Setup::Timer`]);
+    /// `NO_CAP` until it comes.
+    pub timer: CapSlot,
 }
 
 impl Workers {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Workers {
-        Workers { harts: 1, spawn: NO_CAP, domain: NO_CAP }
+        Workers { harts: 1, spawn: NO_CAP, domain: NO_CAP, timer: NO_CAP }
     }
 
-    /// Keep the capabilities of a [`Setup::Workers`]; false if `d` is
-    /// something else.
+    /// Keep the capabilities of a [`Setup::Workers`] or [`Setup::Timer`];
+    /// false if `d` is something else.
     pub fn take(&mut self, d: &Delivery) -> bool {
-        let Ok(Some(Setup::Workers { harts, spawn, domain })) = Setup::decode(d, &[]) else { return false };
         let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { crate::keep(c).unwrap_or(NO_CAP) };
-        *self = Workers { harts: harts.max(1), spawn: keep(spawn), domain: keep(domain) };
+        match Setup::decode(d, &[]) {
+            Ok(Some(Setup::Workers { harts, spawn, domain })) => {
+                (self.harts, self.spawn, self.domain) = (harts.max(1), keep(spawn), keep(domain));
+            }
+            Ok(Some(Setup::Timer { timer })) => self.timer = keep(timer),
+            _ => return false,
+        }
         true
     }
 
@@ -173,11 +182,11 @@ impl Workers {
 
     /// Drop the capabilities.
     pub fn drop_caps(&mut self) {
-        for c in [self.spawn, self.domain] {
+        for c in [self.spawn, self.domain, self.timer] {
             if c != NO_CAP {
                 let _ = crate::drop_cap(c);
             }
         }
-        (self.spawn, self.domain) = (NO_CAP, NO_CAP);
+        (self.spawn, self.domain, self.timer) = (NO_CAP, NO_CAP, NO_CAP);
     }
 }

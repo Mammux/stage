@@ -313,9 +313,13 @@ pub async fn call_buf(target: CapSlot, m: &Message, buf: &[u8]) -> Result<Reply,
     Ok(d)
 }
 
-/// An ask in flight: completes with the reply (or `#broken`).
+/// An ask in flight: completes with the reply (or `#broken`). Dropped
+/// before its answer (a [`within`] that timed out), it stops waiting: the
+/// answer then goes to the actor's handler like any unexpected reply.
 pub struct Asked {
     badge: u64,
+    /// The task's `Wait`, once polled.
+    wait: *mut Wait,
 }
 
 impl Asked {
@@ -328,21 +332,43 @@ impl Asked {
 impl Future for Asked {
     type Output = Reply;
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Reply> {
+        let me = self.get_mut();
         let w = wait(cx);
         // Already answered?
         for k in 0..ASKS {
             if let Some(d) = w.got[k] {
-                if d.badge == self.badge {
+                if d.badge == me.badge {
                     w.got[k] = None;
+                    me.wait = ptr::null_mut();
                     return Poll::Ready(d);
                 }
             }
         }
-        if !w.badges.contains(&self.badge) {
+        if !w.badges.contains(&me.badge) {
             let k = w.badges.iter().position(|&b| b == 0).expect("too many asks in flight in one task");
-            w.badges[k] = self.badge;
+            w.badges[k] = me.badge;
         }
+        me.wait = w as *mut Wait;
         Poll::Pending
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if self.wait.is_null() {
+            return;
+        }
+        // SAFETY: the pointer came from the task that polled this ask; an
+        // Asked lives inside its task, whose Wait outlives it.
+        let w = unsafe { &mut *self.wait };
+        for k in 0..ASKS {
+            if w.badges[k] == self.badge {
+                w.badges[k] = 0;
+            }
+            if w.got[k].is_some_and(|d| d.badge == self.badge) {
+                w.got[k] = None;
+            }
+        }
     }
 }
 
@@ -354,7 +380,7 @@ pub fn ask(target: CapSlot, m: &Message) -> Result<Asked, Error> {
 
 /// [`ask`] with a payload.
 pub fn ask_buf(target: CapSlot, m: &Message, buf: &[u8]) -> Result<Asked, Error> {
-    crate::send_buf(target, REPLY_NEW, m, buf).map(|badge| Asked { badge })
+    crate::send_buf(target, REPLY_NEW, m, buf).map(|badge| Asked { badge, wait: ptr::null_mut() })
 }
 
 /// Send `m` (with `buf`) to `target`; if its mailbox is full, wait for the
@@ -454,5 +480,50 @@ pub async fn sleep(timer: CapSlot, ticks: u64) {
     let m = Message::with(abi::tag!("after"), [ticks, abi::tag!("woke"), 0, 0]);
     if let Ok(a) = ask(timer, &m) {
         a.await;
+    }
+}
+
+/// A [`within`] whose time ran out first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimedOut;
+
+/// Run `f` for at most `ticks` timer ticks: its output, or [`TimedOut`]
+/// (`#after` to `timer`, a capability to the kernel's timer actor). On a
+/// time-out `f` is dropped: its asks stop waiting, and their answers,
+/// should they still come, go to the actor's handler, as does the
+/// timer's `#woke` when `f` finishes first. If the timer cannot be asked,
+/// the time is up at once.
+///
+/// ```ignore
+/// match within(timer, timebase, Worker(cap).work(n)).await {
+///     Ok(Ok(v)) => {}
+///     Ok(Err(e)) => {}            // it died, or refused
+///     Err(TimedOut) => {}         // it hangs: stop it
+/// }
+/// ```
+pub async fn within<F: Future>(timer: CapSlot, ticks: u64, f: F) -> Result<F::Output, TimedOut> {
+    let m = Message::with(abi::tag!("after"), [ticks, abi::tag!("woke"), 0, 0]);
+    let Ok(alarm) = ask(timer, &m) else { return Err(TimedOut) };
+    Within { f, alarm }.await
+}
+
+struct Within<F> {
+    f: F,
+    alarm: Asked,
+}
+
+impl<F: Future> Future for Within<F> {
+    type Output = Result<F::Output, TimedOut>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
+        // SAFETY: `f` is never moved out of the pinned struct; `alarm` is
+        // Unpin.
+        let me = unsafe { self.get_unchecked_mut() };
+        if let Poll::Ready(v) = unsafe { Pin::new_unchecked(&mut me.f) }.poll(cx) {
+            return Poll::Ready(Ok(v));
+        }
+        if Pin::new(&mut me.alarm).poll(cx).is_ready() {
+            return Poll::Ready(Err(TimedOut));
+        }
+        Poll::Pending
     }
 }

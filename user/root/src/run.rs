@@ -276,8 +276,9 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
 /// [`Setup::Workers`](rt::program::Setup::Workers) for a program in
 /// `dom`: the spawn actor through a capability that may only start, stop
 /// and watch actors, its own domain with SPAWN (and GRANT, to name it in
-/// each `#actor`) and the number of harts. Its actors are charged to its
-/// domain like the program itself.
+/// each `#actor`) and the number of harts, then [`Setup::Timer`] with the
+/// kernel's timer. Its actors are charged to its domain like the program
+/// itself.
 fn give_workers(actor: CapSlot, dom: CapSlot) -> Result<(), rt::abi::Error> {
     use crate::boot::{only, SPAWN};
     use rt::abi::rights;
@@ -291,7 +292,14 @@ fn give_workers(actor: CapSlot, dom: CapSlot) -> Result<(), rt::abi::Error> {
     if sent.is_err() {
         let _ = rt::drop_cap(spawn);
     }
-    sent.map(drop)
+    sent?;
+    // The timer, SEND only (it moves), for time-outs.
+    let timer = only(crate::boot::TIMER, rights::SEND);
+    let m = rt::program::Setup::Timer { timer }.encode();
+    rt::send(actor, NO_CAP, &m.message).inspect_err(|_| {
+        let _ = rt::drop_cap(timer);
+    })?;
+    Ok(())
 }
 
 /// Load the program `name` from our disk into a fresh domain, as `#run`
