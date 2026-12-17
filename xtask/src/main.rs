@@ -393,8 +393,8 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             // for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
             // The gamma part also printed " exited with code", so look
-            // only after beta's own run of alpha:hello began.
-            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).split("root: run alpha:hello: reading").nth(1).is_some_and(|r| r.contains(" exited with code"));
+            // only after the shell's last command before run alpha:hello.
+            let done = after_sum_copied(&String::from_utf8_lossy(&peer_out.lock().unwrap())).is_some_and(|r| r.contains("run: alpha:hello exited with code"));
             if done || since.elapsed() > Duration::from_secs(8) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
@@ -450,9 +450,11 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
     check("cp alpha:readme copied reads back the same", theirs.is_some() && theirs == copied);
     check("write alpha:fromb is refused: the published fs is read-only", peer_text.contains("write alpha:fromb: not permitted"));
-    // Root's log line and the shell's echo of the command can come in
-    // either order.
-    let ran = peer_text.split("root: run alpha:hello: reading it from a linked instance's disk").nth(1).unwrap_or("");
+    // What follows the shell's last command before it; not root's log
+    // line, which the shell's echo of the command can cut in two (the
+    // kernel's log and the console driver share the UART, a byte at a
+    // time).
+    let ran = after_sum_copied(&peer_text).unwrap_or("");
     check("run alpha:hello read hello over the link and ran it on beta", ran.contains("hello: I was loaded from the disk image") && ran.contains("run: alpha:hello exited with code 0"));
     // The relay reports any output it could not keep; 17389 is the
     // 2,000th prime, on the last line.
@@ -539,6 +541,12 @@ fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
 /// What the listening instance's shell (`beta`) types in `demo=link`:
 /// alpha's disk, through `alpha:` names. Root publishes the read-only
 /// `fs`, so the write is refused.
+/// The peer's console after `sum copied` answered, the command before
+/// `run alpha:hello` in `PEER_SHELL`.
+fn after_sum_copied(peer: &str) -> Option<&str> {
+    peer.split("sum: copied ").nth(1)
+}
+
 const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\rrun alpha:hello\r";
 
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
