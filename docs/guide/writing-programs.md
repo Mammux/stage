@@ -97,18 +97,23 @@ example:
   `team.start(&workers)`, and `team.handle(d)` in the handler.
 * The actors share the program's memory but can run at the same time on
   different harts, so a worker must not touch the main actor's statics.
-* **One task per request.** The main actor picks a worker from the team
-  (`team.pick(2)`: the least busy, at most two requests each, so a
-  worker has the next one while its last answer travels) and spawns an
-  `rt::exec` task that asks, files the answer and ends. It never waits on
-  one worker while others answer, and a task holds one ask, well inside
-  the four an `exec` task can wait for.
-* **Time out.** Each ask runs inside `rt::exec::within(timer, ticks,
-  ..)`: a worker that keeps a request unanswered for a second is stopped
-  with `team.kill(i)` and restarted, and the request is asked again. A
-  request whose worker died breaks with `#broken`, and is asked again
-  too, so `run pprimes 5000 4 crash` and `hang` print exactly what
-  `primes` does.
+* **Long-lived askers.** The main actor runs two `rt::exec` tasks per
+  worker, so a worker has the next request while its last answer
+  travels. Each asks its worker for a block, files the answer and asks
+  for the next, so it never waits on one worker while others answer, and
+  holds one ask, well inside the four an `exec` task can wait for. With
+  nothing to ask it waits in `exec::notified(WAKE)`; the handler wakes
+  it with `exec().notify(WAKE)` when there is work again. A task per
+  request also works, but each spawn is work for the main actor, the
+  serial part: with four workers that made 100,000 primes about 15%
+  slower.
+* **A watchdog, not a timer per request.** One `#after` at a time: every
+  half second the main actor stops (`team.kill(i)`) a worker that has
+  kept a request for over a second, and the team restarts it. For a
+  single request, `rt::exec::within(timer, ticks, ..)` is simpler. A
+  request whose worker died breaks with `#broken` and is asked again,
+  so `run pprimes 5000 4 crash` and `hang` print exactly what `primes`
+  does.
 * Work cut into requests of a few milliseconds spreads by itself: once a
   hart's run queue holds more than one woken worker, an idle hart steals
   them. 100,000 primes take about a third of the time with four workers

@@ -137,6 +137,24 @@ impl<const N: usize, const S: usize> Executor<N, S> {
         }
     }
 
+    /// Wake the tasks waiting in [`notified`] for any of `bits`, as a
+    /// kernel `#notify` with them would, and run them on: for events of
+    /// the actor's own (work to do, a worker back up). Call it from the
+    /// handler, not from a task. Pick bits the kernel does not use for
+    /// this actor (its interrupts and alarms). True if a task ran.
+    pub fn notify(&mut self, bits: u64) -> bool {
+        let mut woke = false;
+        for i in 0..N {
+            let t = &mut self.tasks[i];
+            if t.live && t.wait.bits & bits != 0 {
+                t.wait.bits_seen |= bits & t.wait.bits;
+                woke = true;
+                self.run(i);
+            }
+        }
+        woke
+    }
+
     /// Hand a delivery to the task waiting for it, and run that task on.
     /// False if no task was waiting for it: the actor's own handler deals
     /// with it then.

@@ -47,7 +47,7 @@ if the future is larger than `S`).
 | `call(target, msg)` / `call_buf` | `ask`, turning `#broken` and `#error(code)` into a `CallError` (convertible to a kernel `Error` with `?`) |
 | `join(a, b)` | waits for two futures at once |
 | `send_when_ready(target, reply, msg, buf)` | sends and, on `Full`, waits for the one-time `#writable` |
-| `notified(bits)` | waits for notification bits |
+| `notified(bits)` | waits for notification bits: a kernel `#notify`, or `Executor::notify(bits)` from the actor's own handler (work for idle tasks) |
 | `within(timer, ticks, f)` | runs the future `f` for at most `ticks`: its output, or `TimedOut` (an `#after` to the timer, which every disk program gets as `Workers::timer`) |
 | `sleep(timer, ticks)` | waits `ticks` |
 

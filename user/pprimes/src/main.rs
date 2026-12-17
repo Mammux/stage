@@ -9,9 +9,10 @@
 //! of `Setup::Workers`, watched, and restarted if one dies.
 //!
 //! The main actor cuts the numbers into blocks of [`BLOCK`] and keeps
-//! [`QUEUED`] blocks asked of each worker (the team as a worker pool).
-//! Each ask is an `rt::exec` task: it waits for the answer, at most
-//! [`DEADLINE_MS`], files the primes and ends. A worker tests what it is
+//! [`QUEUED`] blocks asked of each worker: an `rt::exec` task per
+//! request a worker may have out (an asker) asks, waits for the answer,
+//! files the primes and asks for the next block. A watchdog stops a
+//! worker that keeps a request longer than [`DEADLINE_MS`]. A worker tests what it is
 //! asked for, for at most [`ROUND_MS`], and says where it stopped; the
 //! rest of the block is asked again. Answers come back in any order: the
 //! main actor keeps up to [`SLOTS`] blocks and prints a block once all
@@ -20,8 +21,8 @@
 //! oldest unprinted one, so a slow worker holds up the others rather than
 //! filling memory.
 //!
-//! A block whose ask broke (its worker died) or timed out (the worker
-//! hangs: the main actor stops it) is asked again once a worker is up,
+//! A block whose ask broke (its worker died, or hung and the watchdog
+//! stopped it) is asked again once a worker is up,
 //! so the output is the same. `crash` makes one worker fault on one
 //! block, `hang` makes one keep the request unanswered, to show that.
 //!
@@ -34,9 +35,10 @@ use core::fmt::{self, Write};
 
 use rt::abi::{tag, Delivery, NO_CAP, PAYLOAD_MAX};
 use rt::actor::Bytes;
-use rt::exec::{within, CallError, Executor, TimedOut};
+use rt::abi::{kind, Message, REPLY_NEW};
+use rt::exec::{notified, CallError, Executor};
 use rt::program::{Started, Workers};
-use rt::team::{Event, Restart, Team, Ticket};
+use rt::team::{Event, Restart, Team};
 
 const PER_LINE: usize = 10;
 /// Most workers, whatever the argument or the number of harts.
@@ -51,8 +53,11 @@ const SLOTS: usize = 4 * MAX_WORKERS;
 const BLOCK: u64 = 4096;
 /// Longest a worker tests before it answers: well inside the 20 ms slice.
 const ROUND_MS: u64 = 4;
-/// Longest the main actor waits for an answer before it stops the worker.
+/// Longest the main actor waits for an answer before it stops the worker;
+/// the watchdog looks twice per deadline.
 const DEADLINE_MS: u64 = 1000;
+/// The `exec::notify` bit that wakes askers with nothing to do.
+const WAKE: u64 = 1 << 63;
 /// Lines printed between two console flushes (the console relay keeps
 /// 16 KiB for a peer's program).
 const PER_FLUSH: usize = 100;
@@ -171,9 +176,16 @@ struct Main {
     last: u64,
     line: [u64; PER_LINE],
     len: usize,
-    /// Workers restarted, asks that timed out.
+    /// Workers restarted, workers the watchdog stopped.
     restarts: u32,
     timeouts: u32,
+    /// Per asker (worker `k / QUEUED`): when its ask went out, 0 if none.
+    asked_at: [u64; ASKERS],
+    /// Askers waiting for work, and workers found dead but not yet back up.
+    idle: usize,
+    dead: [bool; MAX_WORKERS],
+    /// The badge of the watchdog's `#after`.
+    alarm: u64,
     printing: bool,
     /// The arguments are read and the workers asked for.
     running: bool,
@@ -202,6 +214,10 @@ static mut M: Main = Main {
     len: 0,
     restarts: 0,
     timeouts: 0,
+    asked_at: [0; ASKERS],
+    idle: 0,
+    dead: [false; MAX_WORKERS],
+    alarm: 0,
     printing: false,
     running: false,
     over: false,
@@ -214,8 +230,10 @@ fn m() -> &'static mut Main {
     unsafe { &mut *core::ptr::addr_of_mut!(M) }
 }
 
-/// The ask tasks, the printer and the start-up.
-const TASKS: usize = MAX_WORKERS * QUEUED as usize + 2;
+/// One asker per request a worker may have out.
+const ASKERS: usize = MAX_WORKERS * QUEUED as usize;
+/// The askers, the printer and the start-up.
+const TASKS: usize = ASKERS + 2;
 static mut EXEC: Executor<TASKS, 40> = Executor::new();
 
 fn exec() -> &'static mut Executor<TASKS, 40> {
@@ -251,21 +269,33 @@ impl Main {
         None
     }
 
-    /// Ask the workers for blocks while they have room.
-    fn hand_out(&mut self) {
-        while !self.over {
-            let Some(t) = team().pick(QUEUED) else { return };
-            let Some(b) = self.next_block() else {
-                team().done(t);
-                return;
-            };
-            self.slot(b).is = Is::Asked;
-            if exec().spawn(ask(b, t)).is_err() {
-                self.slot(b).is = Is::Waiting;
-                team().done(t);
-                return;
+    /// Whether an idle asker could get a block now.
+    fn has_work(&self) -> bool {
+        (self.head..self.next).any(|b| self.slots[(b % SLOTS as u64) as usize].is == Is::Waiting)
+            || (self.known < self.n && self.next < self.head + SLOTS as u64)
+    }
+
+    /// Wake idle askers if there is work for them.
+    fn wake(&mut self) {
+        if self.idle > 0 && self.has_work() {
+            exec().notify(WAKE);
+        }
+    }
+
+    /// The watchdog's round: stop a worker whose ask is older than the
+    /// deadline (the team restarts it), and look again in half of one.
+    fn watch(&mut self) {
+        let now = rt::time();
+        for k in 0..ASKERS {
+            let at = self.asked_at[k];
+            if at != 0 && now - at > self.deadline {
+                self.asked_at[k] = 0;
+                self.timeouts += 1;
+                team().kill(k / QUEUED as usize);
             }
         }
+        let m = Message::with(tag!("after"), [self.deadline / 2, tag!("woke")]);
+        self.alarm = if self.workers.timer == NO_CAP { 0 } else { rt::send(self.workers.timer, REPLY_NEW, &m).unwrap_or(0) };
     }
 
     /// File `found` primes from an answer about `block`; true if the
@@ -349,35 +379,48 @@ impl Main {
     }
 }
 
-/// Ask the worker of ticket `t` for the rest of `block`, and file the
-/// answer. An ask that failed or broke (the worker died) or one past the deadline (it
-/// hangs: stop it, and the team restarts it) leaves the block waiting
-/// for another ask.
-async fn ask(block: u64, t: Ticket) {
-    let m = m();
-    let s = m.slot(block);
-    let (at, hi) = (s.at, s.hi);
-    let trouble = if block == TROUBLE_BLOCK { core::mem::take(&mut m.trouble) } else { 0 };
-    let call = SieveClient(t.cap).block(at, hi, m.round, trouble);
-    let answer = if m.workers.timer == NO_CAP { Ok(call.await) } else { within(m.workers.timer, m.deadline, call).await };
-    // Actor state may have changed during the wait: look again.
-    let m = self::m();
-    team().done(t);
-    if m.over {
-        return;
-    }
-    match answer {
-        Ok(Ok((found, next, offsets))) => m.file(block, found, next, &offsets),
-        // It died before or while it was asked: wait for its restart.
-        Ok(Err(CallError::Broken(_) | CallError::Send(_))) => {
-            team().lost(t);
-            m.slot(block).is = Is::Waiting;
+/// Asker `k`: ask worker `k / QUEUED` for one block after another, and
+/// file the answers, so the worker always has up to `QUEUED` requests.
+/// With nothing to ask (no block, or the worker is down) it waits for
+/// [`WAKE`]. An ask that failed or broke (the worker died, or the
+/// watchdog stopped it because it hangs) leaves the block waiting for
+/// another ask.
+async fn asker(k: usize) {
+    let i = k / QUEUED as usize;
+    loop {
+        let m = m();
+        if m.over {
+            return;
         }
-        Ok(Err(CallError::Refused(_))) => fail("a worker refused a block"),
-        Err(TimedOut) => {
-            m.timeouts += 1;
-            team().kill(t.member);
-            m.slot(block).is = Is::Waiting;
+        let cap = team().cap(i);
+        let block = if cap != NO_CAP && !m.dead[i] { m.next_block() } else { None };
+        let Some(block) = block else {
+            m.idle += 1;
+            notified(WAKE).await;
+            m.idle -= 1;
+            continue;
+        };
+        let s = m.slot(block);
+        s.is = Is::Asked;
+        let (at, hi) = (s.at, s.hi);
+        let trouble = if block == TROUBLE_BLOCK { core::mem::take(&mut m.trouble) } else { 0 };
+        m.asked_at[k] = rt::time();
+        let answer = SieveClient(cap).block(at, hi, m.round, trouble).await;
+        // Actor state may have changed during the wait: look again.
+        let m = self::m();
+        m.asked_at[k] = 0;
+        if m.over {
+            return;
+        }
+        match answer {
+            Ok((found, next, offsets)) => m.file(block, found, next, &offsets),
+            // It died before or while it was asked: wait for its restart.
+            Err(CallError::Broken(_) | CallError::Send(_)) => {
+                // Unless it is back up already.
+                m.dead[i] |= team().cap(i) == cap;
+                m.slot(block).is = Is::Waiting;
+            }
+            Err(CallError::Refused(_)) => return fail("a worker refused a block"),
         }
     }
 }
@@ -486,6 +529,11 @@ async fn begin() {
     }
     m.began = rt::time();
     m.running = true;
+    // The askers wait until their workers are up.
+    for k in 0..m.w * QUEUED as usize {
+        let _ = exec().spawn(asker(k));
+    }
+    m.watch();
 }
 
 /// Numbers separated by spaces.
@@ -507,6 +555,13 @@ fn handle(state: usize, d: &'static Delivery) {
         return worker(d);
     }
     let m = m();
+    if m.alarm != 0 && d.badge == m.alarm && d.kind == kind::REPLY {
+        m.alarm = 0;
+        if !m.over {
+            m.watch();
+        }
+        return;
+    }
     if !exec().deliver(d) {
         if m.workers.take(d) {
             return;
@@ -517,7 +572,8 @@ fn handle(state: usize, d: &'static Delivery) {
             let _ = exec().spawn(begin());
         } else {
             match team().handle(d) {
-                Event::None | Event::Up(_) => {}
+                Event::None => {}
+                Event::Up(i) => m.dead[i] = false,
                 // Reported at the end: the kernel log would cut into the
                 // lines on the terminal.
                 Event::Down { restarting: true, .. } => m.restarts += 1,
@@ -529,7 +585,7 @@ fn handle(state: usize, d: &'static Delivery) {
     if m.over || !m.running {
         return;
     }
-    m.hand_out();
+    m.wake();
     if !m.printing && m.printable() {
         let _ = exec().spawn(printer());
     }
