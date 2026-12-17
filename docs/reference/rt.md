@@ -306,6 +306,23 @@ How the GUI works is in [subsystems/gui.md](../subsystems/gui.md).
 | `Display::list_window(w, h, layers, events, queue)` | a list window: the compositor keeps its layers; works through a bridge proxy |
 | `ListWindow::pen(k)`, `flush`, `present` | a `Pen` for layer `k` records commands into the `Queue` (a static, 8 KiB); `flush` sends them as `#draw` asks; `present` flushes and shows a layer |
 
+## The network (`rt::net`)
+
+For a disk program whose manifest lists `service("net")`
+([guide](../guide/writing-programs.md#using-the-network)).
+`Caps::net()` gives a `Net`: the stack through a capability that may only
+`#connect` and `#ping`, and the program's own capability for its
+connections' events.
+
+| | |
+|---|---|
+| `Net::ping(ip)` | one ICMP echo: `Some(round trip in µs)`, or `None` after a second |
+| `Net::connect(ip, port)` | a TCP connection from an ephemeral port, once the handshake is done: `Conn { cap, badge, ip, port }`; `Dead` after a reset or 31 s, `Full` past 16 connections |
+| `Conn::write(bytes)`, `close()`, `release()` | queue bytes (`Full` past 16 KiB unacknowledged), send FIN, drop the capability |
+| `event(d)` | a connection event (`Data`, `Sent`, `Closed`) and its connection's badge |
+| `Inbox<N>`: `attach(conn)`, `take(d)`, `read(buf)`, `pending()`, `sent()`, `closed()` | keeps one connection's events for a task; `take` gives event credit back, `read` gives the stack room for more bytes (make `N` at least `WINDOW`, 4 KiB) |
+| `Ip`, `parse_ip` | an address shown and parsed as `a.b.c.d` |
+
 ## Links to other instances (`rt::bridge`)
 
 A bridge (`user/bridge`, see [subsystems/link.md](../subsystems/link.md))

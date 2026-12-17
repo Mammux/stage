@@ -804,7 +804,7 @@ async fn netstat() {
     );
     if let Some((x, _)) = shard_sum(tag!("routestats")).await {
         if x[0] > 0 {
-            say!("netstat: {} connection(s) routed to a holder of their own, {} route(s) in use", x[0], x[1]);
+            say!("netstat: {} connection(s) routed to a holder of their own, {} route(s) in use, {} reset because their holder died", x[0], x[1], x[2]);
         }
     }
     let Some((x, _)) = shard_sum(tag!("ringstats")).await else { return };

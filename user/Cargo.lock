@@ -606,6 +606,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-nc"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-net"
 version = "0.1.0"
 dependencies = [

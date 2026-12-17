@@ -224,6 +224,10 @@ impl Caps {
     /// Keep the capabilities of any `Setup` message; false if `d` is
     /// none.
     pub fn take(&mut self, d: &Delivery) -> bool {
+        // A service's events (`rt::net`'s `#data` looks like `#data` here).
+        if d.badge == SERVICE_EVENTS {
+            return false;
+        }
         if self.gui.take(d) || self.workers.take(d) {
             return true;
         }
@@ -264,6 +268,14 @@ impl Caps {
     pub fn service(&self, name: &str) -> Option<CapSlot> {
         let t = crate::abi::tag_of(name);
         self.services.iter().find(|s| s.0 == t && s.1 != NO_CAP).map(|s| s.1)
+    }
+
+    /// The network (manifest `service("net")`): a client of the TCP/IP
+    /// stack that may open connections and ping, with the program's
+    /// capability to itself for the connections' events.
+    pub fn net(&self) -> Option<crate::net::Net> {
+        let stack = self.service("net")?;
+        (self.events != NO_CAP).then_some(crate::net::Net { stack, events: self.events })
     }
 }
 

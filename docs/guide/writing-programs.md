@@ -100,7 +100,7 @@ for something unknown is not run.
 | `observe` | the trace service, `#snapshot` only (the monitor app) |
 | `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
 | `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
-| `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two). Root knows one: `net`, the TCP/IP stack for `#connect` and `#ping` only, with a capability to the program itself for its connections' events |
+| `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two). Root knows one: `net`, the TCP/IP stack for `#connect` and `#ping` only, with a capability to the program itself for its connections' events ([Using the network](#using-the-network)) |
 
 `rt::program::Caps` collects all of it: call `caps.take(d)` in the
 handler before `Started::from`, then `caps.data()` and `caps.dir(0)` give
@@ -161,6 +161,31 @@ timer. Collect both with `rt::program::Workers::take` in the handler.
   rather than filling memory.
 * Before answering `#exited`, `team.stop()` the workers and drop the
   `Workers` capabilities (`drop_caps`).
+
+## Using the network
+
+With `service("net")` in its manifest, a program gets a client of the
+TCP/IP stack that may open connections out and ping, nothing else: it
+cannot listen on a port, bind UDP or change the stack. `caps.net()`
+gives an `rt::net::Net`:
+
+* `net.ping(ip).await` is the round trip in microseconds, or `None`
+  after a second.
+* `net.connect(ip, port).await` opens a TCP connection and answers a
+  `Conn` once the handshake is done. `conn.write(bytes).await` queues
+  bytes (`Full` past 16 KiB waiting), `conn.close()` sends FIN.
+* The connection's `#data`, `#sent` and `#closed` come to the program's
+  handler. An `rt::net::Inbox` keeps them for a task: call
+  `inbox.take(d)` in the handler (before `caps.take(d)`, which would
+  take a `#data` for `Setup::Data`) and wake the task with
+  `Executor::notify`; the task reads with `inbox.read(buf)`, which gives
+  the stack room for more. The stack never sends more than the inbox has
+  room for, so nothing is dropped.
+
+A program may have 16 connections open at once. One it leaves open when
+it ends is reset by the stack. `user/nc` (`run nc HOST PORT [TEXT]`,
+`rt::manifest!(service("net"))`) is the example; from the guest the host
+is 10.0.2.2.
 
 ## Putting it on the disk
 
