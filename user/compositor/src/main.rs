@@ -232,6 +232,8 @@ struct Comp {
     job: Option<Job>,
     last_job: usize,
     rendering: bool,
+    /// A `#sync` waiting for the compositor to go idle.
+    sync: CapSlot,
 }
 
 static mut C: Comp = Comp {
@@ -269,6 +271,7 @@ static mut C: Comp = Comp {
     job: None,
     last_job: 0,
     rendering: false,
+    sync: NO_CAP,
 };
 
 static mut EXEC: Executor<8, 96> = Executor::new();
@@ -397,6 +400,19 @@ impl Comp {
             // No room for the task: drop this frame's flush and try again.
             self.composing = false;
             self.damage(r);
+        }
+    }
+
+    /// Nothing to draw, render or flush: the framebuffer shows everything
+    /// the compositor has been told.
+    fn idle(&self) -> bool {
+        !self.composing && !self.kicked && self.damage.is_empty() && self.job.is_none() && !self.rendering
+    }
+
+    /// Answer a waiting `#sync` once idle.
+    fn settle(&mut self) {
+        if self.sync != NO_CAP && self.idle() {
+            let _ = rt::respond(core::mem::replace(&mut self.sync, NO_CAP), Response::Ok);
         }
     }
 
@@ -830,7 +846,14 @@ fn opened_or_not(i: usize, k: CapSlot, x: i32, y: i32, r: Result<CapSlot, Error>
     }
 }
 
-fn core(_state: usize, d: &'static Delivery) {
+/// The core's handler; after every run, a waiting `#sync` is answered if
+/// the compositor has gone idle.
+fn core(state: usize, d: &'static Delivery) {
+    handle(state, d);
+    c().settle();
+}
+
+fn handle(_state: usize, d: &'static Delivery) {
     if exec().deliver(d) {
         return;
     }
@@ -910,6 +933,15 @@ fn core(_state: usize, d: &'static Delivery) {
             let dropped = c.wins.iter().map(|w| w.dropped).sum();
             let inputs = c.inputs.iter().filter(|&&k| k != NO_CAP).count() as u64;
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("stats"), [c.frames, open, c.focus.map_or(u64::MAX, |f| f as u64), dropped, inputs]));
+            return;
+        }
+        // The tests: answered once nothing is left to draw, render or
+        // flush, so the framebuffer can be read (one waiter at a time).
+        t if t == tag!("sync") && d.badge == 0 && d.is_request() => {
+            if c.sync != NO_CAP {
+                return error(d.reply, Error::Full);
+            }
+            c.sync = rt::keep(d.reply).unwrap_or(NO_CAP);
             return;
         }
         t if t == tag!("input") && d.badge == 0 => {

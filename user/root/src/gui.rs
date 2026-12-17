@@ -921,6 +921,10 @@ async fn drawlist_test() -> Result<(), &'static str> {
         }
         crate::sessions::sleep_ms(20).await;
     }
+    // Its close damaged the screen: read it only once the compositor has
+    // redrawn and flushed everything (it draws into the framebuffer we
+    // read, a band at a time).
+    call(unsafe { COMP }, &Message::new(tag!("sync"))).await.map_err(|_| "#sync")?;
     let (m, fb) = screen().await?;
     let mut c = Checks::new("drawlist");
     c.check(lx >= a.x + W && (ly - a.y).abs() < H, "the list window opens beside the surface window");

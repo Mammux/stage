@@ -33,7 +33,9 @@ actor like the other drivers (`#start`, `#grant`, `#init`).
   the framebuffer (`#share(WRITE)`). `#flush(x, y, w, h)` puts two
   commands on the control queue, `TRANSFER_TO_HOST_2D` and
   `RESOURCE_FLUSH`, waits for the interrupt and answers `#ok`; a second
-  `#flush` while one runs gets `#error(Full)`. `#cursor(x, y, visible)`
+  `#flush` while one runs gets `#error(Full)`, as does a second `#mode`
+  while one runs, but a `#mode` runs alongside a `#flush` (the root
+  actor's tests ask for the mode while the compositor flushes). `#cursor(x, y, visible)`
   goes on the cursor queue with no answer: `UPDATE_CURSOR` when the
   cursor appears or disappears, `MOVE_CURSOR` otherwise.
 * **Tasks.** `#init`, `#mode` and `#flush` each run as an `rt::exec`
@@ -69,7 +71,10 @@ pinned to hart 0, so they never run at the same time and share the scene
   to `#flush` it, and then answers the presents it latched: the answer
   is the frame callback. Presents that arrive meanwhile wait for the
   next composition. The core never waits for an app; it draws each
-  window's last presented frame.
+  window's last presented frame. For the tests, `#sync` (the root
+  actor's unbadged capability, one waiter at a time) is answered once
+  nothing is left to draw, render or flush, so the framebuffer can be
+  read.
 * **Decorations.** Every window gets a 2-pixel border and a 20-pixel
   title bar, focused or not, with a close box. The title is the label,
   in its own colour, then the app's `#title`: an app cannot make its
@@ -460,7 +465,8 @@ show the cursor plane.
 * `demo=drawlist`: one `winapp` draws a test scene (every command, a
   blit from a second frame, a view, shapes big enough to be drawn in
   bands) into its surface and into a list window beside it (`#scene`).
-  The root actor compares the two windows on the framebuffer pixel by
+  The root actor waits for the second list window to close and for
+  `#sync`, then compares the two windows on the framebuffer pixel by
   pixel, and checks that a malformed list, a `#draw` to a surface window
   and a label's third list window are refused.
 * `demo=rwindow`: two QEMUs. Beta listens with a plain shell; alpha has
