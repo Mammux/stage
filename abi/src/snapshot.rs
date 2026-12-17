@@ -26,11 +26,12 @@ pub const OBSERVER: u64 = 1 << 63 | 0x0b5e;
 pub const HEADER: usize = 32;
 pub const HART: usize = 16;
 pub const FLOW: usize = 12;
-pub const DOMAIN: usize = 60;
+pub const DOMAIN: usize = 64;
 /// Bytes of a domain's name (shorter names end with a zero byte).
 pub const NAME: usize = 12;
-/// The layout's version, in the header.
-pub const VERSION: u8 = 1;
+/// The layout's version, in the header. Version 2 added each domain's
+/// [`grant`] bits (a domain record grew from 60 to 64 bytes).
+pub const VERSION: u8 = 2;
 /// Flows reported at most, the busiest first.
 pub const MAX_FLOWS: usize = 24;
 /// The domain id the kernel's own actors are reported under.
@@ -46,6 +47,40 @@ pub const SUSPENDED: u16 = 1;
 pub const TRACED: u16 = 2;
 pub const BANKER: u16 = 4;
 pub const DEAD: u16 = 8;
+
+/// What the root actor granted a program it ran from the disk, by its
+/// manifest (`protocols::manifest`): a domain's `grants`. Root tells the
+/// kernel with the spawn actor's `#granted` (which needs BANK); domains
+/// it did not start that way have 0.
+pub mod grant {
+    /// A program root ran (`#run`): it has its console and the rest of
+    /// these bits. Without it, the other bits mean nothing.
+    pub const RUN: u32 = 1 << 31;
+    pub const WORKERS: u32 = 1;
+    pub const TIMER: u32 = 1 << 1;
+    pub const WINDOW: u32 = 1 << 2;
+    pub const SHELLS: u32 = 1 << 3;
+    pub const OBSERVE: u32 = 1 << 4;
+    pub const DATA: u32 = 1 << 5;
+    /// `service net`.
+    pub const NET: u32 = 1 << 6;
+    /// How many `dir` lines (0 to 3).
+    pub const DIRS_SHIFT: u32 = 8;
+    pub const DIRS_MASK: u32 = 3 << DIRS_SHIFT;
+
+    /// The names of the bits in `g`, in order (`dir` once per directory),
+    /// without `console`, which every program has.
+    pub fn each(g: u32, mut f: impl FnMut(&'static str)) {
+        for (bit, name) in [(WORKERS, "workers"), (TIMER, "timer"), (WINDOW, "window"), (SHELLS, "shells"), (OBSERVE, "observe"), (DATA, "data"), (NET, "net")] {
+            if g & bit != 0 {
+                f(name);
+            }
+        }
+        for _ in 0..(g & DIRS_MASK) >> DIRS_SHIFT {
+            f("dir");
+        }
+    }
+}
 
 /// `cpu_left`, `pages_left` and `kmem_left` of a domain with no budget.
 pub const UNLIMITED: u64 = u64::MAX;
@@ -105,6 +140,9 @@ pub struct Domain {
     pub kmem_used: u32,
     pub kmem_quota: u32,
     pub name: [u8; NAME],
+    /// What root granted it ([`grant`] bits; 0 for a service it started
+    /// itself, or any other domain).
+    pub grants: u32,
 }
 
 impl Domain {
@@ -194,6 +232,7 @@ impl<'a> Writer<'a> {
         self.u32(d.kmem_used);
         self.u32(d.kmem_quota);
         self.put(&d.name);
+        self.u32(d.grants);
     }
 
     /// Bytes written.
@@ -274,12 +313,14 @@ impl<'a> Reader<'a> {
             kmem_used: u32_at(b, at + 40),
             kmem_quota: u32_at(b, at + 44),
             name,
+            grants: u32_at(b, at + 60),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -291,7 +332,7 @@ mod tests {
         w.hart(&Hart { busy: 7, delivered: 8 });
         w.flow(&Flow { from: INTERRUPTS, to: 3, count: 9 });
         let k = Domain { id: KERNEL, actors: 9, name: name_bytes(b"kernel"), cpu_left: UNLIMITED, pages_left: UNLIMITED32, kmem_quota: UNLIMITED32, ..Default::default() };
-        let d = Domain { id: 12, actors: 2, flags: SUSPENDED | BANKER, queued: 3, deepest: 2, cpu_used: 1 << 40, cpu_left: 99, pages: 40, pages_left: 10, kmem_used: 4096, kmem_quota: 1 << 20, name: name_bytes(b"a-long-domain-name") };
+        let d = Domain { id: 12, actors: 2, flags: SUSPENDED | BANKER, queued: 3, deepest: 2, cpu_used: 1 << 40, cpu_left: 99, pages: 40, pages_left: 10, kmem_used: 4096, kmem_quota: 1 << 20, name: name_bytes(b"a-long-domain-name"), grants: grant::RUN | grant::DATA | 2 << grant::DIRS_SHIFT };
         w.domain(&k);
         w.domain(&d);
         let len = w.len();
@@ -305,6 +346,11 @@ mod tests {
         assert_eq!(r.domain(0).name(), "kernel");
         assert_eq!(r.domain(1).name(), "a-long-domai");
         assert!(Reader::new(&buf[..len - 1]).is_none(), "a short payload is refused");
+        let mut names = std::vec::Vec::new();
+        grant::each(r.domain(1).grants, |n| names.push(n));
+        assert_eq!(names, ["data", "dir", "dir"]);
+        buf[0] = 1;
+        assert!(Reader::new(&buf[..len]).is_none(), "an older version is refused");
     }
 
     #[test]

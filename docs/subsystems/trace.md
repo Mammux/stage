@@ -52,8 +52,13 @@ writer and a reader tested against each other on the host:
   messages waiting in their mailboxes in all and in the fullest, the CPU
   used and left (`cpu_used`, `cpu_left`), pages mapped and the page
   budget left, and kernel memory in flight and its quota
-  (`Domain::kmem_quota`, set with the quota). 26 records fit with the
-  flows and 8 harts; the reader asks again from `first + domains` until
+  (`Domain::kmem_quota`, set with the quota), and what the root actor
+  granted the program in it (`grants`, `abi::snapshot::grant` bits: run
+  by root, then workers, timer, window, shells, observe, data, net and
+  the number of `dir`s), which root sets with spawn `#granted` (BANK, so
+  a program cannot change its own) as it runs a program from the disk.
+  Layout version 2 (records of 64 bytes); a reader refuses another
+  version. 25 records fit with the flows and 8 harts; the reader asks again from `first + domains` until
   it has `domains_total`.
 * **Flows.** In the part whose `first` is 0: messages from one domain to
   another (interrupts as `u32::MAX`) among the events recorded since the

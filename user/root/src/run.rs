@@ -224,6 +224,11 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         if display != NO_CAP && !grants.window {
             let _ = rt::drop_cap(display);
         }
+        // What it gets of the GUI part of its manifest (window, shells,
+        // observe): a peer's display, or ours from a desktop shell.
+        let gui = (display != NO_CAP && grants.window) || (remote.is_none() && unsafe { *core::ptr::addr_of!(DESKTOP) } && crate::gui::has_compositor());
+        // For the system monitor: what it was granted.
+        grants.record(dom, gui);
         // What else its manifest asks for: workers, the timer, directories.
         if let Err(why) = grants.give(actor, dom, label).await {
             let _ = rt::drop_cap(actor);
@@ -323,6 +328,38 @@ impl Grants {
         // SAFETY: the path is in the load buffer, which holds the ELF this
         // came from until the run ends.
         (len > 0).then(|| unsafe { core::slice::from_raw_parts((BUF_VA as usize + at) as *const u8, len) })
+    }
+
+    /// The grants as `abi::snapshot::grant` bits; `gui` says whether the
+    /// program gets the GUI part (window, shells, observe), which needs a
+    /// desktop shell or a peer's display.
+    pub fn bits(&self, gui: bool) -> u32 {
+        use rt::abi::snapshot::grant as g;
+        let mut b = g::RUN;
+        for (on, bit) in [(self.workers, g::WORKERS), (self.timer, g::TIMER), (self.data, g::DATA)] {
+            if on {
+                b |= bit;
+            }
+        }
+        if gui {
+            for (on, bit) in [(self.window, g::WINDOW), (self.shells, g::SHELLS), (self.observe, g::OBSERVE)] {
+                if on {
+                    b |= bit;
+                }
+            }
+        }
+        if self.services.iter().flatten().any(|&s| manifest::SERVICES[s] == "net") {
+            b |= g::NET;
+        }
+        let dirs = self.dirs.iter().filter(|d| d.1 > 0).count() as u32;
+        b | dirs.min(3) << g::DIRS_SHIFT
+    }
+
+    /// Tell the kernel what the program in `dom` was granted (spawn
+    /// `#granted`, one-way), for the system monitor.
+    pub fn record(&self, dom: CapSlot, gui: bool) {
+        let m = rt::domain::SpawnRequest::Granted { grants: self.bits(gui) as u64, domain: dom }.encode();
+        let _ = rt::send(crate::boot::SPAWN, NO_CAP, &m.message);
     }
 
     /// The kernel log line that says what `label` gets.
@@ -488,6 +525,8 @@ pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot, Grants), &'stat
         let grants = Grants::of(elf).ok_or("its manifest asks for something unknown")?;
         grants.log(label);
         let (dom, actor) = crate::boot::load_elf_with(elf, label, DomainOpts::default()).await.map_err(|_| "could not load it")?;
+        // Loaded for the GUI at boot (the terminal), which gets it all.
+        grants.record(dom, true);
         Ok((dom, actor, grants))
     }
     .await;

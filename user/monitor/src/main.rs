@@ -154,7 +154,7 @@ static mut S: Monitor = Monitor {
     shown: 0,
     events: 0,
     s: Sample {
-        domains: [snap::Domain { id: 0, actors: 0, flags: 0, queued: 0, deepest: 0, cpu_used: 0, cpu_left: 0, pages: 0, pages_left: 0, kmem_used: 0, kmem_quota: 0, name: [0; snap::NAME] }; MAX_DOMAINS],
+        domains: [snap::Domain { id: 0, actors: 0, flags: 0, queued: 0, deepest: 0, cpu_used: 0, cpu_left: 0, pages: 0, pages_left: 0, grants: 0, kmem_used: 0, kmem_quota: 0, name: [0; snap::NAME] }; MAX_DOMAINS],
         share: [0; MAX_DOMAINS],
         n: 0,
         total: 0,
