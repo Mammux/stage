@@ -287,6 +287,12 @@ fn shell_input() -> Vec<u8> {
         .to_vec()
 }
 
+/// Capability manifests: `notes` asks for its own directory and a
+/// read-only view of `www`; `hello` asks for nothing and gets its console.
+fn notes_input() -> Vec<u8> {
+    b"run notes\rrun notes add first note\rrun notes add second note\rrun notes\rrun notes www\rls data\rrun hello\rexit\r".to_vec()
+}
+
 /// `pprimes` against `primes`: the same 5,000 primes with one worker,
 /// one per hart and four, with a worker that crashes and one that hangs,
 /// then N of 1 and 0, a usage error, and 100,000 primes quietly with one
@@ -1382,6 +1388,15 @@ const TESTS: &[Test] = &[
         expect: "usage: run pprimes N|exited with code 0",
         ready: "stage> ",
         check: Some(check_pprimes),
+        net: None,
+    },
+    Test {
+        args: "demo=shell notes",
+        secs: 60,
+        input: notes_input,
+        expect: "root: run notes: grants console data dir www|root: run hello: grants console\r|no notes yet|noted (11 bytes in data/notes/notes.txt)|noted (23 bytes in data/notes/notes.txt)|- first note\r\n- second note|www (read-only): |writing to www: not permitted|notes/",
+        ready: "stage> ",
+        check: None,
         net: None,
     },
     Test {

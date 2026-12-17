@@ -25,6 +25,13 @@ in [protocols.md](protocols.md).
   of the trace service's `#snapshot` into `buf`, to read with
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
+* `rt::manifest!(workers, timer, window, shells, observe, data,
+  dir("www"))` declares what a disk program needs (any of them, in any
+  order); the root actor grants exactly that before `#start`
+  ([guide](../guide/writing-programs.md#saying-what-it-needs-the-manifest)).
+  `rt::program::Caps` collects every grant with `take(d)`: `gui`,
+  `workers`, `data()` (an `Fs` for its own directory) and `dir(i)` (an
+  `Fs` for the i-th `dir`, read-only).
 * `rt::program::Workers` collects a program's `#workers` set-up (the
   number of harts, a spawn capability for actors only, its own domain)
   and its `#timer` (the kernel's timer actor) with `take`;
@@ -48,7 +55,7 @@ if the future is larger than `S`).
 | `join(a, b)` | waits for two futures at once |
 | `send_when_ready(target, reply, msg, buf)` | sends and, on `Full`, waits for the one-time `#writable` |
 | `notified(bits)` | waits for notification bits: a kernel `#notify`, or `Executor::notify(bits)` from the actor's own handler (work for idle tasks) |
-| `within(timer, ticks, f)` | runs the future `f` for at most `ticks`: its output, or `TimedOut` (an `#after` to the timer, which every disk program gets as `Workers::timer`) |
+| `within(timer, ticks, f)` | runs the future `f` for at most `ticks`: its output, or `TimedOut` (an `#after` to the timer, which a disk program with `timer` in its manifest gets as `Workers::timer`) |
 | `sleep(timer, ticks)` | waits `ticks` |
 
 An `Asked` that is dropped before its answer (inside a `within` that

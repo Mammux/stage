@@ -332,7 +332,6 @@ impl Grants {
                 let _ = write!(l, " dir {}", core::str::from_utf8(p).unwrap_or("?"));
             }
         }
-        let _ = write!(l, "\n");
         l.flush();
     }
 

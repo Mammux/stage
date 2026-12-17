@@ -75,14 +75,49 @@ killed. `primes` reads the clock while it works and ends each round after
 5 ms with a `flush().await`, which ends the handler; the next round runs
 when the answer comes. Use the same pattern for any long computation.
 
+## Saying what it needs: the manifest
+
+A program gets its console and nothing else unless it asks. It asks in
+its manifest, one line in `main.rs`:
+
+```rust
+rt::manifest!(data, dir("www"));
+```
+
+The macro puts the list in the ELF section `.stage.manifest`, which the
+root actor reads before it loads the program and grants exactly what is
+listed, in `Setup` messages before `#start` (the kernel log says what,
+for example `root: run notes: grants console data dir www`). A program
+with no manifest, such as `hello`, gets only its console; one that asks
+for something unknown is not run.
+
+| Need | What the program gets |
+|---|---|
+| `workers` | the number of harts and what it needs to start actors in its own domain (`Setup::Workers`) |
+| `timer` | the kernel's timer actor, for `#after` and `exec::within` (`Setup::Timer`) |
+| `window` | a display capability, its own domain and actor, the timer and the wall clock, from the terminal window's shell (`Setup::Display`, `Own`, `Clock`) |
+| `shells` | a capability to ask the root actor for shells (the terminal app) |
+| `observe` | the trace service, `#snapshot` only (the monitor app) |
+| `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
+| `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
+
+`rt::program::Caps` collects all of it: call `caps.take(d)` in the
+handler before `Started::from`, then `caps.data()` and `caps.dir(0)` give
+`rt::fs::Fs` clients confined to those directories, `caps.workers` the
+`Workers` and `caps.gui` the `Gui`. `user/notes` is the example: it
+keeps its notes in `data/notes/notes.txt`, can list `www` but not write
+there (`NotPermitted`), and holds no capability to anything else on the
+disk. `Workers::take` and `Gui::take` still work for a program that
+needs only those.
+
 ## Using several harts
 
 One actor runs on one hart at a time, so a program that wants several
-harts starts more actors. Before `#start`, every program gets
-`Setup::Workers`, the number of harts and what it needs to start actors
-in its own domain, and `Setup::Timer`, the kernel's timer. Collect both
-with `rt::program::Workers::take` in the handler. `user/pprimes` is the
-example:
+harts starts more actors. With `workers` and `timer` in its manifest,
+a program gets `Setup::Workers`, the number of harts and what it needs
+to start actors in its own domain, and `Setup::Timer`, the kernel's
+timer. Collect both with `rt::program::Workers::take` in the handler.
+`user/pprimes` (`rt::manifest!(workers, timer)`) is the example:
 
 * **Say what the workers do as a trait.** `rt::actor!` turns
   `fn block(lo: u64, hi: u64, round: u64, trouble: u64) -> (u64, u64,
@@ -136,8 +171,9 @@ example:
 
 ## A graphical program
 
-A program run from the terminal window's shell also gets what it needs
-for a window, in three messages before `#start`: collect them with
+A program with `window` in its manifest, run from the terminal window's
+shell, gets what it needs for a window, in three messages before
+`#start`: collect them with
 `rt::program::Gui::take` in the handler, as `user/clock` does.
 `gui.display` is a display capability labelled with the program's name,
 `gui.memory` and `gui.domain` make its `rt::display::Surface`, `gui.me`
@@ -153,8 +189,10 @@ details.
 
 ## Talking to services
 
-Programs get only their terminal. A service such as the file system is
-reached through a capability the program is given; the typed clients
+Programs get only their terminal and what their manifest asks for. A
+service such as the file system is reached through a capability the
+program is given (`data` and `dir` in the manifest are file system
+capabilities); the typed clients
 (`Fs`, `Spawn`, `Memory`, `Console`) are in
 [reference/protocols.md](../reference/protocols.md), and the lower-level
 `ask` and `call` in [reference/rt.md](../reference/rt.md).

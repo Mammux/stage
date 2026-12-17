@@ -63,10 +63,11 @@ rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               nameserver.rs, proxy.rs, gfx.rs (drawing, antialiased discs and
               capsules) and font.rs (generated), utf8.rs, keymap.rs (keyboard
               layouts), calendar.rs (dates from Unix time), and the
-              typed clients fs.rs, console.rs, program.rs, domain.rs, gpu.rs,
+              typed clients fs.rs, console.rs, program.rs (Started, Caps, manifest!), domain.rs, gpu.rs,
               display.rs, and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs), wire.rs
-              (values for actor! protocols) and the
+              (values for actor! protocols), manifest.rs (what a program asks
+              the root actor for) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
               grant, gpu, display and input tables, drawlist.rs (the commands of a
               list window's #draw), bridge.rs, and link.rs (the frames between bridges)
@@ -103,6 +104,7 @@ cryptobench/  checks and times sshcrypto in the guest (demo=keys)
 hello/        disk program: a greeting
 primes/       disk program: the first N primes
 pprimes/      disk program: the first N primes, found by a supervised team of worker actors on several harts
+notes/        disk program: notes in a directory of its own (the capability manifest example)
 spew/         disk program: 1 MiB of output
 burn/         disk program: uses the CPU until stopped (budget tests)
 prog.ld       link script for programs the loader starts
