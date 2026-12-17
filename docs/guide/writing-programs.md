@@ -100,11 +100,13 @@ for something unknown is not run.
 | `observe` | the trace service, `#snapshot` only (the monitor app) |
 | `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
 | `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
+| `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two). Root knows one: `net`, the TCP/IP stack for `#connect` and `#ping` only, with a capability to the program itself for its connections' events |
 
 `rt::program::Caps` collects all of it: call `caps.take(d)` in the
 handler before `Started::from`, then `caps.data()` and `caps.dir(0)` give
 `rt::fs::Fs` clients confined to those directories, `caps.workers` the
-`Workers` and `caps.gui` the `Gui`. `user/notes` is the example: it
+`Workers`, `caps.gui` the `Gui` and `caps.service("net")` a service's
+capability. `user/notes` is the example: it
 keeps its notes in `data/notes/notes.txt`, can list `www` but not write
 there (`NotPermitted`), and holds no capability to anything else on the
 disk. `Workers::take` and `Gui::take` still work for a program that

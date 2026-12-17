@@ -337,6 +337,11 @@ pub fn admin(badge: u64) -> bool {
 /// `STATS_BADGE`): `#ping` and `#stats`, `#tcpstats` and the like only.
 pub const STATS_BADGE: u64 = 1 << 61;
 
+/// The stack's badge bit for a program's client (`tcpip`'s
+/// `PROGRAM_BADGE`, capability manifests' `service("net")`): `#connect`
+/// and `#ping` only.
+pub const PROGRAM_BADGE: u64 = 1 << 60;
+
 /// A statistics-only client capability to a stack shard.
 pub fn stats_client(stack: CapSlot, n: u64) -> CapSlot {
     client(stack, STATS_BADGE | n)

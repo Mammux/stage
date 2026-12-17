@@ -26,12 +26,13 @@ in [protocols.md](protocols.md).
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
 * `rt::manifest!(workers, timer, window, shells, observe, data,
-  dir("www"))` declares what a disk program needs (any of them, in any
+  dir("www"), service("net"))` declares what a disk program needs (any of them, in any
   order); the root actor grants exactly that before `#start`
   ([guide](../guide/writing-programs.md#saying-what-it-needs-the-manifest)).
   `rt::program::Caps` collects every grant with `take(d)`: `gui`,
   `workers`, `data()` (an `Fs` for its own directory) and `dir(i)` (an
-  `Fs` for the i-th `dir`, read-only).
+  `Fs` for the i-th `dir`, read-only) and `service(name)` (the client
+  capability of a `service`).
 * `rt::program::Workers` collects a program's `#workers` set-up (the
   number of harts, a spawn capability for actors only, its own domain)
   and its `#timer` (the kernel's timer actor) with `take`;

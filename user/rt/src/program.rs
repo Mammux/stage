@@ -206,12 +206,19 @@ pub struct Caps {
     pub data: CapSlot,
     /// `dir PATH`, in the manifest's order: read-only directories.
     pub dirs: [CapSlot; protocols::manifest::MAX_DIRS],
+    /// `service NAME`: each service's name (`abi::tag_of`) and client
+    /// capability.
+    pub services: [(u64, CapSlot); protocols::manifest::MAX_SERVICES],
+    /// A capability to the program itself (badge
+    /// `protocols::program::SERVICE_EVENTS`) that came with a service, for
+    /// the service's events (`rt::net`'s connections).
+    pub events: CapSlot,
 }
 
 impl Caps {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Caps {
-        Caps { gui: Gui::new(), workers: Workers::new(), data: NO_CAP, dirs: [NO_CAP; protocols::manifest::MAX_DIRS] }
+        Caps { gui: Gui::new(), workers: Workers::new(), data: NO_CAP, dirs: [NO_CAP; protocols::manifest::MAX_DIRS], services: [(0, NO_CAP); protocols::manifest::MAX_SERVICES], events: NO_CAP }
     }
 
     /// Keep the capabilities of any `Setup` message; false if `d` is
@@ -227,6 +234,16 @@ impl Caps {
                 Some(slot) => *slot = keep(dir),
                 None => return false,
             },
+            Ok(Some(Setup::Service { name, service, events })) => {
+                let Some(slot) = self.services.iter_mut().find(|s| s.1 == NO_CAP) else { return false };
+                *slot = (name, keep(service));
+                if events != NO_CAP {
+                    // Every service's is the same: keep one.
+                    if self.events == NO_CAP {
+                        self.events = keep(events);
+                    }
+                }
+            }
             _ => return false,
         }
         true
@@ -240,6 +257,13 @@ impl Caps {
     /// Read-only directory `i` (the manifest's `i`th `dir`).
     pub fn dir(&self, i: usize) -> Option<crate::fs::Fs> {
         self.dirs.get(i).copied().filter(|&c| c != NO_CAP).map(crate::fs::Fs)
+    }
+
+    /// The client capability for service `name` (manifest `service
+    /// NAME`).
+    pub fn service(&self, name: &str) -> Option<CapSlot> {
+        let t = crate::abi::tag_of(name);
+        self.services.iter().find(|s| s.0 == t && s.1 != NO_CAP).map(|s| s.1)
     }
 }
 
@@ -259,11 +283,12 @@ pub const fn manifest_bytes<const N: usize>(s: &str) -> [u8; N] {
 /// Declare what the program needs; the root actor grants exactly that
 /// before `#start` (see `protocols::manifest`), and [`Caps::take`]
 /// collects it. Each need is a word: `workers`, `timer`, `window`,
-/// `shells`, `observe`, `data`, or `dir("PATH")`. A program with no
-/// manifest gets its console and nothing else.
+/// `shells`, `observe`, `data`, `dir("PATH")` or `service("NAME")` (the
+/// services are in `protocols::manifest`'s table: `net`). A program with
+/// no manifest gets its console and nothing else.
 ///
 /// ```ignore
-/// rt::manifest!(workers, timer, data, dir("www"));
+/// rt::manifest!(workers, timer, data, dir("www"), service("net"));
 /// ```
 #[macro_export]
 macro_rules! manifest {
@@ -277,6 +302,9 @@ macro_rules! manifest {
     };
     (@acc [$($acc:expr),*] dir($p:literal) $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* "dir ", $p, "\n"] $($($rest)*)?);
+    };
+    (@acc [$($acc:expr),*] service($n:literal) $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* "service ", $n, "\n"] $($($rest)*)?);
     };
     (@acc [$($acc:expr),*] $need:ident $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* $crate::__manifest_word!($need), "\n"] $($($rest)*)?);
