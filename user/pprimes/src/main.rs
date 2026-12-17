@@ -591,4 +591,6 @@ fn handle(state: usize, d: &'static Delivery) {
     }
 }
 
+// What it needs from the root actor: actors of its own and the timer.
+rt::manifest!(workers, timer);
 rt::entry!(_start, handle);

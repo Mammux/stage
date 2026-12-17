@@ -34,6 +34,7 @@
 //! permitted")` unless they come through an admin client badge.
 
 use rt::fs::{Fs, FsError};
+use rt::protocols::manifest::Manifest;
 use rt::domain::DomainOpts;
 use rt::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
@@ -195,6 +196,9 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         }
         let size = size?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
+        // What it may have: its manifest, read before it is loaded.
+        let grants = Grants::of(elf).ok_or("its manifest asks for something unknown")?;
+        grants.log(label);
         let parent = match remote {
             // Under the link's guest domain, so that it ends with the link.
             Some(i) => crate::link::guest(i).await.ok_or("the link is gone")?,
@@ -212,16 +216,19 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         let args = unsafe { (*core::ptr::addr_of!(ARGS)).as_ref() }.copied().unwrap_or(Args::empty());
         // SAFETY: set by `handle` for this run, which is the only one.
         let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
-        if display != NO_CAP && crate::gui::give_display(actor, dom, display, label).is_err() {
+        if display != NO_CAP && grants.window && crate::gui::give_display(actor, dom, display, grants).is_err() {
             let _ = rt::drop_cap(actor);
             let _ = rt::drop_cap(dom);
             return Err("no display for it");
         }
-        // Every program may start actors of its own in its domain.
-        if give_workers(actor, dom).is_err() {
+        if display != NO_CAP && !grants.window {
+            let _ = rt::drop_cap(display);
+        }
+        // What else its manifest asks for: workers, the timer, directories.
+        if let Err(why) = grants.give(actor, dom, label).await {
             let _ = rt::drop_cap(actor);
             let _ = rt::drop_cap(dom);
-            return Err("could not start it");
+            return Err(why);
         }
         if let Some(i) = remote {
             // The relay takes the peer's console, its continuation and the
@@ -237,7 +244,7 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         }
         // The clock app: a desktop shell's programs get a display first.
         if unsafe { *core::ptr::addr_of!(DESKTOP) } {
-            if crate::gui::setup_app(actor, dom, label).await.is_err() {
+            if crate::gui::setup_app(actor, dom, label, grants).await.is_err() {
                 let _ = rt::drop_cap(actor);
                 let _ = rt::drop_cap(dom);
                 return Err("no display for it");
@@ -273,39 +280,136 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
     unsafe { *core::ptr::addr_of_mut!(RUNNING) = false };
 }
 
-/// [`Setup::Workers`](rt::program::Setup::Workers) for a program in
-/// `dom`: the spawn actor through a capability that may only start, stop
-/// and watch actors, its own domain with SPAWN (and GRANT, to name it in
-/// each `#actor`) and the number of harts, then [`Setup::Timer`] with the
-/// kernel's timer. Its actors are charged to its domain like the program
-/// itself.
-fn give_workers(actor: CapSlot, dom: CapSlot) -> Result<(), rt::abi::Error> {
-    use crate::boot::{only, SPAWN};
-    use rt::abi::rights;
-    let spawn = rt::mint(SPAWN, rt::abi::spawn::ACTORS, rights::SEND)?;
-    let domain = only(dom, rights::SPAWN | rights::GRANT);
-    let m = rt::program::Setup::Workers { harts: crate::boot::b().harts, spawn, domain }.encode();
-    let sent = rt::send(actor, NO_CAP, &m.message);
-    // The domain capability has GRANT, so the program got a copy: drop
-    // ours. The spawn capability moved, unless the send failed.
-    let _ = rt::drop_cap(domain);
-    if sent.is_err() {
-        let _ = rt::drop_cap(spawn);
+/// What a program's manifest (`rt::manifest!`, `protocols::manifest`)
+/// lets it have besides its console. Directories are named by path in
+/// the load buffer, which no other run touches until this one ends.
+#[derive(Clone, Copy, Default)]
+pub struct Grants {
+    pub workers: bool,
+    pub timer: bool,
+    pub window: bool,
+    pub shells: bool,
+    pub observe: bool,
+    pub data: bool,
+    dirs: [(usize, usize); rt::protocols::manifest::MAX_DIRS],
+}
+
+impl Grants {
+    /// The grants for `elf`, from its manifest; `None` if the manifest
+    /// asks for something this version does not know. No manifest: the
+    /// console only.
+    pub fn of(elf: &[u8]) -> Option<Grants> {
+        let m = Manifest::of_elf(elf).ok()?;
+        let mut g = Grants { workers: m.workers, timer: m.timer, window: m.window, shells: m.shells, observe: m.observe, data: m.data, ..Default::default() };
+        for (k, p) in m.dirs.iter().enumerate() {
+            if let Some(p) = p {
+                // Where the path lies in `elf` (the load buffer).
+                g.dirs[k] = (p.as_ptr() as usize - elf.as_ptr() as usize, p.len());
+            }
+        }
+        Some(g)
     }
-    sent?;
-    // The timer, SEND only (it moves), for time-outs.
-    let timer = only(crate::boot::TIMER, rights::SEND);
-    let m = rt::program::Setup::Timer { timer }.encode();
-    rt::send(actor, NO_CAP, &m.message).inspect_err(|_| {
-        let _ = rt::drop_cap(timer);
-    })?;
-    Ok(())
+
+    fn dir(&self, k: usize) -> Option<&'static [u8]> {
+        let (at, len) = self.dirs[k];
+        // SAFETY: the path is in the load buffer, which holds the ELF this
+        // came from until the run ends.
+        (len > 0).then(|| unsafe { core::slice::from_raw_parts((BUF_VA as usize + at) as *const u8, len) })
+    }
+
+    /// The kernel log line that says what `label` gets.
+    pub fn log(&self, label: &str) {
+        let mut l = rt::Line::new();
+        use core::fmt::Write;
+        let _ = write!(l, "root: run {}: grants console", label);
+        for (on, name) in [(self.workers, "workers"), (self.timer, "timer"), (self.window, "window"), (self.shells, "shells"), (self.observe, "observe"), (self.data, "data")] {
+            if on {
+                let _ = write!(l, " {}", name);
+            }
+        }
+        for k in 0..self.dirs.len() {
+            if let Some(p) = self.dir(k) {
+                let _ = write!(l, " dir {}", core::str::from_utf8(p).unwrap_or("?"));
+            }
+        }
+        let _ = write!(l, "\n");
+        l.flush();
+    }
+
+    /// Send `actor` what these grants hold besides the GUI set-up
+    /// (`gui::setup`): `Setup::Workers` (the spawn actor through a
+    /// capability that may only start, stop and watch actors, its own
+    /// domain with SPAWN and GRANT, the number of harts; its actors are
+    /// charged to its domain like the program itself), `Setup::Timer`,
+    /// and its directories from our disk.
+    async fn give(self, actor: CapSlot, dom: CapSlot, label: &str) -> Result<(), &'static str> {
+        use crate::boot::{only, SPAWN};
+        use rt::abi::rights;
+        use rt::program::Setup;
+        if self.workers {
+            let spawn = rt::mint(SPAWN, rt::abi::spawn::ACTORS, rights::SEND).map_err(|_| "could not start it")?;
+            let domain = only(dom, rights::SPAWN | rights::GRANT);
+            let m = Setup::Workers { harts: crate::boot::b().harts, spawn, domain }.encode();
+            let sent = rt::send(actor, NO_CAP, &m.message);
+            // The domain capability has GRANT, so the program got a copy:
+            // drop ours. The spawn capability moved, unless the send failed.
+            let _ = rt::drop_cap(domain);
+            if sent.is_err() {
+                let _ = rt::drop_cap(spawn);
+                return Err("could not start it");
+            }
+        }
+        if self.timer {
+            // SEND only: it moves.
+            let timer = only(crate::boot::TIMER, rights::SEND);
+            give_cap(actor, timer, Setup::Timer { timer }.encode().message)?;
+        }
+        if !self.data && self.dirs.iter().all(|d| d.1 == 0) {
+            return Ok(());
+        }
+        let disk = crate::boot::disk_fs();
+        if disk == NO_CAP {
+            return Err("no disk for its directories");
+        }
+        let disk = Fs(disk);
+        if self.data {
+            // `data/NAME`, made on its first run.
+            let short = label.rsplit(':').next().unwrap_or(label).as_bytes();
+            let mut path = [0u8; 5 + NAME_MAX];
+            path[..5].copy_from_slice(b"data/");
+            let n = short.len().min(NAME_MAX);
+            path[5..5 + n].copy_from_slice(&short[..n]);
+            let path = &path[..5 + n];
+            for p in [&path[..4], path] {
+                match disk.mkdir(p).await {
+                    Ok(()) | Err(FsError::Exists) => {}
+                    Err(_) => return Err("could not make its data directory"),
+                }
+            }
+            let dir = disk.dir(path, false).await.map_err(|_| "could not open its data directory")?;
+            give_cap(actor, dir.0, Setup::Data { dir: dir.0 }.encode().message)?;
+        }
+        for k in 0..self.dirs.len() {
+            let Some(p) = self.dir(k) else { continue };
+            let dir = disk.dir(p, true).await.map_err(|_| "a directory it needs is missing")?;
+            give_cap(actor, dir.0, Setup::Dir { index: k as u64, dir: dir.0 }.encode().message)?;
+        }
+        Ok(())
+    }
+}
+
+/// Send `m`, which carries `cap`, and let go of our copy either way.
+fn give_cap(actor: CapSlot, cap: CapSlot, m: Message) -> Result<(), &'static str> {
+    let sent = rt::send(actor, NO_CAP, &m);
+    let _ = rt::drop_cap(cap);
+    sent.map(drop).map_err(|_| "could not start it")
 }
 
 /// Load the program `name` from our disk into a fresh domain, as `#run`
 /// does, without starting it: its domain and actor (the terminal at
-/// boot, `gui::start_terminal`). Fails with "busy" during a `#run`.
-pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot), &'static str> {
+/// boot, `gui::start_terminal`), and what its manifest grants it. Fails
+/// with "busy" during a `#run`.
+pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot, Grants), &'static str> {
     let running = unsafe { &mut *core::ptr::addr_of_mut!(RUNNING) };
     if *running {
         return Err("busy");
@@ -318,7 +422,10 @@ pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot), &'static str> 
     let r = async {
         let size = read(Fs(crate::boot::disk_fs()), name).await?;
         let elf = unsafe { core::slice::from_raw_parts(BUF_VA as *const u8, size as usize) };
-        crate::boot::load_elf_with(elf, label, DomainOpts::default()).await.map_err(|_| "could not load it")
+        let grants = Grants::of(elf).ok_or("its manifest asks for something unknown")?;
+        grants.log(label);
+        let (dom, actor) = crate::boot::load_elf_with(elf, label, DomainOpts::default()).await.map_err(|_| "could not load it")?;
+        Ok((dom, actor, grants))
     }
     .await;
     unsafe { *core::ptr::addr_of_mut!(RUNNING) = false };

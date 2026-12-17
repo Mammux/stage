@@ -324,25 +324,32 @@ pub async fn display_for_peer(name: &str) -> Result<CapSlot, Error> {
 /// GUI set-up before its `#start` (remote windows): `display` is that
 /// instance's display, through the bridge, and the rest is ours: the
 /// memory actor, its own domain and actor, the timer and the wall clock.
-pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot, name: &str) -> Result<(), Error> {
-    setup(actor, dom, display, crate::boot::ROOT_GUEST_SHELLS, name)
+pub fn give_display(actor: CapSlot, dom: CapSlot, display: CapSlot, grants: crate::run::Grants) -> Result<(), Error> {
+    setup(actor, dom, display, crate::boot::ROOT_GUEST_SHELLS, grants)
 }
 
-/// What a graphical program gets before `#start`: `display`, the
-/// memory actor, its own domain and actor, the timer and the wall-clock
-/// epoch, and a capability to ask us for shells (badge `shells`, see
-/// [`shell_for`]) with its domain to create them under. The monitor app
-/// (`name` is `monitor`, read from our own disk) also gets the trace
-/// service, through a capability that may only `#snapshot`.
-fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64, name: &str) -> Result<(), Error> {
+/// What a graphical program gets before `#start`, as its manifest
+/// (`grants`) asks: for `window`, `display`, the memory actor, its own
+/// domain and actor, the timer and the wall-clock epoch; for `shells`, a
+/// capability to ask us for shells (badge `shells`, see [`shell_for`])
+/// with its domain to create them under; for `observe` (the monitor
+/// app), the trace service, through a capability that may only
+/// `#snapshot`.
+fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64, grants: crate::run::Grants) -> Result<(), Error> {
     use rt::program::Setup;
-    rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
-    let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
-    rt::send(actor, NO_CAP, &own.encode().message)?;
-    rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
-    let shells = Setup::Shells { shells: crate::boot::client(crate::boot::SELF, shells & !crate::boot::CLIENT), domain: only(dom, rights::SPAWN | rights::GRANT) };
-    rt::send(actor, NO_CAP, &shells.encode().message)?;
-    if name == "monitor" {
+    if grants.window {
+        rt::send(actor, NO_CAP, &Setup::Display { display, memory: only(MEMORY, rights::SEND) }.encode().message)?;
+        let own = Setup::Own { domain: only(dom, rights::MAP | rights::GRANT), actor: only(actor, rights::SEND | rights::GRANT) };
+        rt::send(actor, NO_CAP, &own.encode().message)?;
+        rt::send(actor, NO_CAP, &Setup::Clock { epoch_ns: crate::wall::epoch_ns(), timer: only(TIMER, rights::SEND) }.encode().message)?;
+    } else if display != NO_CAP {
+        let _ = rt::drop_cap(display);
+    }
+    if grants.shells {
+        let shells = Setup::Shells { shells: crate::boot::client(crate::boot::SELF, shells & !crate::boot::CLIENT), domain: only(dom, rights::SPAWN | rights::GRANT) };
+        rt::send(actor, NO_CAP, &shells.encode().message)?;
+    }
+    if grants.observe {
         let tracer = rt::mint(crate::boot::TRACER, rt::abi::snapshot::OBSERVER, rights::SEND)?;
         rt::send(actor, NO_CAP, &Setup::Observe { tracer }.encode().message)?;
     }
@@ -352,12 +359,12 @@ fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64, name: &str
 /// A program that a desktop shell runs (the clock app, the terminal),
 /// between loading and `#start`: a display labelled with its name and
 /// the rest of [`setup`]. Nothing if there is no compositor.
-pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str) -> Result<(), Error> {
-    if unsafe { COMP } == NO_CAP {
+pub async fn setup_app(actor: CapSlot, dom: CapSlot, name: &str, grants: crate::run::Grants) -> Result<(), Error> {
+    if unsafe { COMP } == NO_CAP || !(grants.window || grants.shells || grants.observe) {
         return Ok(());
     }
-    let (display, _) = display_for(name).await?;
-    setup(actor, dom, display, crate::boot::ROOT_SHELLS, name)
+    let display = if grants.window { display_for(name).await?.0 } else { NO_CAP };
+    setup(actor, dom, display, crate::boot::ROOT_SHELLS, grants)
 }
 
 /// `#shell` from a program we set up (badge `ROOT_SHELLS`, or
@@ -630,8 +637,8 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     let _ = rt::drop_cap(mode.framebuffer);
     let cols = (mode.width as i32 - 2 * BORDER - 24) / CHAR_W;
     let rows = (mode.height as i32 - TITLE_H - 2 * BORDER - 24) / CHAR_H;
-    let (dom, term) = crate::run::load_file(b"term").await?;
-    let set = setup_app(term, dom, "terminal").await;
+    let (dom, term, grants) = crate::run::load_file(b"term").await?;
+    let set = setup_app(term, dom, "terminal", grants).await;
     let _ = rt::drop_cap(dom);
     set.map_err(|_| "display capability")?;
     let mut args = [0u8; 24];

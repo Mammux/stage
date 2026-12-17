@@ -588,4 +588,6 @@ fn monitor(_state: usize, d: &'static Delivery) {
     }
 }
 
+// What it needs from the root actor (see `rt::manifest!`).
+rt::manifest!(window, observe);
 rt::entry!(_start, monitor);
