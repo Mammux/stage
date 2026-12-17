@@ -58,7 +58,11 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
     |_cx: &mut Ctx, mut env: Envelope| {
         let reply = env.reply.take();
         let d = env.msg.data;
+        // A badged capability (`abi::spawn::ACTORS`, a program's) may only
+        // start, stop and watch actors.
+        let actors_only = [tag!("actor"), tag!("stop"), tag!("monitor")];
         let res = match env.msg.tag {
+            t if env.badge != 0 && !actors_only.contains(&t) => Err(Error::BadCap),
             t if t == tag!("domain") => match &env.caps[1] {
                 // A parent domain needs SPAWN; anything else there is refused.
                 Some(Cap::Domain(_, r)) if r & rights::SPAWN == 0 => Err(Error::BadCap),

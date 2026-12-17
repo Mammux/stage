@@ -20,6 +20,11 @@ change both together.
 | `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
 | `#name` | a domain capability with MAP, the name as payload | `#ok`; what the system monitor calls the domain (12 bytes kept) |
 
+A badged spawn capability (badge `abi::spawn::ACTORS`, which the root
+actor gives every program it runs) may only send `#actor`, `#stop` and
+`#monitor`; anything else gets `#error(BadCap)`, so a program can start
+actors in its own domain but not make domains or grant CPU.
+
 All `#domain` data words are optional: 0 means the default (no CPU or
 page budget, 1 MiB of kernel memory, the boot slice, no home hart).
 
