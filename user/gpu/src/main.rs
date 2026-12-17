@@ -14,7 +14,8 @@
 //! Requests (`stage_protocols::gpu`): `#mode` answers with the size and a
 //! writable second capability to the framebuffer; `#flush(x, y, w, h)`
 //! transfers that rectangle to the host and flushes it, then answers
-//! `#ok` (one at a time: another while one runs gets `#error(Full)`);
+//! `#ok` (one at a time: another `#flush` while one runs gets
+//! `#error(Full)`, as does another `#mode` while one runs);
 //! `#cursor(x, y, visible)` moves the cursor plane without an answer.
 //!
 //! The control queue is answered through the interrupt: a task submits
@@ -131,8 +132,12 @@ struct Gpu {
     fb: CapSlot,
     fb_va: u64,
     ready: bool,
-    /// A `#flush` or `#mode` is running.
-    busy: bool,
+    /// A `#flush` is running (it uses the control queue's two command
+    /// slots), and a `#mode` is running (its `#share` has the framebuffer
+    /// capability away at the memory actor). Each excludes only its own
+    /// kind: the compositor flushes while the root actor asks for `#mode`.
+    flushing: bool,
+    sharing: bool,
     /// The cursor resource is attached and shown.
     cursor_on: bool,
     /// A cursor move that waits for the last one: (x, y, visible).
@@ -155,7 +160,8 @@ static mut G: Gpu = Gpu {
     fb: NO_CAP,
     fb_va: 0,
     ready: false,
-    busy: false,
+    flushing: false,
+    sharing: false,
     cursor_on: false,
     cursor_next: None,
 };
@@ -589,10 +595,11 @@ fn gpu(_state: usize, d: &'static Delivery) {
     }
     match r.request {
         Request::Cursor { x, y, visible } => g.cursor_cmd(x as u32, y as u32, visible != 0),
-        Request::Mode | Request::Flush { .. } if g.busy => reply_error(r.reply, Error::Full),
+        Request::Mode if g.sharing => reply_error(r.reply, Error::Full),
+        Request::Flush { .. } if g.flushing => reply_error(r.reply, Error::Full),
         Request::Mode => {
             let Ok(k) = rt::keep(r.reply) else { return };
-            g.busy = true;
+            g.sharing = true;
             let task = async move {
                 let g = crate::g();
                 let m = Memory(g.memory);
@@ -603,27 +610,27 @@ fn gpu(_state: usize, d: &'static Delivery) {
                     }
                     Err(e) => Response::Error { code: rt::protocols::Code::from_error(e) },
                 };
-                g.busy = false;
+                g.sharing = false;
                 let _ = rt::respond(k, out);
             };
             if exec().spawn(task).is_err() {
-                g.busy = false;
+                g.sharing = false;
                 reply_error(k, Error::Full);
             }
         }
         Request::Flush { x, y, w, h } => {
             let Ok(k) = rt::keep(r.reply) else { return };
-            g.busy = true;
+            g.flushing = true;
             let task = async move {
                 let out = match flush(x as u32, y as u32, w as u32, h as u32).await {
                     Ok(()) => Response::Ok,
                     Err(_) => Response::Error { code: rt::protocols::Code::BadAddr },
                 };
-                crate::g().busy = false;
+                crate::g().flushing = false;
                 let _ = rt::respond(k, out);
             };
             if exec().spawn(task).is_err() {
-                g.busy = false;
+                g.flushing = false;
                 reply_error(k, Error::Full);
             }
         }
