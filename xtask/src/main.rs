@@ -287,6 +287,36 @@ fn shell_input() -> Vec<u8> {
         .to_vec()
 }
 
+/// `pprimes` against `primes`: the same 5,000 primes with one worker,
+/// one per hart and four, then N of 1 and 0, a usage error, and 100,000
+/// primes quietly with one worker and with four, for the times.
+fn pprimes_input() -> Vec<u8> {
+    b"run primes 5000\rrun pprimes 5000 1\rrun pprimes 5000\rrun pprimes 5000 4\rrun pprimes 1\rrun pprimes 0\rrun pprimes 5000 9\rrun pprimes 100000 1 quiet\rrun pprimes 100000 4 quiet\rexit\r".to_vec()
+}
+
+/// Every line of `primes 5000` appears four times (`primes` and three
+/// `pprimes` runs), so no prime is lost, doubled or out of order; the
+/// times of the quiet runs from the kernel log.
+fn check_pprimes(out: &str) -> Result<String, String> {
+    let primes: Vec<u64> = (2u64..).filter(|&n| (2..).take_while(|k| k * k <= n).all(|k| n % k != 0)).take(5000).collect();
+    let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
+    for chunk in primes.chunks(10) {
+        let want = chunk.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
+        let seen = lines.iter().filter(|l| **l == want).count();
+        if seen != 4 {
+            return Err(format!("the line {want:?} appears {seen} time(s), not 4"));
+        }
+    }
+    if !lines.iter().any(|l| *l == "2") {
+        return Err("pprimes 1 did not print 2".into());
+    }
+    let times: Vec<&str> = lines.iter().filter_map(|l| l.split("pprimes: 100000 primes with ").nth(1)).collect();
+    if times.len() != 2 || lines.iter().filter(|l| l.starts_with("prime 100000 is 1299709:")).count() != 2 {
+        return Err(format!("quiet runs: {times:?}"));
+    }
+    Ok(format!("pprimes: 5,000 primes as primes prints them with 1, the default and 4 workers; 100,000 primes with {}", times.join(", with ")))
+}
+
 /// Direction 13, first boot on a fresh copy of the disk: write a file,
 /// replace it, write and remove another, copy 1 MiB.
 /// Then directories: make two, write and copy into them, move around with
@@ -1336,6 +1366,15 @@ const TESTS: &[Test] = &[
         expect: "still responsive|crash: the shell is still here|first primes: 2 3 5 7 11 13 17 19 23 29|exited with code 0|run: no such file|usage: run primes N|73 79 83 89 97\r|48611\r",
         ready: "stage> ",
         check: Some(check_shell),
+        net: None,
+    },
+    Test {
+        args: "demo=shell pprimes",
+        secs: 240,
+        input: pprimes_input,
+        expect: "usage: run pprimes N|exited with code 0",
+        ready: "stage> ",
+        check: Some(check_pprimes),
         net: None,
     },
     Test {
