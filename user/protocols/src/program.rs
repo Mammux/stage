@@ -48,6 +48,12 @@ crate::messages! {
         /// `#snapshot` (badge `abi::snapshot::OBSERVER`): for the monitor
         /// app alone.
         Observe("observe") { cap tracer @ 0 },
+        /// For starting actors of its own (worker actors, `pprimes`): the
+        /// spawn actor through a capability that may only start, stop and
+        /// watch actors (badge `abi::spawn::ACTORS`), its own domain with
+        /// SPAWN and GRANT, and how many harts there are. Sent to every
+        /// program the root actor runs from a disk.
+        Workers("workers") { word harts @ 0, cap spawn @ 0, cap domain @ 1 },
     }
 }
 
@@ -109,6 +115,8 @@ mod tests {
         let mut page = delivery(tag!("clock"), kind::REQUEST, [99, 0, 0, 0, 0], b"");
         page.delivery_mut().caps[0] = CapSlot(9);
         assert_eq!(Setup::decode(page.delivery(), page.payload()).unwrap(), Some(Setup::Clock { epoch_ns: 99, timer: CapSlot(9) }));
+        let m = Setup::Workers { harts: 4, spawn: CapSlot(12), domain: CapSlot(13) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps[0], m.caps[1]), (tag!("workers"), 4, CapSlot(12), CapSlot(13)));
         let m = Setup::Shells { shells: CapSlot(10), domain: CapSlot(11) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("shells"), [CapSlot(10), CapSlot(11)]));
         let m = Shells::Shell { terminal: CapSlot(12), domain: CapSlot(13) }.encode().message;

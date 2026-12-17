@@ -75,6 +75,37 @@ killed. `primes` reads the clock while it works and ends each round after
 5 ms with a `flush().await`, which ends the handler; the next round runs
 when the answer comes. Use the same pattern for any long computation.
 
+## Using several harts
+
+One actor runs on one hart at a time, so a program that wants several
+harts starts more actors. Before `#start`, every program gets
+`Setup::Workers`: the number of harts and what it needs to start actors
+in its own domain. Collect it with `rt::program::Workers::take` in the
+handler and start each actor with `workers.start(entry, state)`, where
+`entry` is the program's own handler entry (`_start as *const () as
+u64`) and `state` tells the handler which actor it is running as.
+`user/pprimes` is the example:
+
+* The actors share the program's memory but can run at the same time on
+  different harts, so a worker must not touch the main actor's statics.
+  Its handler works from the message and answers it; `pprimes`'s workers
+  are plain functions with no executor.
+* The main actor asks each worker with `rt::send(worker, REPLY_NEW, ..)`
+  and recognises the answers by their badge in its handler, so it never
+  waits on one worker while others answer. It keeps two requests queued
+  at each worker, so a worker has the next one while its last answer
+  travels.
+* Work cut into requests of a few milliseconds spreads by itself: once a
+  hart's run queue holds more than one woken worker, an idle hart steals
+  them. 100,000 primes take a quarter of the time with four workers on
+  four harts (`demo=shell pprimes`).
+* Answers come back in any order. `pprimes` keeps a bounded window of
+  blocks, prints a block once every block below it is printed, and hands
+  out nothing past the window, so a slow worker holds the others up
+  rather than filling memory.
+* The workers end once nothing refers to them: drop their capabilities,
+  and the `Workers` ones (`drop_caps`), before answering `#exited`.
+
 ## Putting it on the disk
 
 1. Make a crate under `user/` (copy `user/primes/Cargo.toml`) and add it to

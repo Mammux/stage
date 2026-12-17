@@ -217,6 +217,12 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
             let _ = rt::drop_cap(dom);
             return Err("no display for it");
         }
+        // Every program may start actors of its own in its domain.
+        if give_workers(actor, dom).is_err() {
+            let _ = rt::drop_cap(actor);
+            let _ = rt::drop_cap(dom);
+            return Err("could not start it");
+        }
         if let Some(i) = remote {
             // The relay takes the peer's console, its continuation and the
             // domain, and starts the program (`relay.rs`).
@@ -265,6 +271,27 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         }
     }
     unsafe { *core::ptr::addr_of_mut!(RUNNING) = false };
+}
+
+/// [`Setup::Workers`](rt::program::Setup::Workers) for a program in
+/// `dom`: the spawn actor through a capability that may only start, stop
+/// and watch actors, its own domain with SPAWN (and GRANT, to name it in
+/// each `#actor`) and the number of harts. Its actors are charged to its
+/// domain like the program itself.
+fn give_workers(actor: CapSlot, dom: CapSlot) -> Result<(), rt::abi::Error> {
+    use crate::boot::{only, SPAWN};
+    use rt::abi::rights;
+    let spawn = rt::mint(SPAWN, rt::abi::spawn::ACTORS, rights::SEND)?;
+    let domain = only(dom, rights::SPAWN | rights::GRANT);
+    let m = rt::program::Setup::Workers { harts: crate::boot::b().harts, spawn, domain }.encode();
+    let sent = rt::send(actor, NO_CAP, &m.message);
+    // The domain capability has GRANT, so the program got a copy: drop
+    // ours. The spawn capability moved, unless the send failed.
+    let _ = rt::drop_cap(domain);
+    if sent.is_err() {
+        let _ = rt::drop_cap(spawn);
+    }
+    sent.map(drop)
 }
 
 /// Load the program `name` from our disk into a fresh domain, as `#run`

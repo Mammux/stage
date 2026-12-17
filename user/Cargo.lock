@@ -621,6 +621,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-pprimes"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-primes"
 version = "0.1.0"
 dependencies = [

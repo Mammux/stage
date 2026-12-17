@@ -323,6 +323,15 @@ pub mod bank {
     pub const SLICE_MAX_MS: u64 = 1000;
 }
 
+/// The spawn actor.
+pub mod spawn {
+    /// The badge on a spawn capability that may only start actors in a
+    /// domain the holder has SPAWN on, and `#stop` and `#monitor` them
+    /// (any badge does that; this one names it). The root actor gives it
+    /// to the programs it runs, so that they cannot make domains.
+    pub const ACTORS: u64 = 1 << 63 | 0xac7;
+}
+
 /// Page rights for the memory actor's `#alloc` (data word 2).
 pub mod prot {
     pub const R: u64 = 1;

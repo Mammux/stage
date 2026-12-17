@@ -67,6 +67,7 @@ Each instance runs one program at a time for each linked instance.
 |---|---|
 | `hello` | prints a greeting and the first primes |
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
+| `pprimes N [WORKERS] [quiet]` | the same primes found by WORKERS worker actors (1 to 8, one per hart by default) that run on several harts at once; `quiet` prints only the Nth prime and the time it took |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
 | `burn [SECONDS]` | uses the CPU, a dot every 5 ms round, for SECONDS or until stopped (for budgets) |
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |

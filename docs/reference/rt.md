@@ -25,6 +25,11 @@ in [protocols.md](protocols.md).
   of the trace service's `#snapshot` into `buf`, to read with
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
+* `rt::program::Workers` collects a program's `#workers` set-up (the
+  number of harts, a spawn capability for actors only, its own domain)
+  with `take`; `start(entry, state)` starts an actor in the program's
+  domain, which can run on another hart at the same time (`pprimes`,
+  [guide](../guide/writing-programs.md#using-several-harts)).
 
 ## The executor (`rt::exec`)
 

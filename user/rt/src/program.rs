@@ -127,3 +127,57 @@ impl Gui {
         self.display != NO_CAP && self.memory != NO_CAP && self.domain != NO_CAP && self.me != NO_CAP
     }
 }
+
+/// What a program gets for starting actors of its own ([`Setup::Workers`],
+/// before `#start`): collect it with [`take`](Workers::take) in the
+/// handler, then [`start`](Workers::start) actors in the program's own
+/// domain. They share its memory and run on any hart, at the same time as
+/// each other: give each one state of its own (`state`), not shared
+/// statics, and drop their capabilities when done so that they end.
+#[derive(Clone, Copy, Debug)]
+pub struct Workers {
+    /// How many harts there are.
+    pub harts: u64,
+    /// The spawn actor, for `#actor`, `#stop` and `#monitor` only.
+    pub spawn: CapSlot,
+    /// The program's own domain, with SPAWN and GRANT.
+    pub domain: CapSlot,
+}
+
+impl Workers {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Workers {
+        Workers { harts: 1, spawn: NO_CAP, domain: NO_CAP }
+    }
+
+    /// Keep the capabilities of a [`Setup::Workers`]; false if `d` is
+    /// something else.
+    pub fn take(&mut self, d: &Delivery) -> bool {
+        let Ok(Some(Setup::Workers { harts, spawn, domain })) = Setup::decode(d, &[]) else { return false };
+        let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { crate::keep(c).unwrap_or(NO_CAP) };
+        *self = Workers { harts: harts.max(1), spawn: keep(spawn), domain: keep(domain) };
+        true
+    }
+
+    /// Whether actors can be started.
+    pub fn ready(&self) -> bool {
+        self.spawn != NO_CAP && self.domain != NO_CAP
+    }
+
+    /// A new actor in the program's domain, entering at `entry` (a
+    /// handler entry made with [`rt::entry!`](crate::entry)) with `state`:
+    /// its capability (SEND, GRANT, KILL).
+    pub async fn start(&self, entry: u64, state: u64) -> Result<CapSlot, Error> {
+        crate::domain::Spawn(self.spawn).actor(self.domain, entry, state).await
+    }
+
+    /// Drop the capabilities.
+    pub fn drop_caps(&mut self) {
+        for c in [self.spawn, self.domain] {
+            if c != NO_CAP {
+                let _ = crate::drop_cap(c);
+            }
+        }
+        (self.spawn, self.domain) = (NO_CAP, NO_CAP);
+    }
+}

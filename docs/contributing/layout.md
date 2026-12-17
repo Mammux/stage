@@ -100,6 +100,7 @@ bridge/       a link between two instances: one TCP connection, exports, imports
 cryptobench/  checks and times sshcrypto in the guest (demo=keys)
 hello/        disk program: a greeting
 primes/       disk program: the first N primes
+pprimes/      disk program: the first N primes, found by worker actors on several harts
 spew/         disk program: 1 MiB of output
 burn/         disk program: uses the CPU until stopped (budget tests)
 prog.ld       link script for programs the loader starts
