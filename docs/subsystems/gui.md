@@ -145,7 +145,8 @@ was asked for if the window would not fit: the compositor answers a
 `#window` larger than the screen with `#error(BadAddr)`, which a bare
 `run term` on a 640 × 480 screen used to get with the 8 × 16 font.
 
-Besides what every graphical program gets, `setup_app` sends
+Besides what every graphical program gets, `setup_app` sends a
+program whose manifest asks for `shells` (the terminal)
 `#shells` (`program::Setup::Shells`): a root capability for asking for
 shells, badged `ROOT_SHELLS`, and the program's own domain with SPAWN.
 The terminal opens its window, then asks `#shell` with a capability to
@@ -181,8 +182,8 @@ terminal's capability as the shell's `console`, `tty` and `report`
 
 The terminal's shell holds a root capability badged `ROOT_DESKTOP`
 (`sessions::profile_shell`); otherwise it has the `user` profile. When
-the root actor's `run` sees that badge, it gives the program what a
-window needs before `#start` (`gui::setup_app`, the `program::Setup`
+the root actor's `run` sees that badge and the program's manifest asks
+for `window`, it gives the program what a window needs before `#start` (`gui::setup_app`, the `program::Setup`
 table): `#display` with a display capability labelled with the
 program's name and the memory actor, `#own` with the program's own
 domain (MAP, GRANT) and actor (SEND, GRANT), and `#clock` with the timer

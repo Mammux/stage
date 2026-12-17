@@ -11,6 +11,7 @@ pub use abi;
 /// The message tables (`messages!`), for protocols that have no client here.
 pub use protocols;
 
+pub mod actor;
 pub mod bridge;
 pub mod calendar;
 pub mod caretaker;
@@ -28,6 +29,7 @@ pub mod names;
 pub mod program;
 pub mod proxy;
 pub mod supervisor;
+pub mod team;
 pub mod trace;
 pub mod utf8;
 

@@ -25,11 +25,21 @@ in [protocols.md](protocols.md).
   of the trace service's `#snapshot` into `buf`, to read with
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
+* `rt::manifest!(workers, timer, window, shells, observe, data,
+  dir("www"))` declares what a disk program needs (any of them, in any
+  order); the root actor grants exactly that before `#start`
+  ([guide](../guide/writing-programs.md#saying-what-it-needs-the-manifest)).
+  `rt::program::Caps` collects every grant with `take(d)`: `gui`,
+  `workers`, `data()` (an `Fs` for its own directory) and `dir(i)` (an
+  `Fs` for the i-th `dir`, read-only).
 * `rt::program::Workers` collects a program's `#workers` set-up (the
   number of harts, a spawn capability for actors only, its own domain)
-  with `take`; `start(entry, state)` starts an actor in the program's
-  domain, which can run on another hart at the same time (`pprimes`,
-  [guide](../guide/writing-programs.md#using-several-harts)).
+  and its `#timer` (the kernel's timer actor) with `take`;
+  `start(entry, state)` starts an actor in the program's domain, which
+  can run on another hart at the same time (`pprimes`,
+  [guide](../guide/writing-programs.md#using-several-harts)). A
+  [`Team`](#teams-supervised-actors-in-a-programs-domain-rtteam) starts
+  and restarts such actors for you.
 
 ## The executor (`rt::exec`)
 
@@ -44,7 +54,14 @@ if the future is larger than `S`).
 | `call(target, msg)` / `call_buf` | `ask`, turning `#broken` and `#error(code)` into a `CallError` (convertible to a kernel `Error` with `?`) |
 | `join(a, b)` | waits for two futures at once |
 | `send_when_ready(target, reply, msg, buf)` | sends and, on `Full`, waits for the one-time `#writable` |
-| `notified(bits)` | waits for notification bits |
+| `notified(bits)` | waits for notification bits: a kernel `#notify`, or `Executor::notify(bits)` from the actor's own handler (work for idle tasks) |
+| `within(timer, ticks, f)` | runs the future `f` for at most `ticks`: its output, or `TimedOut` (an `#after` to the timer, which a disk program with `timer` in its manifest gets as `Workers::timer`) |
+| `sleep(timer, ticks)` | waits `ticks` |
+
+An `Asked` that is dropped before its answer (inside a `within` that
+timed out) stops waiting; the answer, if it still comes, goes to the
+actor's handler like any other unexpected reply, as does the timer's
+`#woke` when `f` finished first. Ignore replies you do not recognise.
 
 A `Reply` gives its payload only inside `with_payload(|bytes| ..)`, whose
 closure cannot `.await`, or copies it (`copy_payload`, `payload_array`,
@@ -55,6 +72,97 @@ by the next delivery.
 `rt::names` keeps capabilities that arrive in `#grant(name0, name1)`
 messages under their names, so a program finds its capabilities by name
 rather than by the order they were granted in.
+
+## Actors as traits (`rt::actor!`)
+
+`rt::actor!` writes a protocol as method signatures, in the spirit of
+`messages!` but for a protocol between your own actors, where no wire
+format exists yet. It is `macro_rules!`, like `messages!`; no proc-macro.
+
+```rust
+rt::actor! {
+    /// Tests numbers for primality.
+    pub actor Sieve {
+        client SieveClient;
+        fn block(lo: u64, hi: u64, round: u64, trouble: u64) -> (u64, u64, Bytes<PAYLOAD_MAX>);
+    }
+}
+
+struct Worker;
+impl Sieve for Worker {
+    fn block(&mut self, lo: u64, hi: u64, round: u64, trouble: u64) -> (u64, u64, Bytes<PAYLOAD_MAX>) { /* .. */ }
+}
+
+fn handle(_state: usize, d: &'static Delivery) {
+    Worker.serve(d);                       // decode, call, answer; false if not ours
+}
+
+// A client, in an rt::exec task:
+let (found, next, offsets) = SieveClient(cap).block(lo, hi, round, 0).await?;
+```
+
+* **The trait** has each method with `&mut self` and a provided
+  `serve(d) -> bool`: a request for one of the methods is decoded, the
+  method called and the continuation (if any) answered. Anything else
+  returns false, for the actor's own handler (`#down`, notifications,
+  other protocols).
+* **The client** wraps a capability and has one `async` method per
+  method, returning `Result<value, CallError>`: `#broken` (the actor died
+  or dropped the request), a failed send and `#error(code)` are errors.
+  Capabilities in an answer are kept before it returns.
+* **On the wire**: the tag is the method's name (`tag!("block")`); the
+  arguments fill the data words, capabilities and payload in order
+  ([`protocols::wire`](protocols.md#values-on-the-wire-protocolswire)).
+  The answer is `#ok` with the return value packed the same way, or
+  `#error(code)` when a method returns `Err(abi::Error)`. A request that
+  does not decode is answered `#error(BadAddr)`. Arguments and answers
+  that do not fit one message (five words, two capabilities, one payload)
+  fail to build.
+* Argument capabilities arrive in the receive window: `rt::keep` the ones
+  to hold on to. Argument `&[u8]` and `&str` borrow the receive page,
+  which is fine as a method runs to completion; answers carry bytes as
+  `Bytes<N>`, copied to the client.
+* A method answers when it returns, so it cannot wait for another actor.
+  Keep such requests out of the trait and answer them from a task with
+  `rt::respond`.
+
+## Teams: supervised actors in a program's domain (`rt::team`)
+
+A `Team<N>` starts actors in the program's own domain from its
+`Workers`, watches them with `#monitor` and restarts one that dies, one
+for one, within a restart limit; past it every member is stopped. It
+needs no executor: `handle(d)` turns the spawn actor's answers and the
+members' `#down`s into events.
+
+```rust
+static mut TEAM: Team<4> = Team::new();
+
+for i in 0..4 {
+    team().add(_start, i + 1, Restart::Permanent);  // entry, state
+}
+team().limit(3, timebase);                           // 3 restarts a second
+team().start(&workers)?;
+// In the handler, for every delivery:
+match team().handle(d) {
+    Event::Up(i) => {}                      // team().cap(i) reaches member i
+    Event::Down { member, reason, restarting } => {}
+    Event::GaveUp { .. } => {}              // every member stopped
+    Event::None => {}                       // not the team's
+}
+```
+
+| Item | What it does |
+|---|---|
+| `Restart::Permanent`, `Transient`, `Temporary` | restart always; only after a fault or overrun; never |
+| `child(entry, state, restart)` | a `const` builder, for a team written out in a `static` |
+| `cap(i)`, `is_up(i)`, `restarts(i)` | member `i`'s capability (SEND, GRANT, KILL; it changes on a restart, so look it up each time) |
+| `kill(i)` | stop member `i`, which hangs, say; it is restarted per its policy |
+| `stop()` | stop every member on purpose; nothing is restarted |
+| `pick(most)`, `done(ticket)` | the team as a worker pool: the running member with the fewest requests out, below `most`; a restart invalidates older tickets |
+| `lost(ticket)` | the member was found dead (a failed send or `#broken`): pick it no more until it is back |
+
+`Supervisor` is the heavier tool for services with domains of their own;
+the two share the restart limit (`supervisor::Limit`).
 
 ## Caretakers: revocable capabilities (`rt::caretaker`)
 

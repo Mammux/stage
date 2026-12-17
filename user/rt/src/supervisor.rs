@@ -85,13 +85,42 @@ struct Kid {
 /// Restart times remembered (the limit can be at most this).
 const HISTORY: usize = 16;
 
+/// A restart limit: at most `intensity` restarts in any `period` timer
+/// ticks. Shared by [`Supervisor`] and [`Team`](crate::team::Team).
+#[derive(Clone, Copy, Debug)]
+pub struct Limit {
+    intensity: usize,
+    period: u64,
+    history: [u64; HISTORY],
+}
+
+impl Limit {
+    /// At most `intensity` (below 16) restarts in any `period` ticks.
+    pub const fn new(intensity: usize, period: u64) -> Self {
+        assert!(intensity < HISTORY);
+        Limit { intensity, period, history: [0; HISTORY] }
+    }
+
+    /// Count a restart now. False if that would be more than `intensity`
+    /// within `period`.
+    pub fn note(&mut self) -> bool {
+        let now = crate::time();
+        let recent = self.history.iter().filter(|&&t| t != 0 && now.saturating_sub(t) < self.period).count();
+        if recent >= self.intensity {
+            return false;
+        }
+        // Overwrite the oldest entry.
+        let oldest = (0..HISTORY).min_by_key(|&k| self.history[k]).unwrap();
+        self.history[oldest] = now.max(1);
+        true
+    }
+}
+
 /// Supervises `N` children, one for one.
 pub struct Supervisor<const N: usize> {
     spawn: CapSlot,
     names: CapSlot,
-    intensity: usize,
-    period: u64,
-    history: [u64; HISTORY],
+    limit: Limit,
     kids: [Kid; N],
     gave_up: bool,
 }
@@ -105,15 +134,14 @@ impl<const N: usize> Supervisor<N> {
             kids[i].label = labels[i];
             i += 1;
         }
-        Supervisor { spawn: NO_CAP, names: NO_CAP, intensity: 3, period: 0, history: [0; HISTORY], kids, gave_up: false }
+        Supervisor { spawn: NO_CAP, names: NO_CAP, limit: Limit::new(3, 0), kids, gave_up: false }
     }
 
     /// `spawn`: a spawn capability (to monitor, stop and kill). `names`: a
     /// name server's register capability, or `NO_CAP`. At most
     /// `intensity` restarts in any `period` ticks; one more gives up.
     pub fn configure(&mut self, spawn: CapSlot, names: CapSlot, intensity: usize, period: u64) {
-        assert!(intensity < HISTORY);
-        (self.spawn, self.names, self.intensity, self.period) = (spawn, names, intensity, period);
+        (self.spawn, self.names, self.limit) = (spawn, names, Limit::new(intensity, period));
     }
 
     /// The index of the child labelled `label`.
@@ -191,15 +219,7 @@ impl<const N: usize> Supervisor<N> {
     /// Count a restart now. False if that would be more than `intensity`
     /// within `period`.
     pub fn note_restart(&mut self) -> bool {
-        let now = crate::time();
-        let recent = self.history.iter().filter(|&&t| t != 0 && now.saturating_sub(t) < self.period).count();
-        if recent >= self.intensity {
-            return false;
-        }
-        // Overwrite the oldest entry.
-        let oldest = (0..HISTORY).min_by_key(|&k| self.history[k]).unwrap();
-        self.history[oldest] = now.max(1);
-        true
+        self.limit.note()
     }
 
     /// Stop supervising: withdraw every name and stop every child.

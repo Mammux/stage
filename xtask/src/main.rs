@@ -287,24 +287,37 @@ fn shell_input() -> Vec<u8> {
         .to_vec()
 }
 
-/// `pprimes` against `primes`: the same 5,000 primes with one worker,
-/// one per hart and four, then N of 1 and 0, a usage error, and 100,000
-/// primes quietly with one worker and with four, for the times.
-fn pprimes_input() -> Vec<u8> {
-    b"run primes 5000\rrun pprimes 5000 1\rrun pprimes 5000\rrun pprimes 5000 4\rrun pprimes 1\rrun pprimes 0\rrun pprimes 5000 9\rrun pprimes 100000 1 quiet\rrun pprimes 100000 4 quiet\rexit\r".to_vec()
+/// Capability manifests: `notes` asks for its own directory and a
+/// read-only view of `www`; `hello` asks for nothing and gets its console.
+fn notes_input() -> Vec<u8> {
+    b"run notes\rrun notes add first note\rrun notes add second note\rrun notes\rrun notes www\rls data\rrun hello\rexit\r".to_vec()
 }
 
-/// Every line of `primes 5000` appears four times (`primes` and three
-/// `pprimes` runs), so no prime is lost, doubled or out of order; the
-/// times of the quiet runs from the kernel log.
+/// `pprimes` against `primes`: the same 5,000 primes with one worker,
+/// one per hart and four, with a worker that crashes and one that hangs,
+/// then N of 1 and 0, a usage error, and 100,000 primes quietly with one
+/// worker and with four, for the times.
+fn pprimes_input() -> Vec<u8> {
+    b"run primes 5000\rrun pprimes 5000 1\rrun pprimes 5000\rrun pprimes 5000 4\rrun pprimes 5000 4 crash\rrun pprimes 5000 4 hang\rrun pprimes 1\rrun pprimes 0\rrun pprimes 5000 9\rrun pprimes 100000 1 quiet\rrun pprimes 100000 4 quiet\rexit\r".to_vec()
+}
+
+/// Every line of `primes 5000` appears six times (`primes` and five
+/// `pprimes` runs), so no prime is lost, doubled or out of order, also
+/// when a worker crashes or hangs and is restarted; the times of the
+/// quiet runs from the kernel log.
 fn check_pprimes(out: &str) -> Result<String, String> {
     let primes: Vec<u64> = (2u64..).filter(|&n| (2..).take_while(|k| k * k <= n).all(|k| n % k != 0)).take(5000).collect();
     let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
     for chunk in primes.chunks(10) {
         let want = chunk.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ");
         let seen = lines.iter().filter(|l| **l == want).count();
-        if seen != 4 {
-            return Err(format!("the line {want:?} appears {seen} time(s), not 4"));
+        if seen != 6 {
+            return Err(format!("the line {want:?} appears {seen} time(s), not 6"));
+        }
+    }
+    for (what, line) in [("crash", "pprimes: 1 worker restart(s), 0 time-out(s)"), ("hang", "pprimes: 1 worker restart(s), 1 time-out(s)")] {
+        if !lines.iter().any(|l| *l == line) {
+            return Err(format!("pprimes {what}: no {line:?}"));
         }
     }
     if !lines.iter().any(|l| *l == "2") {
@@ -314,7 +327,7 @@ fn check_pprimes(out: &str) -> Result<String, String> {
     if times.len() != 2 || lines.iter().filter(|l| l.starts_with("prime 100000 is 1299709:")).count() != 2 {
         return Err(format!("quiet runs: {times:?}"));
     }
-    Ok(format!("pprimes: 5,000 primes as primes prints them with 1, the default and 4 workers; 100,000 primes with {}", times.join(", with ")))
+    Ok(format!("pprimes: 5,000 primes as primes prints them with 1, the default and 4 workers, and with a worker that crashes or hangs and is restarted; 100,000 primes with {}", times.join(", with ")))
 }
 
 /// Direction 13, first boot on a fresh copy of the disk: write a file,
@@ -1375,6 +1388,15 @@ const TESTS: &[Test] = &[
         expect: "usage: run pprimes N|exited with code 0",
         ready: "stage> ",
         check: Some(check_pprimes),
+        net: None,
+    },
+    Test {
+        args: "demo=shell notes",
+        secs: 60,
+        input: notes_input,
+        expect: "root: run notes: grants console data dir www|root: run hello: grants console\r|no notes yet|noted (11 bytes in data/notes/notes.txt)|noted (23 bytes in data/notes/notes.txt)|- first note\r\n- second note|www (read-only): |writing to www: not permitted|notes/",
+        ready: "stage> ",
+        check: None,
         net: None,
     },
     Test {

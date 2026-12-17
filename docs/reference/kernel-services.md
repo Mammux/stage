@@ -21,7 +21,7 @@ change both together.
 | `#name` | a domain capability with MAP, the name as payload | `#ok`; what the system monitor calls the domain (12 bytes kept) |
 
 A badged spawn capability (badge `abi::spawn::ACTORS`, which the root
-actor gives every program it runs) may only send `#actor`, `#stop` and
+actor gives every program whose manifest asks for `workers`) may only send `#actor`, `#stop` and
 `#monitor`; anything else gets `#error(BadCap)`, so a program can start
 actors in its own domain but not make domains or grant CPU.
 

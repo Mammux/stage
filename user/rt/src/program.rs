@@ -142,20 +142,29 @@ pub struct Workers {
     pub spawn: CapSlot,
     /// The program's own domain, with SPAWN and GRANT.
     pub domain: CapSlot,
+    /// The kernel's timer actor, for [`exec::within`](crate::exec::within)
+    /// and [`exec::sleep`](crate::exec::sleep) ([`Setup::Timer`]);
+    /// `NO_CAP` until it comes.
+    pub timer: CapSlot,
 }
 
 impl Workers {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Workers {
-        Workers { harts: 1, spawn: NO_CAP, domain: NO_CAP }
+        Workers { harts: 1, spawn: NO_CAP, domain: NO_CAP, timer: NO_CAP }
     }
 
-    /// Keep the capabilities of a [`Setup::Workers`]; false if `d` is
-    /// something else.
+    /// Keep the capabilities of a [`Setup::Workers`] or [`Setup::Timer`];
+    /// false if `d` is something else.
     pub fn take(&mut self, d: &Delivery) -> bool {
-        let Ok(Some(Setup::Workers { harts, spawn, domain })) = Setup::decode(d, &[]) else { return false };
         let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { crate::keep(c).unwrap_or(NO_CAP) };
-        *self = Workers { harts: harts.max(1), spawn: keep(spawn), domain: keep(domain) };
+        match Setup::decode(d, &[]) {
+            Ok(Some(Setup::Workers { harts, spawn, domain })) => {
+                (self.harts, self.spawn, self.domain) = (harts.max(1), keep(spawn), keep(domain));
+            }
+            Ok(Some(Setup::Timer { timer })) => self.timer = keep(timer),
+            _ => return false,
+        }
         true
     }
 
@@ -173,11 +182,118 @@ impl Workers {
 
     /// Drop the capabilities.
     pub fn drop_caps(&mut self) {
-        for c in [self.spawn, self.domain] {
+        for c in [self.spawn, self.domain, self.timer] {
             if c != NO_CAP {
                 let _ = crate::drop_cap(c);
             }
         }
-        (self.spawn, self.domain) = (NO_CAP, NO_CAP);
+        (self.spawn, self.domain, self.timer) = (NO_CAP, NO_CAP, NO_CAP);
     }
+}
+
+/// Everything a program was granted before `#start`, by its manifest
+/// ([`manifest!`](crate::manifest!)): collect it with
+/// [`take`](Caps::take) in the handler. What the manifest did not list
+/// stays `NO_CAP`.
+#[derive(Clone, Copy, Debug)]
+pub struct Caps {
+    /// `window`, `shells`, `observe` (and the clock that comes with a
+    /// window).
+    pub gui: Gui,
+    /// `workers` and `timer`.
+    pub workers: Workers,
+    /// `data`: its own read-write directory.
+    pub data: CapSlot,
+    /// `dir PATH`, in the manifest's order: read-only directories.
+    pub dirs: [CapSlot; protocols::manifest::MAX_DIRS],
+}
+
+impl Caps {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Caps {
+        Caps { gui: Gui::new(), workers: Workers::new(), data: NO_CAP, dirs: [NO_CAP; protocols::manifest::MAX_DIRS] }
+    }
+
+    /// Keep the capabilities of any `Setup` message; false if `d` is
+    /// none.
+    pub fn take(&mut self, d: &Delivery) -> bool {
+        if self.gui.take(d) || self.workers.take(d) {
+            return true;
+        }
+        let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { crate::keep(c).unwrap_or(NO_CAP) };
+        match Setup::decode(d, &[]) {
+            Ok(Some(Setup::Data { dir })) => self.data = keep(dir),
+            Ok(Some(Setup::Dir { index, dir })) => match self.dirs.get_mut(index as usize) {
+                Some(slot) => *slot = keep(dir),
+                None => return false,
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Its own read-write directory (manifest `data`).
+    pub fn data(&self) -> Option<crate::fs::Fs> {
+        (self.data != NO_CAP).then_some(crate::fs::Fs(self.data))
+    }
+
+    /// Read-only directory `i` (the manifest's `i`th `dir`).
+    pub fn dir(&self, i: usize) -> Option<crate::fs::Fs> {
+        self.dirs.get(i).copied().filter(|&c| c != NO_CAP).map(crate::fs::Fs)
+    }
+}
+
+/// The bytes of `s` as an array (for [`manifest!`](crate::manifest!)).
+#[doc(hidden)]
+pub const fn manifest_bytes<const N: usize>(s: &str) -> [u8; N] {
+    let b = s.as_bytes();
+    let mut out = [0; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = b[i];
+        i += 1;
+    }
+    out
+}
+
+/// Declare what the program needs; the root actor grants exactly that
+/// before `#start` (see `protocols::manifest`), and [`Caps::take`]
+/// collects it. Each need is a word: `workers`, `timer`, `window`,
+/// `shells`, `observe`, `data`, or `dir("PATH")`. A program with no
+/// manifest gets its console and nothing else.
+///
+/// ```ignore
+/// rt::manifest!(workers, timer, data, dir("www"));
+/// ```
+#[macro_export]
+macro_rules! manifest {
+    (@acc [$($acc:expr),*]) => {
+        const _: () = {
+            const TEXT: &str = concat!($($acc),*);
+            #[used]
+            #[link_section = ".stage.manifest"]
+            static MANIFEST: [u8; TEXT.len()] = $crate::program::manifest_bytes(TEXT);
+        };
+    };
+    (@acc [$($acc:expr),*] dir($p:literal) $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* "dir ", $p, "\n"] $($($rest)*)?);
+    };
+    (@acc [$($acc:expr),*] $need:ident $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* $crate::__manifest_word!($need), "\n"] $($($rest)*)?);
+    };
+    ($($t:tt)*) => {
+        $crate::manifest!(@acc [] $($t)*);
+    };
+}
+
+/// A need's word, checked: an unknown word does not build.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __manifest_word {
+    (workers) => { "workers" };
+    (timer) => { "timer" };
+    (window) => { "window" };
+    (shells) => { "shells" };
+    (observe) => { "observe" };
+    (data) => { "data" };
 }

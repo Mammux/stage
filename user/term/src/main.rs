@@ -633,4 +633,6 @@ fn term(_state: usize, d: &'static Delivery) {
     }
 }
 
+// What it needs from the root actor (see `rt::manifest!`).
+rt::manifest!(window, shells);
 rt::entry!(_start, term);

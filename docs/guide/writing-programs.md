@@ -75,36 +75,90 @@ killed. `primes` reads the clock while it works and ends each round after
 5 ms with a `flush().await`, which ends the handler; the next round runs
 when the answer comes. Use the same pattern for any long computation.
 
+## Saying what it needs: the manifest
+
+A program gets its console and nothing else unless it asks. It asks in
+its manifest, one line in `main.rs`:
+
+```rust
+rt::manifest!(data, dir("www"));
+```
+
+The macro puts the list in the ELF section `.stage.manifest`, which the
+root actor reads before it loads the program and grants exactly what is
+listed, in `Setup` messages before `#start` (the kernel log says what,
+for example `root: run notes: grants console data dir www`). A program
+with no manifest, such as `hello`, gets only its console; one that asks
+for something unknown is not run.
+
+| Need | What the program gets |
+|---|---|
+| `workers` | the number of harts and what it needs to start actors in its own domain (`Setup::Workers`) |
+| `timer` | the kernel's timer actor, for `#after` and `exec::within` (`Setup::Timer`) |
+| `window` | a display capability, its own domain and actor, the timer and the wall clock, from the terminal window's shell (`Setup::Display`, `Own`, `Clock`) |
+| `shells` | a capability to ask the root actor for shells (the terminal app) |
+| `observe` | the trace service, `#snapshot` only (the monitor app) |
+| `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
+| `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
+
+`rt::program::Caps` collects all of it: call `caps.take(d)` in the
+handler before `Started::from`, then `caps.data()` and `caps.dir(0)` give
+`rt::fs::Fs` clients confined to those directories, `caps.workers` the
+`Workers` and `caps.gui` the `Gui`. `user/notes` is the example: it
+keeps its notes in `data/notes/notes.txt`, can list `www` but not write
+there (`NotPermitted`), and holds no capability to anything else on the
+disk. `Workers::take` and `Gui::take` still work for a program that
+needs only those.
+
 ## Using several harts
 
 One actor runs on one hart at a time, so a program that wants several
-harts starts more actors. Before `#start`, every program gets
-`Setup::Workers`: the number of harts and what it needs to start actors
-in its own domain. Collect it with `rt::program::Workers::take` in the
-handler and start each actor with `workers.start(entry, state)`, where
-`entry` is the program's own handler entry (`_start as *const () as
-u64`) and `state` tells the handler which actor it is running as.
-`user/pprimes` is the example:
+harts starts more actors. With `workers` and `timer` in its manifest,
+a program gets `Setup::Workers`, the number of harts and what it needs
+to start actors in its own domain, and `Setup::Timer`, the kernel's
+timer. Collect both with `rt::program::Workers::take` in the handler.
+`user/pprimes` (`rt::manifest!(workers, timer)`) is the example:
 
+* **Say what the workers do as a trait.** `rt::actor!` turns
+  `fn block(lo: u64, hi: u64, round: u64, trouble: u64) -> (u64, u64,
+  Bytes<PAYLOAD_MAX>)` into a `Sieve` trait, which a worker implements,
+  and a `SieveClient` the main actor asks with
+  `SieveClient(cap).block(..).await`. A worker's handler is one line,
+  `Worker.serve(d)`; no tags or data words by hand.
+* **Let a team start and restart them.** An `rt::team::Team` starts each
+  worker from an entry (the program's own `_start`) and a state word
+  that tells the handler which actor it runs as, watches them, and
+  restarts one that dies: `team.add(_start, i + 1, Restart::Permanent)`,
+  `team.start(&workers)`, and `team.handle(d)` in the handler.
 * The actors share the program's memory but can run at the same time on
   different harts, so a worker must not touch the main actor's statics.
-  Its handler works from the message and answers it; `pprimes`'s workers
-  are plain functions with no executor.
-* The main actor asks each worker with `rt::send(worker, REPLY_NEW, ..)`
-  and recognises the answers by their badge in its handler, so it never
-  waits on one worker while others answer. It keeps two requests queued
-  at each worker, so a worker has the next one while its last answer
-  travels.
+* **Long-lived askers.** The main actor runs two `rt::exec` tasks per
+  worker, so a worker has the next request while its last answer
+  travels. Each asks its worker for a block, files the answer and asks
+  for the next, so it never waits on one worker while others answer, and
+  holds one ask, well inside the four an `exec` task can wait for. With
+  nothing to ask it waits in `exec::notified(WAKE)`; the handler wakes
+  it with `exec().notify(WAKE)` when there is work again. A task per
+  request also works, but each spawn is work for the main actor, the
+  serial part: with four workers that made 100,000 primes about 15%
+  slower.
+* **A watchdog, not a timer per request.** One `#after` at a time: every
+  half second the main actor stops (`team.kill(i)`) a worker that has
+  kept a request for over a second, and the team restarts it. For a
+  single request, `rt::exec::within(timer, ticks, ..)` is simpler. A
+  request whose worker died breaks with `#broken` and is asked again,
+  so `run pprimes 5000 4 crash` and `hang` print exactly what `primes`
+  does.
 * Work cut into requests of a few milliseconds spreads by itself: once a
   hart's run queue holds more than one woken worker, an idle hart steals
-  them. 100,000 primes take a quarter of the time with four workers on
-  four harts (`demo=shell pprimes`).
+  them. 100,000 primes take about a third of the time with four workers
+  on four harts (`demo=shell pprimes`).
 * Answers come back in any order. `pprimes` keeps a bounded window of
   blocks, prints a block once every block below it is printed, and hands
   out nothing past the window, so a slow worker holds the others up
   rather than filling memory.
-* The workers end once nothing refers to them: drop their capabilities,
-  and the `Workers` ones (`drop_caps`), before answering `#exited`.
+* Before answering `#exited`, `team.stop()` the workers and drop the
+  `Workers` capabilities (`drop_caps`).
 
 ## Putting it on the disk
 
@@ -117,8 +171,9 @@ u64`) and `state` tells the handler which actor it is running as.
 
 ## A graphical program
 
-A program run from the terminal window's shell also gets what it needs
-for a window, in three messages before `#start`: collect them with
+A program with `window` in its manifest, run from the terminal window's
+shell, gets what it needs for a window, in three messages before
+`#start`: collect them with
 `rt::program::Gui::take` in the handler, as `user/clock` does.
 `gui.display` is a display capability labelled with the program's name,
 `gui.memory` and `gui.domain` make its `rt::display::Surface`, `gui.me`
@@ -134,8 +189,10 @@ details.
 
 ## Talking to services
 
-Programs get only their terminal. A service such as the file system is
-reached through a capability the program is given; the typed clients
+Programs get only their terminal and what their manifest asks for. A
+service such as the file system is reached through a capability the
+program is given (`data` and `dir` in the manifest are file system
+capabilities); the typed clients
 (`Fs`, `Spawn`, `Memory`, `Console`) are in
 [reference/protocols.md](../reference/protocols.md), and the lower-level
 `ask` and `call` in [reference/rt.md](../reference/rt.md).
