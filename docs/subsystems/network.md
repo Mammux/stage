@@ -134,7 +134,10 @@ completion queue of 2,048 entries, and receive and transmit arenas of
 
 ## Not done
 
-IP fragments and options, DHCP, answering pings
+For programs (`service("net")`): listening, UDP and DNS; a dead
+program's idle connection lasts until the peer next sends (the stack
+notices the holder is gone only when an event to it fails). IP
+fragments and options, DHCP, answering pings
 from the host (QEMU's user network does not pass them in), restarting
 stack shards, and charging the stack's buffers to its clients' bankers.
 The design's 2.5x speed-up at `-smp 4` is still to be checked on a host
