@@ -58,7 +58,12 @@ the host and under loom.
 
 * A hart sends an IPI to one idle hart only when its ring holds work (the
   LIFO slot is not stealable), so a ping-pong pair stays on one hart while
-  fan-out work spreads.
+  fan-out work spreads. `pprimes` relies on this with no home harts: its
+  main actor keeps two requests queued at each of four workers, and the
+  system monitor shows its domain at 394% of a hart with every hart
+  98–99% busy; 100,000 primes take 63–74 ms against 244–261 ms with one
+  worker. Home harts are per domain, so a program cannot pin its own
+  workers; nothing has needed that yet.
 * Idle harts set a flag, re-check their own queues and try to steal, then
   `wfi`. A SeqCst fence on both sides guarantees that either the sender
   sees the flag or the idle hart sees the work.
