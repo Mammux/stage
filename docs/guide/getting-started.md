@@ -70,6 +70,11 @@ connect a VNC viewer to port 5900. On a Norwegian keyboard, add
 in the windows. See
 [subsystems/gui.md](../subsystems/gui.md).
 
+Run `run editor note &` in the terminal window to edit a UTF-8 file in
+`data/editor`. Save with `C-x C-s` and quit with `C-x C-c`; the editor
+shows a warning before discarding unsaved changes. See
+[the shell guide](shell.md#the-editor) for its commands and limits.
+
 ## Other demos
 
 Every demo is a `demo=NAME` boot argument; [the demo

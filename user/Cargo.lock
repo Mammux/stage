@@ -555,6 +555,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-editor"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-entropy"
 version = "0.1.0"
 dependencies = [
