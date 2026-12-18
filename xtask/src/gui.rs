@@ -198,6 +198,16 @@ impl Qmp {
         Ok(())
     }
 
+    /// A key pressed with Control held.
+    pub fn control(&mut self, qcode: &str) -> Result<(), String> {
+        let ev = |key: &str, down: bool| format!(r#"{{"type":"key","data":{{"down":{down},"key":{{"type":"qcode","data":"{key}"}}}}}}"#);
+        for events in [[ev("ctrl", true), ev(qcode, true)], [ev(qcode, false), ev("ctrl", false)]] {
+            self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{}]}}}}"#, events.join(",")))?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
     /// A key pressed at `level` of the layout: with nothing, shift or
     /// AltGr (QEMU's `alt_r`) held.
     pub fn chord(&mut self, qcode: &str, level: usize) -> Result<(), String> {
@@ -602,10 +612,54 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
     let exited = |i: &Image| text(i).matches("run: term exited with code 0").count() >= 2;
     let img = q.wait_screen(20, exited)?;
     r.check("its close box ends it too", exited(&img));
+    editor_steps(&mut q, r, back, cols, layout)?;
     q.click(back.0, back.1)?;
     q.type_text("exit\n")?;
     let img = q.wait_screen(20, |i| text(i).contains("[shell exited]"))?;
     r.check("typing \"exit\" shows \"[shell exited]\" in the window", text(&img).contains("[shell exited]"));
+    Ok(())
+}
+
+fn editor_steps(q: &mut Qmp, r: &mut Report, back: (usize, usize), cols: usize, layout: keymap::Layout) -> Result<(), String> {
+    const FG: u32 = 0xe1e1e1;
+    const DIM: u32 = 0x96aabe;
+    let rows = 20;
+    let (x, y, _, _) = term_window(3, cols, rows + 2);
+    let text = |i: &Image| read_text(i, x + 4, y + 4, cols, rows, FG);
+    let status = |i: &Image| read_text(i, x + 4, y + 4 + rows * CH, cols, 1, DIM);
+    q.click(back.0, back.1)?;
+    q.type_text("run editor note &\n")?;
+    q.wait_screen(30, |i| status(i).contains("C-x C-s save"))?;
+    let first = if layout == keymap::Layout::No { "blåbær" } else { "hello" };
+    q.type_text(&format!("{first}\nworld"))?;
+    q.control("a")?;
+    q.control("k")?;
+    q.control("y")?;
+    q.control("e")?;
+    let img = q.wait_screen(20, |i| text(i).contains(first) && text(i).contains("world"))?;
+    r.check("editor inserts text and kills and yanks a line", text(&img).contains(first) && text(&img).contains("world"));
+    q.control("x")?;
+    q.control("c")?;
+    let img = q.wait_screen(20, |i| status(i).contains("Unsaved changes"))?;
+    r.check("editor refuses to discard changes without confirmation", status(&img).contains("Unsaved changes"));
+    q.control("g")?;
+    q.control("x")?;
+    q.control("s")?;
+    let img = q.wait_screen(30, |i| status(i).contains("Saved"))?;
+    r.check("editor saves its file", status(&img).contains("Saved"));
+    q.control("x")?;
+    q.control("c")?;
+    q.click(back.0, back.1)?;
+    q.type_text("run editor note &\n")?;
+    let (x, y, _, _) = term_window(4, cols, rows + 2);
+    let reopened = |i: &Image| read_text(i, x + 4, y + 4, cols, rows, FG);
+    let reopened_status = |i: &Image| read_text(i, x + 4, y + 4 + rows * CH, cols, 1, DIM);
+    q.wait_screen(20, |i| reopened_status(i).contains("C-x C-s save"))?;
+    q.control("e")?;
+    let img = q.wait_screen(30, |i| reopened(i).contains(first) && reopened(i).contains("world"))?;
+    r.check("editor reopens the saved text", reopened(&img).contains(first) && reopened(&img).contains("world"));
+    q.control("x")?;
+    q.control("c")?;
     Ok(())
 }
 
