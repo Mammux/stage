@@ -549,6 +549,21 @@ fn term_window(k: usize, cols: usize, rows: usize) -> (usize, usize, usize, usiz
     (x, y, w, h)
 }
 
+fn type_lisp(q: &mut Qmp, expression: &str) -> Result<(), String> {
+    for c in expression.chars() {
+        match c {
+            '(' => q.shifted("9")?,
+            ')' => q.shifted("0")?,
+            '+' => q.shifted("equal")?,
+            '-' => q.key("minus")?,
+            '*' => q.shifted("8")?,
+            '/' => q.key("slash")?,
+            c => q.type_text(&c.to_string())?,
+        }
+    }
+    Ok(())
+}
+
 fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), String> {
     const FG: u32 = 0xdcdcdc;
     let (sw, sh) = TERM_SCREEN;
@@ -565,6 +580,20 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
         q.type_text(typed)?;
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
+    }
+    if layout == keymap::Layout::Us {
+        q.type_text("lisp\n")?;
+        q.wait_screen(20, |i| text(i).contains("lisp>"))?;
+        type_lisp(&mut q, "(define answer 40)")?;
+        q.key("ret")?;
+        type_lisp(&mut q, "(+ answer 2)")?;
+        q.key("ret")?;
+        let img = q.wait_screen(20, |i| text(i).contains("42") && text(i).contains("lisp>"))?;
+        r.check("the Lisp REPL keeps definitions between expressions", text(&img).contains("42"));
+        q.key("comma")?;
+        q.type_text("quit\n")?;
+        let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
+        r.check("the Lisp REPL returns to the shell", text(&img).contains("stage>"));
     }
     if layout == keymap::Layout::No {
         let want = abi::boot::NORWEGIAN_TEXT;

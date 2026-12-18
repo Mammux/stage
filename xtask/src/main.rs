@@ -283,7 +283,7 @@ fn echo_input() -> Vec<u8> {
 }
 
 fn shell_input() -> Vec<u8> {
-    b"help\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun primes\rrun primes 25\rrun primes 5000\rrun nothing\rtrace dump\rcrash blk\rls\rrun hello\rcrash fs\rls\rrun hello\rnames\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
+    b"help\rlisp\r(define lispcheck 135791113)\r(+ lispcheck 2468)\r,quit\recho hello from the shell\rtime\rspin\rls\rrun hello\rrun primes\rrun primes 25\rrun primes 5000\rrun nothing\rtrace dump\rcrash blk\rls\rrun hello\rcrash fs\rls\rrun hello\rnames\rrevoke\rls\rrun hello\recho still responsive\rcrash\rexit\r"
         .to_vec()
 }
 
@@ -683,6 +683,9 @@ fn check_supervise(out: &str) -> Result<String, String> {
 }
 
 fn check_shell(out: &str) -> Result<String, String> {
+    if !out.contains("135793581") {
+        return Err("the Lisp REPL did not evaluate its persistent binding".into());
+    }
     Ok(format!("{}\n       {}\n       {}", check_trace(out)?, check_supervise(out)?, check_revoke(out)?))
 }
 
