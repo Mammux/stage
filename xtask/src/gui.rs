@@ -592,20 +592,6 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
-    if layout == keymap::Layout::Us {
-        q.type_text("lisp\n")?;
-        q.wait_screen(20, |i| text(i).contains("lisp>"))?;
-        type_lisp(&mut q, "(define answer 40)")?;
-        q.key("ret")?;
-        type_lisp(&mut q, "(+ answer 2)")?;
-        q.key("ret")?;
-        let img = q.wait_screen(20, |i| text(i).contains("42") && text(i).contains("lisp>"))?;
-        r.check("the Lisp REPL keeps definitions between expressions", text(&img).contains("42"));
-        q.key("comma")?;
-        q.type_text("quit\n")?;
-        let img = q.wait_screen(20, |i| text(i).contains("stage>"))?;
-        r.check("the Lisp REPL returns to the shell", text(&img).contains("stage>"));
-    }
     if layout == keymap::Layout::No {
         let want = abi::boot::NORWEGIAN_TEXT;
         q.type_text(&format!("echo {want}\n"))?;
@@ -622,6 +608,25 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
     r.check("run term 40 12 & opens a second terminal with its own shell", second(&img).contains("stage>"));
     let _ = std::fs::write(super::root().join("target/term2.ppm"), img.to_ppm());
     q.click(x2 + 100, y2 + 100)?;
+    if layout == keymap::Layout::Us {
+        q.type_text("lisp\n")?;
+        q.wait_screen(20, |i| second(i).contains("lisp>"))?;
+        type_lisp(&mut q, "(define answer 40)")?;
+        q.key("ret")?;
+        type_lisp(&mut q, "(+ answer 2)")?;
+        q.key("ret")?;
+        let answered = |i: &Image| {
+            let screen = second(i);
+            screen.lines().any(|line| line.trim() == "42") && screen.lines().filter(|line| !line.is_empty()).last().is_some_and(|line| line.starts_with("lisp>"))
+        };
+        let img = q.wait_screen(20, answered)?;
+        r.check("the Lisp REPL keeps definitions between expressions", answered(&img));
+        q.key("comma")?;
+        q.type_text("quit\n")?;
+        let returned = |i: &Image| second(i).lines().filter(|line| !line.is_empty()).last().is_some_and(|line| line.starts_with("stage>"));
+        let img = q.wait_screen(20, returned)?;
+        r.check("the Lisp REPL returns to the shell", returned(&img));
+    }
     q.type_text("exit\n")?;
     let img = q.wait_screen(20, |i| second(i).contains("[shell exited]"))?;
     r.check("typing exit into it ends its shell", second(&img).contains("[shell exited]"));
