@@ -492,7 +492,10 @@ fn draw_cursor() {
     }
 }
 
-async fn init() -> Result<(), &'static str> {
+/// Set up the device and the framebuffer. `asked` is the size asked for
+/// at boot (`screen=`), or zeros: then the display's own size (a QEMU
+/// window reports its own), else [`DEFAULT_MODE`].
+async fn init(asked: (u32, u32)) -> Result<(), &'static str> {
     let g = g();
     let mem = Memory(g.memory);
     mem.alloc(g.domain, DMA_VA, DMA_PAGES as u64, prot::R | prot::W).await.map_err(|_| "alloc DMA pages")?;
@@ -509,7 +512,13 @@ async fn init() -> Result<(), &'static str> {
     header(0, CMD_GET_DISPLAY_INFO);
     check(command(24, 24 + 16 * 24).await, RESP_OK_DISPLAY_INFO, "GET_DISPLAY_INFO")?;
     let (w, h, on) = (get32(CMDS, resp_off(0) + 32), get32(CMDS, resp_off(0) + 36), get32(CMDS, resp_off(0) + 40));
-    (g.width, g.height) = if on != 0 && w > 0 && h > 0 { (w, h) } else { DEFAULT_MODE };
+    (g.width, g.height) = if asked.0 > 0 && asked.1 > 0 {
+        asked
+    } else if on != 0 && w > 0 && h > 0 {
+        (w, h)
+    } else {
+        DEFAULT_MODE
+    };
     g.stride = g.width * 4;
     let pages = (g.stride as u64 * g.height as u64).div_ceil(4096);
     if pages > MAX_FB_PAGES {
@@ -570,8 +579,9 @@ fn gpu(_state: usize, d: &'static Delivery) {
         }
         t if t == tag!("init") && d.is_request() => {
             let Ok(k) = rt::keep(d.reply) else { return };
+            let asked = (d.data[0] as u32, d.data[1] as u32);
             let task = async move {
-                let m = match init().await {
+                let m = match init(asked).await {
                     Ok(()) => Message::new(tag!("ok")),
                     Err(e) => {
                         rt::println!("gpu: {}", e);

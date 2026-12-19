@@ -46,7 +46,7 @@ runs every demo that needs no typing or network in one boot.
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
 
 Other boot arguments: `slice=N` (default handler slice in ms; the tests
-use 100), `trace=on`, `telnet=off`, `gui=on` (set by `cargo xtask run --gui`), `name=NAME` (the instance's name for links; xtask adds `linkkey=HEX`, its link key's seed), `link=listen` or `link=connect:PORT`
+use 100), `trace=on`, `telnet=off`, `gui=on` and `screen=WxH` (set by `cargo xtask run --gui`), `name=NAME` (the instance's name for links; xtask adds `linkkey=HEX`, its link key's seed), `link=listen` or `link=connect:PORT`
 (accept links, or link at boot; see [the guide](../guide/networking.md#linking-instances)), and for `demo=shell` the tests
 `disk=keep`, which boots three times on one writable disk, and
 `pprimes`, which checks `pprimes` against `primes` and times it with

@@ -49,6 +49,12 @@ fn gui_args(o: &mut Opts) {
         o.args = "demo=shell".into();
     }
     o.args.push_str(" gui=on");
+    // QEMU's window reports its own size (640x480 before the guest sets
+    // a mode); ask for the default screen instead, unless the boot names one.
+    if !o.args.split_whitespace().any(|w| w.starts_with("screen=")) {
+        let (w, h) = (gui::WIDTH, gui::HEIGHT);
+        o.args.push_str(&format!(" screen={w}x{h}"));
+    }
 }
 
 fn parse(mut it: impl Iterator<Item = String>) -> Opts {

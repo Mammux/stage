@@ -24,8 +24,12 @@ actor like the other drivers (`#start`, `#grant`, `#init`).
   (`#alloc_buf`), so it is at most 2,048 pages
   (`abi::layout::BUF_MAX_PAGES`): 1280 × 1024 at 32 bits needs 1,280.
 * **Set-up.** `#phys` gives the physical address of every page. The
-  driver asks the device for the display mode (`GET_DISPLAY_INFO`;
-  1280 × 1024 if it reports none), creates resource 1 in `B8G8R8X8`,
+  driver takes the size the boot asked for (`screen=WxH`, which root
+  passes in `#init`; `cargo xtask run --gui` sets 1280x1024), else asks
+  the device for the display mode (`GET_DISPLAY_INFO`; 1280 × 1024 if it
+  reports none). QEMU's GTK window reports a size of its own, 640 × 480
+  before the guest sets a mode, so `--gui` names one, and xtask opens GTK
+  with `zoom-to-fit=off` so the window grows to the screen. It creates resource 1 in `B8G8R8X8`,
   attaches the framebuffer's pages as its backing (physically contiguous
   runs merged into one entry), sets it as scanout 0 and flushes it.
   Resource 2 is the cursor, an arrow drawn by the driver.
@@ -138,8 +142,8 @@ program on the disk, run like the clock (below): `run term &` in a
 terminal opens another (`run term COLS ROWS &` for a smaller grid). At
 boot (`gui=on`, `demo=term`) the root actor loads it from the disk
 itself (`run::load_file`), asks the GPU driver for the mode and passes
-as many cells as fit as its arguments (QEMU's GTK window can start the
-guest at 640 × 480, where 80 × 24 cells of 6 × 13 fit), and keeps its
+as many cells as fit as its arguments (a `screen=` smaller than 80 × 24 cells
+of 6 × 13 gets fewer), and keeps its
 actor for `#screen`. Before it opens its window the terminal asks the
 display for the screen's size (`#size`) and takes fewer cells than it
 was asked for if the window would not fit: the compositor answers a

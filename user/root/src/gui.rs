@@ -94,7 +94,8 @@ pub async fn start() -> Result<(), Error> {
     let _ = rt::drop_cap(mmio);
     grant(gpu, tag!("start"), GPU_VA, [only(MEMORY, rights::SEND), only(dom, rights::MAP | rights::GRANT)])?;
     grant(gpu, tag!("grant"), 0, [only(DMA, rights::GRANT), only(gpu_slots().1, rights::SEND)])?;
-    call(gpu, &Message::new(tag!("init"))).await?;
+    // `#init(width, height)`: the size asked for at boot, or zeros.
+    call(gpu, &Message::with(tag!("init"), [b().screen.0, b().screen.1])).await?;
     unsafe { GPU = gpu };
     // The step 1 test draws on the framebuffer itself.
     if b().gui_test & boot::GPU_TEST == 0 {

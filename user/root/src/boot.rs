@@ -132,6 +132,9 @@ pub struct Boot {
     pub gpu: bool,
     /// The keyboard layout (`keymap=`), for the compositor.
     pub keymap: u64,
+    /// The screen size asked for at boot (`screen=`), or zeros: the GPU
+    /// driver then takes what the display reports.
+    pub screen: (u64, u64),
     pub inputs: u64,
     /// A real-time clock (the clock app), read by `wall::start`.
     pub rtc: bool,
@@ -181,6 +184,7 @@ static mut B: Boot = Boot {
     telnet_off: false,
     gpu: false,
     keymap: 0,
+    screen: (0, 0),
     inputs: 0,
     rtc: false,
     gui_test: 0,
@@ -1135,6 +1139,8 @@ pub fn handle(d: &'static Delivery) {
         b.gui_test = d.data[2] & rt::abi::boot::GUI_TESTS;
         b.rtc = d.data[2] & rt::abi::boot::RTC != 0;
         b.keymap = (d.data[2] >> rt::abi::boot::KEYMAP_SHIFT) & 3;
+        let s = d.data[2] >> rt::abi::boot::SCREEN_SHIFT;
+        b.screen = (s & 0xfff, s >> 12 & 0xfff);
         b.harts = d.data[3].max(1);
         b.link = d.data[4];
         println!(

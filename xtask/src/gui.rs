@@ -8,8 +8,11 @@
 //! window, and a QMP socket at `target/qmp-<port>.sock`, through which
 //! its check takes screendumps and types and clicks. `gui=on` in the boot
 //! arguments (`cargo xtask run --gui`) adds the same devices and shows
-//! the screen in a window instead: QEMU's default display, or
-//! `STAGE_DISPLAY` (for example `vnc=:0` or `sdl`).
+//! the screen in a window instead: GTK without zoom-to-fit where QEMU has
+//! it, else QEMU's default display, or `STAGE_DISPLAY` (for example
+//! `vnc=:0` or `sdl`). `--gui` also boots with `screen=1280x1024`: QEMU's
+//! window reports a size of its own (640×480 before the guest sets a
+//! mode), and the GPU driver takes the size the boot asks for over it.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -20,10 +23,14 @@ use std::time::{Duration, Instant};
 pub const WIDTH: usize = 1280;
 pub const HEIGHT: usize = 1024;
 
-/// The mode for a boot with `args`: `demo=term` gets a screen too small
-/// for an 80 × 24 terminal (`TERM_SCREEN`).
+/// The mode for a boot with `args`: the size `screen=WxH` names, else
+/// `demo=term` gets a screen too small for an 80 × 24 terminal
+/// (`TERM_SCREEN`).
 pub fn mode(args: &str) -> (usize, usize) {
-    if args.split_whitespace().any(|w| w == "demo=term") {
+    let asked = args.split_whitespace().find_map(|w| w.strip_prefix("screen=")?.split_once('x'));
+    if let Some((w, h)) = asked.and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+        (w, h)
+    } else if args.split_whitespace().any(|w| w == "demo=term") {
         TERM_SCREEN
     } else {
         (WIDTH, HEIGHT)
@@ -64,7 +71,7 @@ pub fn add_devices(c: &mut Command, args: &str, port: u16) {
             return;
         }
         Some(true) => {
-            let display = std::env::var("STAGE_DISPLAY").unwrap_or_else(|_| "default".into());
+            let display = std::env::var("STAGE_DISPLAY").unwrap_or_else(|_| default_display());
             c.args(["-display", &display, "-serial", "mon:stdio"]);
             // The clock app shows the host's local time.
             c.args(["-rtc", "base=localtime"]);
@@ -81,6 +88,15 @@ pub fn add_devices(c: &mut Command, args: &str, port: u16) {
     let (w, h) = mode(args);
     c.args(["-device", &format!("virtio-gpu-device,xres={w},yres={h}")])
         .args(["-device", "virtio-keyboard-device", "-device", "virtio-tablet-device"]);
+}
+
+/// QEMU's display for `gui=on` when `STAGE_DISPLAY` names none: GTK
+/// without zoom-to-fit where QEMU has GTK. GTK otherwise keeps its window
+/// at 640x480 and shrinks the guest's screen into it.
+fn default_display() -> String {
+    let help = Command::new("qemu-system-riscv64").args(["-display", "help"]).output();
+    let gtk = help.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "gtk"));
+    if gtk && !cfg!(target_os = "macos") { "gtk,zoom-to-fit=off".into() } else { "default".into() }
 }
 
 #[cfg(unix)]

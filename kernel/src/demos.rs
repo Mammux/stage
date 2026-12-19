@@ -438,6 +438,18 @@ pub static TELNET_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::Atom
 /// The keyboard layout from `keymap=` (`abi::boot::KEYMAP_SHIFT`).
 pub static KEYMAP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The screen size from `screen=`, as `abi::boot::SCREEN_SHIFT` packs it.
+pub static SCREEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// `screen=WIDTHxHEIGHT`: the size packed at `abi::boot::SCREEN_SHIFT`,
+/// if it is one (16 to `abi::boot::SCREEN_MAX` each way).
+pub fn screen_arg(arg: Option<&str>) -> Option<u64> {
+    let (w, h) = arg?.split_once('x')?;
+    let (w, h) = (w.parse::<u64>().ok()?, h.parse::<u64>().ok()?);
+    let ok = |v: u64| (16..=abi::boot::SCREEN_MAX).contains(&v);
+    (ok(w) && ok(h)).then_some((w | h << 12) << abi::boot::SCREEN_SHIFT)
+}
+
 /// `keymap=`: the layout's number, if it names one.
 pub fn keymap_arg(arg: Option<&str>) -> Option<u64> {
     match arg? {
@@ -501,7 +513,8 @@ pub fn link_arg(arg: Option<&str>) -> u64 {
 }
 
 fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
-    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6 | KEYMAP.load(core::sync::atomic::Ordering::Relaxed) << abi::boot::KEYMAP_SHIFT;
+    let test = test | (TELNET_OFF.load(core::sync::atomic::Ordering::Relaxed) as u64) << 6 | KEYMAP.load(core::sync::atomic::Ordering::Relaxed) << abi::boot::KEYMAP_SHIFT
+        | SCREEN.load(core::sync::atomic::Ordering::Relaxed);
     use crate::cap::Cap;
     use crate::domain::Domain;
     use crate::mem::{paging::PTE_R, paging::PTE_W, virt_to_phys, PAGE_SIZE};

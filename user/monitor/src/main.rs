@@ -534,7 +534,12 @@ async fn run() {
     let w = match open().await {
         Ok(w) => w,
         Err(e) => {
-            rt::println!("monitor: could not open a window: {:?}", e);
+            match Display(st().gui.display).size().await {
+                Ok((sw, sh)) if e == Error::BadAddr && (sw < W as u32 || sh < H as u32) => {
+                    rt::println!("monitor: needs a {}x{} window, and the screen is {}x{}", W, H, sw, sh)
+                }
+                _ => rt::println!("monitor: could not open a window: {:?}", e),
+            }
             finish(1);
         }
     };
