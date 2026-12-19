@@ -27,7 +27,8 @@ curl -N http://127.0.0.1:5556/events    # then type `push hello` in the guest
 ```
 
 In the guest shell, `ping` pings the gateway and `netstat` shows the
-stack's counters. Stage cannot be pinged from the host: QEMU's user
+stack's counters. `run nc 10.0.2.2 PORT hello` connects out to a port
+on the host (start `nc -l PORT` there first) and prints the answer. Stage cannot be pinged from the host: QEMU's user
 network does not pass pings in.
 
 The web server serves the files under `www/` in the repository (put on

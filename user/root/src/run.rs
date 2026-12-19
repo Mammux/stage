@@ -34,7 +34,7 @@
 //! permitted")` unless they come through an admin client badge.
 
 use rt::fs::{Fs, FsError};
-use rt::protocols::manifest::Manifest;
+use rt::protocols::manifest::{self, Manifest};
 use rt::domain::DomainOpts;
 use rt::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
@@ -224,6 +224,11 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         if display != NO_CAP && !grants.window {
             let _ = rt::drop_cap(display);
         }
+        // What it gets of the GUI part of its manifest (window, shells,
+        // observe): a peer's display, or ours from a desktop shell.
+        let gui = (display != NO_CAP && grants.window) || (remote.is_none() && unsafe { *core::ptr::addr_of!(DESKTOP) } && crate::gui::has_compositor());
+        // For the system monitor: what it was granted.
+        grants.record(dom, gui);
         // What else its manifest asks for: workers, the timer, directories.
         if let Err(why) = grants.give(actor, dom, label).await {
             let _ = rt::drop_cap(actor);
@@ -292,12 +297,15 @@ pub struct Grants {
     pub observe: bool,
     pub data: bool,
     dirs: [(usize, usize); rt::protocols::manifest::MAX_DIRS],
+    /// `service NAME`: the services it gets, by index in
+    /// `manifest::SERVICES`.
+    services: [Option<usize>; rt::protocols::manifest::MAX_SERVICES],
 }
 
 impl Grants {
     /// The grants for `elf`, from its manifest; `None` if the manifest
-    /// asks for something this version does not know. No manifest: the
-    /// console only.
+    /// asks for something this version does not know, a service
+    /// included. No manifest: the console only.
     pub fn of(elf: &[u8]) -> Option<Grants> {
         let m = Manifest::of_elf(elf).ok()?;
         let mut g = Grants { workers: m.workers, timer: m.timer, window: m.window, shells: m.shells, observe: m.observe, data: m.data, ..Default::default() };
@@ -305,6 +313,11 @@ impl Grants {
             if let Some(p) = p {
                 // Where the path lies in `elf` (the load buffer).
                 g.dirs[k] = (p.as_ptr() as usize - elf.as_ptr() as usize, p.len());
+            }
+        }
+        for (k, n) in m.services.iter().enumerate() {
+            if let Some(n) = n {
+                g.services[k] = Some(manifest::SERVICES.iter().position(|s| s == n)?);
             }
         }
         Some(g)
@@ -315,6 +328,38 @@ impl Grants {
         // SAFETY: the path is in the load buffer, which holds the ELF this
         // came from until the run ends.
         (len > 0).then(|| unsafe { core::slice::from_raw_parts((BUF_VA as usize + at) as *const u8, len) })
+    }
+
+    /// The grants as `abi::snapshot::grant` bits; `gui` says whether the
+    /// program gets the GUI part (window, shells, observe), which needs a
+    /// desktop shell or a peer's display.
+    pub fn bits(&self, gui: bool) -> u32 {
+        use rt::abi::snapshot::grant as g;
+        let mut b = g::RUN;
+        for (on, bit) in [(self.workers, g::WORKERS), (self.timer, g::TIMER), (self.data, g::DATA)] {
+            if on {
+                b |= bit;
+            }
+        }
+        if gui {
+            for (on, bit) in [(self.window, g::WINDOW), (self.shells, g::SHELLS), (self.observe, g::OBSERVE)] {
+                if on {
+                    b |= bit;
+                }
+            }
+        }
+        if self.services.iter().flatten().any(|&s| manifest::SERVICES[s] == "net") {
+            b |= g::NET;
+        }
+        let dirs = self.dirs.iter().filter(|d| d.1 > 0).count() as u32;
+        b | dirs.min(3) << g::DIRS_SHIFT
+    }
+
+    /// Tell the kernel what the program in `dom` was granted (spawn
+    /// `#granted`, one-way), for the system monitor.
+    pub fn record(&self, dom: CapSlot, gui: bool) {
+        let m = rt::domain::SpawnRequest::Granted { grants: self.bits(gui) as u64, domain: dom }.encode();
+        let _ = rt::send(crate::boot::SPAWN, NO_CAP, &m.message);
     }
 
     /// The kernel log line that says what `label` gets.
@@ -332,6 +377,9 @@ impl Grants {
                 let _ = write!(l, " dir {}", core::str::from_utf8(p).unwrap_or("?"));
             }
         }
+        for s in self.services.iter().flatten() {
+            let _ = write!(l, " service {}", manifest::SERVICES[*s]);
+        }
         l.flush();
     }
 
@@ -340,7 +388,7 @@ impl Grants {
     /// capability that may only start, stop and watch actors, its own
     /// domain with SPAWN and GRANT, the number of harts; its actors are
     /// charged to its domain like the program itself), `Setup::Timer`,
-    /// and its directories from our disk.
+    /// its services (`Setup::Service`) and its directories from our disk.
     async fn give(self, actor: CapSlot, dom: CapSlot, label: &str) -> Result<(), &'static str> {
         use crate::boot::{only, SPAWN};
         use rt::abi::rights;
@@ -362,6 +410,9 @@ impl Grants {
             // SEND only: it moves.
             let timer = only(crate::boot::TIMER, rights::SEND);
             give_cap(actor, timer, Setup::Timer { timer }.encode().message)?;
+        }
+        for s in self.services.iter().flatten() {
+            give_service(actor, *s)?;
         }
         if !self.data && self.dirs.iter().all(|d| d.1 == 0) {
             return Ok(());
@@ -397,6 +448,56 @@ impl Grants {
     }
 }
 
+/// The number in the next program's client badge for a service, so the
+/// service can tell programs apart (the stack limits connections per
+/// program).
+static mut PROGRAMS: u64 = 0;
+
+/// Give `actor` service `SERVICES[s]` (`Setup::Service`): for `net`, a
+/// client capability to the stack's first shard that may only `#connect`
+/// and `#ping` (tcpip's `PROGRAM_BADGE`), and a capability to the program
+/// itself for its connections' events.
+fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
+    use rt::abi::rights;
+    use rt::program::{Setup, SERVICE_EVENTS};
+    let name = manifest::SERVICES[s];
+    let service = match name {
+        "net" => {
+            let stack = crate::boot::b().net_stack();
+            if stack == NO_CAP {
+                return Err("no network for it");
+            }
+            // SAFETY: root's handlers and tasks run on one hart at a time.
+            let n = unsafe {
+                let p = &mut *core::ptr::addr_of_mut!(PROGRAMS);
+                *p = (*p + 1) & 0xffff_ffff;
+                *p
+            };
+            crate::boot::client(stack, crate::boot::PROGRAM_BADGE | n)
+        }
+        _ => NO_CAP,
+    };
+    if service == NO_CAP {
+        return Err("could not start it");
+    }
+    // SEND and GRANT, so that sending it on (as a connection's holder)
+    // copies it.
+    let Ok(events) = rt::mint(actor, SERVICE_EVENTS, rights::SEND | rights::GRANT) else {
+        let _ = rt::drop_cap(service);
+        return Err("could not start it");
+    };
+    let m = Setup::Service { name: rt::abi::tag_of(name), service, events }.encode();
+    let sent = rt::send(actor, NO_CAP, &m.message);
+    // The client capability is SEND only: it moved, unless the send
+    // failed. The events capability has GRANT: the program got a copy.
+    let _ = rt::drop_cap(events);
+    if sent.is_err() {
+        let _ = rt::drop_cap(service);
+        return Err("could not start it");
+    }
+    Ok(())
+}
+
 /// Send `m`, which carries `cap`, and let go of our copy either way.
 fn give_cap(actor: CapSlot, cap: CapSlot, m: Message) -> Result<(), &'static str> {
     let sent = rt::send(actor, NO_CAP, &m);
@@ -424,6 +525,8 @@ pub async fn load_file(name: &[u8]) -> Result<(CapSlot, CapSlot, Grants), &'stat
         let grants = Grants::of(elf).ok_or("its manifest asks for something unknown")?;
         grants.log(label);
         let (dom, actor) = crate::boot::load_elf_with(elf, label, DomainOpts::default()).await.map_err(|_| "could not load it")?;
+        // Loaded for the GUI at boot (the terminal), which gets it all.
+        grants.record(dom, true);
         Ok((dom, actor, grants))
     }
     .await;

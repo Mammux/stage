@@ -50,6 +50,9 @@ pub struct Domain {
     pub kmem_quota: AtomicI64,
     /// A name for the system monitor (spawn `#name`); empty by default.
     name: Mutex<[u8; abi::snapshot::NAME]>,
+    /// What the root actor granted the program in it, by its manifest
+    /// (spawn `#granted`, `abi::snapshot::grant` bits), for the monitor.
+    grants: AtomicU32,
     /// Set once the banker has been told about the quota running out;
     /// cleared when memory comes back.
     kmem_warned: AtomicBool,
@@ -105,6 +108,7 @@ impl Domain {
             kmem_left: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
             kmem_quota: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
             name: Mutex::new([0; abi::snapshot::NAME]),
+            grants: AtomicU32::new(0),
             kmem_warned: AtomicBool::new(false),
             suspended: AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
@@ -132,6 +136,12 @@ impl Domain {
     /// Name the domain (cut to `abi::snapshot::NAME` bytes).
     pub fn set_name(&self, name: &[u8]) {
         *self.name.lock() = abi::snapshot::name_bytes(name);
+    }
+
+    /// Record what the domain's program was granted
+    /// (`abi::snapshot::grant` bits).
+    pub fn set_grants(&self, grants: u32) {
+        self.grants.store(grants, Relaxed);
     }
 
     /// The domain as the system monitor sees it (`#snapshot`), without
@@ -164,6 +174,7 @@ impl Domain {
             kmem_used: if quota == i64::MAX || left == i64::MAX { 0 } else { (quota - left).clamp(0, u32::MAX as i64) as u32 },
             kmem_quota: clamp(quota),
             name: *self.name.lock(),
+            grants: self.grants.load(Relaxed),
             ..Default::default()
         }
     }

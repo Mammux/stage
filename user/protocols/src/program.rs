@@ -64,6 +64,13 @@ crate::messages! {
         /// A read-only view of directory `dir` number `index` of its
         /// manifest (`dir PATH`).
         Dir("dir") { word index @ 0, cap dir @ 0 },
+        /// A client capability for the system service `name`
+        /// (`abi::tag_of` of its name, manifest `service NAME`), and, for a
+        /// service that answers through capabilities the program hands
+        /// it (`net`: a connection's events go to a holder), `events`, a
+        /// capability to the program itself (SEND and GRANT, badge
+        /// [`SERVICE_EVENTS`]); `NO_CAP` otherwise.
+        Service("service") { word name @ 0, cap service @ 0, cap events @ 1 },
     }
 }
 
@@ -83,6 +90,10 @@ crate::messages! {
         Shell("shell") { cap shell @ 0 },
     }
 }
+
+/// The badge on the capability to itself that a program gets with
+/// [`Setup::Service`]: what the service sends through it carries this.
+pub const SERVICE_EVENTS: u64 = 1 << 63 | 0x5e7;
 
 /// The badges a terminal's capabilities to itself carry for its shell:
 /// its console and tty (`#write`, `#flush`) and its report (`#done`).
@@ -133,6 +144,8 @@ mod tests {
         assert_eq!((m.tag, m.caps[0]), (tag!("data"), CapSlot(6)));
         let m = Setup::Dir { index: 1, dir: CapSlot(7) }.encode().message;
         assert_eq!((m.tag, m.data[0], m.caps[0]), (tag!("dir"), 1, CapSlot(7)));
+        let m = Setup::Service { name: abi::tag_of("net"), service: CapSlot(8), events: CapSlot(9) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps), (tag!("service"), tag!("net"), [CapSlot(8), CapSlot(9)]));
         let m = Setup::Shells { shells: CapSlot(10), domain: CapSlot(11) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("shells"), [CapSlot(10), CapSlot(11)]));
         let m = Shells::Shell { terminal: CapSlot(12), domain: CapSlot(13) }.encode().message;

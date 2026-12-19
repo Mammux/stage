@@ -356,6 +356,12 @@ fn setup(actor: CapSlot, dom: CapSlot, display: CapSlot, shells: u64, grants: cr
     Ok(())
 }
 
+/// Whether there is a compositor, so that [`setup_app`] gives what it
+/// gives.
+pub fn has_compositor() -> bool {
+    (unsafe { COMP }) != NO_CAP
+}
+
 /// A program that a desktop shell runs (the clock app, the terminal),
 /// between loading and `#start`: a display labelled with its name and
 /// the rest of [`setup`]. Nothing if there is no compositor.
