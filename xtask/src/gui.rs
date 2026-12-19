@@ -820,7 +820,7 @@ fn clock_steps(port: u16, r: &mut Report) -> Result<(), String> {
 const MON_TEXT: u32 = 0xdcdcdc;
 const MON_HEAD: u32 = 0x96c8ff;
 const MON_CPU: u32 = 0x60c878;
-const MON_W: usize = 560;
+const MON_W: usize = 800;
 /// Its first row of domains, and how many rows there are.
 const MON_ROWS_Y: usize = 84 + MON_LH + 2;
 const MON_ROWS: usize = 14;
@@ -838,6 +838,12 @@ fn monitor_names(img: &Image, x: usize, y: usize) -> Vec<String> {
     (0..MON_ROWS).map(|r| read_text(img, x + 8, y + MON_ROWS_Y + MON_LH * r, 12, 1, MON_TEXT).trim().to_string()).collect()
 }
 
+/// The `granted` column of the row named `name`, if it is in the table.
+fn monitor_granted(img: &Image, x: usize, y: usize, name: &str) -> Option<String> {
+    let r = monitor_names(img, x, y).iter().position(|n| n == name)?;
+    Some(read_text(img, x + 8 + 67 * 8, y + MON_ROWS_Y + MON_LH * r, 31, 1, MON_TEXT).trim().to_string())
+}
+
 /// A row's CPU share as shown (`nnn%` after the bar), if it reads.
 fn monitor_share(img: &Image, x: usize, y: usize, row: usize) -> Option<u32> {
     let t = read_text(img, x + 8 + 39 * 8, y + MON_ROWS_Y + MON_LH * row, 4, 1, MON_TEXT);
@@ -847,10 +853,11 @@ fn monitor_share(img: &Image, x: usize, y: usize, row: usize) -> Option<u32> {
 /// `demo=monitor` (the system monitor): type `run monitor check &` into
 /// the terminal; once its window is open, the root actor runs `burn 8
 /// quiet` from the console shell. The monitor opens as the second
-/// window (surface at 112,104, 560 × 424): read its header (harts,
+/// window (surface at 112,104, 800 × 424): read its header (harts,
 /// domains, actors, the trace on), its domain table (the kernel, root,
 /// the compositor, the terminal and itself are there, and `burn` is the
-/// busiest, using most of a hart) and its hart graphs (green bars). Close
+/// busiest, using most of a hart; the monitor's own row says it was
+/// granted `console window observe`, root's `-`) and its hart graphs (green bars). Close
 /// it with its close box; `run monitor lists &` opens it again as a list
 /// window, read the same way, then closed. A screendump a few seconds
 /// after burn shows is kept as `target/monitor.ppm`.
@@ -880,6 +887,13 @@ fn monitor_steps(port: u16, r: &mut Report) -> Result<(), String> {
     let want = ["burn", "root", "kernel"];
     let missing: Vec<&str> = want.iter().copied().filter(|w| !names.iter().any(|n| n == w)).collect();
     r.check(&format!("the table names the domains, busiest first ({})", names.iter().filter(|n| !n.is_empty()).cloned().collect::<Vec<_>>().join(", ")), missing.is_empty());
+    // What root granted: the monitor its manifest's window and observe,
+    // burn (no manifest) its console; root's own services show `-` (in
+    // a dimmer colour, so they do not read here).
+    let mine = monitor_granted(&img, mx, my, "monitor");
+    r.check(&format!("the monitor's row says what it was granted ({mine:?})"), mine.as_deref() == Some("console window observe"));
+    let burn = monitor_granted(&img, mx, my, "burn");
+    r.check(&format!("burn's row says it has its console only ({burn:?})"), burn.as_deref() == Some("console"));
     // The hart graphs: a column of green bars somewhere under the labels.
     let green = (0..MON_W).filter(|&dx| (0..30).any(|dy| img.at(mx + dx, my + 42 + dy) == MON_CPU)).count();
     r.check(&format!("the hart graphs show load ({green} columns of green)"), green > 0);

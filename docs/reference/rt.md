@@ -26,12 +26,13 @@ in [protocols.md](protocols.md).
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
 * `rt::manifest!(workers, timer, window, shells, observe, data,
-  dir("www"))` declares what a disk program needs (any of them, in any
+  dir("www"), service("net"))` declares what a disk program needs (any of them, in any
   order); the root actor grants exactly that before `#start`
   ([guide](../guide/writing-programs.md#saying-what-it-needs-the-manifest)).
   `rt::program::Caps` collects every grant with `take(d)`: `gui`,
   `workers`, `data()` (an `Fs` for its own directory) and `dir(i)` (an
-  `Fs` for the i-th `dir`, read-only).
+  `Fs` for the i-th `dir`, read-only) and `service(name)` (the client
+  capability of a `service`).
 * `rt::program::Workers` collects a program's `#workers` set-up (the
   number of harts, a spawn capability for actors only, its own domain)
   and its `#timer` (the kernel's timer actor) with `take`;
@@ -304,6 +305,23 @@ How the GUI works is in [subsystems/gui.md](../subsystems/gui.md).
 | `display::Surface`, `Display::window` | a surface (buffer of frames) and a window showing it; `Window::present(frame, damage)` |
 | `Display::list_window(w, h, layers, events, queue)` | a list window: the compositor keeps its layers; works through a bridge proxy |
 | `ListWindow::pen(k)`, `flush`, `present` | a `Pen` for layer `k` records commands into the `Queue` (a static, 8 KiB); `flush` sends them as `#draw` asks; `present` flushes and shows a layer |
+
+## The network (`rt::net`)
+
+For a disk program whose manifest lists `service("net")`
+([guide](../guide/writing-programs.md#using-the-network)).
+`Caps::net()` gives a `Net`: the stack through a capability that may only
+`#connect` and `#ping`, and the program's own capability for its
+connections' events.
+
+| | |
+|---|---|
+| `Net::ping(ip)` | one ICMP echo: `Some(round trip in µs)`, or `None` after a second |
+| `Net::connect(ip, port)` | a TCP connection from an ephemeral port, once the handshake is done: `Conn { cap, badge, ip, port }`; `Dead` after a reset or 31 s, `Full` past 16 connections |
+| `Conn::write(bytes)`, `close()`, `release()` | queue bytes (`Full` past 16 KiB unacknowledged), send FIN, drop the capability |
+| `event(d)` | a connection event (`Data`, `Sent`, `Closed`) and its connection's badge |
+| `Inbox<N>`: `attach(conn)`, `take(d)`, `read(buf)`, `pending()`, `sent()`, `closed()` | keeps one connection's events for a task; `take` gives event credit back, `read` gives the stack room for more bytes (make `N` at least `WINDOW`, 4 KiB) |
+| `Ip`, `parse_ip` | an address shown and parsed as `a.b.c.d` |
 
 ## Links to other instances (`rt::bridge`)
 

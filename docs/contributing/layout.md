@@ -106,6 +106,7 @@ hello/        disk program: a greeting
 primes/       disk program: the first N primes
 pprimes/      disk program: the first N primes, found by a supervised team of worker actors on several harts
 notes/        disk program: notes in a directory of its own (the capability manifest example)
+nc/           disk program: a small netcat (the manifest's service("net") and rt::net example)
 spew/         disk program: 1 MiB of output
 burn/         disk program: uses the CPU until stopped (budget tests)
 prog.ld       link script for programs the loader starts

@@ -105,6 +105,15 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 _ => Err(Error::BadCap),
             },
+            // `#granted(bits)` with a domain capability (BANK): what the
+            // root actor granted the program in it, for the system monitor.
+            t if t == tag!("granted") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.set_grants(d[0] as u32);
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
             t if t == tag!("kill") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
                     dom.destroy();

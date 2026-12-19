@@ -19,6 +19,7 @@ change both together.
 | `#kill` | a domain capability with BANK | destroys the domain and its children |
 | `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
 | `#name` | a domain capability with MAP, the name as payload | `#ok`; what the system monitor calls the domain (12 bytes kept) |
+| `#granted(bits)` | a domain capability with BANK | `#ok`; what the root actor granted the program in the domain (`abi::snapshot::grant` bits), for the system monitor |
 
 A badged spawn capability (badge `abi::spawn::ACTORS`, which the root
 actor gives every program whose manifest asks for `workers`) may only send `#actor`, `#stop` and
