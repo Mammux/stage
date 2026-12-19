@@ -266,6 +266,12 @@ pub mod boot {
     /// The keyboard layout (`keymap=`: 0 US, 1 Norwegian, as
     /// `rt::keymap::Layout`), in 2 bits at this bit.
     pub const KEYMAP_SHIFT: u64 = 22;
+    /// The screen size asked for at boot (`screen=WIDTHxHEIGHT`), for the
+    /// GPU driver: the width in 12 bits at this bit, the height in the
+    /// 12 bits above it; 0 if the boot named none.
+    pub const SCREEN_SHIFT: u64 = 32;
+    /// The largest width or height `screen=` takes.
+    pub const SCREEN_MAX: u64 = 4095;
     /// What the host types into the terminal on a Norwegian layout in
     /// `demo=term keymap=no` (after `echo `), for the root actor to find
     /// echoed in the window: letters, AltGr symbols and dead keys.

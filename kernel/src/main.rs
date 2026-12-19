@@ -178,6 +178,11 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
         (Some(bad), None) => kprintln!("keymap={}: not a layout (us or no); ignored", bad),
         _ => {}
     }
+    match (info.arg("screen"), demos::screen_arg(info.arg("screen"))) {
+        (_, Some(s)) => demos::SCREEN.store(s, core::sync::atomic::Ordering::Relaxed),
+        (Some(bad), None) => kprintln!("screen={}: not a size like 1280x1024; ignored", bad),
+        _ => {}
+    }
     match demos::key_arg(info.arg("linkkey")) {
         Some(k) => {
             demos::LINK_KEY.call_once(|| k);

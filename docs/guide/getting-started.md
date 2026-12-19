@@ -63,9 +63,11 @@ stays in the terminal). A terminal window on the screen runs a second
 shell, with the `user` profile of a remote session; click in it to type.
 Type `run clock &` there for an analog clock in a window of its own
 (QEMU's real-time clock starts at the host's local time), or `run
-monitor &` for the system monitor. `STAGE_DISPLAY` picks QEMU's display instead of
-its default, for example `STAGE_DISPLAY=vnc=:0` in a container, then
-connect a VNC viewer to port 5900. On a Norwegian keyboard, add
+monitor &` for the system monitor. The screen is 1280×1024; for another
+size, add `--args "screen=1024x768"`. The window is GTK's without
+zoom-to-fit where QEMU has GTK. `STAGE_DISPLAY` picks another display,
+for example `STAGE_DISPLAY=vnc=:0` in a container, then connect a VNC
+viewer to port 5900. On a Norwegian keyboard, add
 `--keymap no` (or set `STAGE_KEYMAP=no`) for æøå, AltGr and dead keys
 in the windows. See
 [subsystems/gui.md](../subsystems/gui.md).
@@ -87,6 +89,7 @@ arguments:
 | `trace=on` | record the event trace from boot ([tracing.md](tracing.md)) |
 | `telnet=off` | start no telnet server |
 | `gui=on` | add the GPU and input devices and a window (`cargo xtask run`'s `--gui` sets it) |
+| `screen=1280x1024` | the screen size the GPU driver sets, over the size QEMU's window reports (`cargo xtask run --gui` sets 1280x1024 unless you name one; at most 2,048 pages of framebuffer) |
 | `keymap=no` | the keyboard layout for windows: `us` (the default) or `no`, Norwegian (`cargo xtask run`'s `--keymap` sets it) |
 
 ## Where to go next
