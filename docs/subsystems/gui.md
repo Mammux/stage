@@ -178,6 +178,17 @@ terminal's capability as the shell's `console`, `tty` and `report`
 
 `cargo xtask run --gui` opens one terminal at boot.
 
+## The editor (`user/editor`)
+
+The disk program `run editor FILE &` asks for `window` and `data` in its
+manifest. It edits UTF-8 in a bounded buffer and reads and commits files
+through its capability for `data/editor`. A save snapshots the buffer
+before its asynchronous writes, so edits made while saving remain dirty.
+The window uses two surface frames, or draw-list layers for a remote
+display. It redraws in bands, watches for compositor restarts, returns
+input credit, and asks for confirmation before discarding changes. The
+commands are in [the shell guide](../guide/shell.md#the-editor).
+
 ## Graphical programs from the terminal (`user/clock`)
 
 The terminal's shell holds a root capability badged `ROOT_DESKTOP`

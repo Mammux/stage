@@ -33,7 +33,7 @@ runs every demo that needs no typing or network in one boot.
 | `entropy` | the entropy actor on virtio-rng |
 | `gpu` | the virtio-gpu driver shows a test pattern; the host checks it in a screendump |
 | `input` | the keyboard and tablet drivers: the host clicks, types and drags a window through QMP |
-| `term` | a terminal window, loaded from the disk, running a shell on a 480 × 360 screen, too small for 80 × 24 cells; the host types commands through QMP, opens a second terminal with `run term 40 12 &` and a third with `run term &` (which shrinks to fit), and reads the screen. With `keymap=no` the host types on a Norwegian layout and echoes æøå, AltGr symbols and dead-key accents |
+| `term` | a terminal window, loaded from the disk, running a shell on a 480 × 360 screen, too small for 80 × 24 cells; the host types commands through QMP, opens two more terminals, and checks the editor's editing, unsaved warning, save and reopen. With `keymap=no` the host types on a Norwegian layout and echoes æøå, AltGr symbols and dead-key accents |
 | `embed` | an app embeds a plugin from another domain; the plugin dies and a placeholder takes its place |
 | `winrestart` | the compositor faults; its supervisor restarts it and the apps open their windows again |
 | `winrevoke` | the root actor revokes one app's display; its windows close and it can open no more |

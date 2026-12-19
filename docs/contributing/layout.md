@@ -95,6 +95,7 @@ term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
 monitor/      disk program: the system monitor (run monitor & in the terminal)
+editor/       disk program: GUI text editor, confined to data/editor
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor
