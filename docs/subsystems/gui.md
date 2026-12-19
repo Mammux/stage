@@ -17,14 +17,15 @@ message's `devices` word says which are there (`abi::boot`).
 A user-mode virtio-gpu driver for 2D resources only, set up by the root
 actor like the other drivers (`#start`, `#grant`, `#init`).
 
-* **Memory.** Eight DMA pages hold the control queue and the cursor
-  queue, two command slots with their answers, the cursor command and up
-  to 1,024 backing entries. Four more hold the 64 × 64 cursor image. The
-  framebuffer is a buffer capability (`#alloc_buf`), so it is at most
-  1,024 pages: 1024 × 768 at 32 bits needs 768.
+* **Memory.** Twelve DMA pages hold the control queue and the cursor
+  queue (16 descriptors each), two command slots with their answers, the
+  cursor command and up to 2,048 backing entries. Four more hold the
+  64 × 64 cursor image. The framebuffer is a buffer capability
+  (`#alloc_buf`), so it is at most 2,048 pages
+  (`abi::layout::BUF_MAX_PAGES`): 1280 × 1024 at 32 bits needs 1,280.
 * **Set-up.** `#phys` gives the physical address of every page. The
   driver asks the device for the display mode (`GET_DISPLAY_INFO`;
-  1024 × 768 if it reports none), creates resource 1 in `B8G8R8X8`,
+  1280 × 1024 if it reports none), creates resource 1 in `B8G8R8X8`,
   attaches the framebuffer's pages as its backing (physically contiguous
   runs merged into one entry), sets it as scanout 0 and flushes it.
   Resource 2 is the cursor, an arrow drawn by the driver.
@@ -233,7 +234,7 @@ bridge proxy does, or when it runs as `clock lists`. A list window's
 dial goes out a band at a time (`flush`), and is drawn again into a new
 window after a compositor restart.
 
-**The system monitor** (`user/monitor`, `run monitor &`) is a 560 ×
+**The system monitor** (`user/monitor`, `run monitor &`) is an 800 ×
 424 window that shows, once a second, what the harts and domains are
 doing. Besides the set-up every graphical program gets, `gui::setup`
 sends the program called `monitor` (read from this instance's disk, so
@@ -249,7 +250,11 @@ asks for a snapshot, in as many parts as the domains need, and draws:
   `kernel` for the kernel's actors), actors, messages waiting in their
   mailboxes (amber; red once one mailbox holds 32), share of a hart over
   the last second, what is left of a CPU budget (blue, red when
-  suspended; `-` for none) and pages mapped;
+  suspended; `-` for none), pages mapped, and what the root actor
+  granted it (the snapshot's `grants`): `console` and its manifest's
+  grants for a program run from the disk (`console window observe` for
+  the monitor itself, `console data dir` for `notes`, `console net` for
+  `nc`), a dim `-` for the services root started itself;
 * up to eight flows: messages per second from one domain to another, from
   the trace rings. The snapshot turns recording on (`monitor notrace`
   does not).
@@ -416,7 +421,7 @@ and `cos_half_deg` read a table at every half degree.
 
 ## Testing
 
-`cargo xtask test` gives the GUI demos a virtio-gpu (1024 × 768), a
+`cargo xtask test` gives the GUI demos a virtio-gpu (1280 × 1024), a
 virtio keyboard and a virtio tablet, no window, and a QMP socket
 (`target/qmp-<port>.sock`). The host side of each check (`xtask/src/gui.rs`)
 takes screendumps through QMP and compares pixels. A screendump does not

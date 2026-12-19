@@ -25,6 +25,10 @@ crate::messages! {
         Grant("grant") { word ms @ 0, cap domain @ 0 },
         /// Destroy a domain (needs BANK).
         Kill("kill") { cap domain @ 0 },
+        /// Record what the program in `domain` was granted
+        /// (`abi::snapshot::grant` bits), for the system monitor (needs
+        /// BANK, so a program cannot change its own).
+        Granted("granted") { word grants @ 0, cap domain @ 0 },
         /// Stop an actor (needs KILL).
         Stop("stop") { cap actor @ 0 },
         /// Answer with `#down(reason)` when the actor dies.
@@ -115,6 +119,8 @@ mod tests {
         let w = MemoryRequest::Load { va: 0x2000, domain: CapSlot(4), data: b"elf" }.encode();
         assert_eq!((w.message.tag, w.message.data[0], w.payload), (tag!("load"), 0x2000, &b"elf"[..]));
         assert_eq!(MemoryRequest::Sync.encode().message.tag, tag!("sync"));
+        let w = SpawnRequest::Granted { grants: 0x8000_0021, domain: CapSlot(4) }.encode();
+        assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("granted"), 0x8000_0021, CapSlot(4)));
         let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();
         assert_eq!((w.message.tag, w.message.caps[0], w.payload), (tag!("name"), CapSlot(4), &b"clock"[..]));
     }

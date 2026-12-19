@@ -25,6 +25,7 @@ pub mod gfx;
 pub mod gpu;
 pub mod keymap;
 pub mod nameserver;
+pub mod net;
 pub mod names;
 pub mod program;
 pub mod proxy;

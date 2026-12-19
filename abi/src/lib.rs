@@ -419,6 +419,9 @@ pub mod layout {
     /// in every domain it is mapped into.
     pub const BUF_BASE: usize = 0x30_0000_0000;
     pub const BUF_SIZE: usize = 0x8_0000_0000;
+    /// The largest buffer capability, in pages (8 MiB: a 1280 × 1024
+    /// framebuffer of 32-bit pixels needs 1,280).
+    pub const BUF_MAX_PAGES: usize = 2048;
 }
 
 /// The initial archive of programs: a header, `count` entries, then the

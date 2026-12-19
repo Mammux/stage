@@ -1360,6 +1360,75 @@ fn net_input() -> Vec<u8> {
     b"ping\rping 10.0.2.2\rnetstat\rexit\r".to_vec()
 }
 
+/// After `nc_check`: the stack's routes are all free again.
+fn nc_input() -> Vec<u8> {
+    b"netstat\rexit\r".to_vec()
+}
+
+/// `run nc check`, then `run nc` to a listener on the host (10.0.2.2 is
+/// the host on QEMU's user network): it must send its line, print the
+/// answer and close once the host has.
+fn nc_check(_port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let r = (|| -> std::io::Result<String> {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = l.local_addr()?.port();
+        type_(b"run nc check\r");
+        type_(format!("run nc 10.0.2.2 {port} hello from stage\r").as_bytes());
+        l.set_nonblocking(true)?;
+        let t0 = Instant::now();
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(std::io::Error::other(format!("no connection from nc: {e}"))),
+            }
+        };
+        s.set_nonblocking(false)?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let mut r = BufReader::new(s.try_clone()?);
+        let mut line = String::new();
+        r.read_line(&mut line)?;
+        let mut w = s.try_clone()?;
+        w.write_all(b"hello from the host\nbye\n")?;
+        w.shutdown(std::net::Shutdown::Write)?;
+        let mut rest = Vec::new();
+        r.read_to_end(&mut rest).map_err(|e| std::io::Error::other(format!("waiting for nc to close: {e}")))?;
+        let mut report = format!("\nhost: nc sent {:?}\nhost: nc closed its side ({} more byte(s))\n", line.trim_end(), rest.len());
+        // `nc crash`: it dies with the connection open; the stack must
+        // reset the connection when the host's next bytes find it gone.
+        type_(format!("run nc crash 10.0.2.2 {port}\r").as_bytes());
+        let t0 = Instant::now();
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && t0.elapsed() < Duration::from_secs(60) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(std::io::Error::other(format!("no connection from nc crash: {e}"))),
+            }
+        };
+        s.set_nonblocking(false)?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let mut r = BufReader::new(s.try_clone()?);
+        let mut line = String::new();
+        r.read_line(&mut line)?;
+        // Let it crash before the answer arrives.
+        std::thread::sleep(Duration::from_secs(1));
+        let mut w = s.try_clone()?;
+        w.write_all(b"are you there?\n")?;
+        let mut rest = Vec::new();
+        match r.read_to_end(&mut rest) {
+            // QEMU's user network turns the guest's RST into a close.
+            Ok(0) => report.push_str("host: nc's connection ended after it crashed\n"),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => report.push_str("host: nc's connection ended after it crashed\n"),
+            other => report.push_str(&format!("host: after nc crashed, the connection gave {other:?}\n")),
+        }
+        // Give the shell a moment to print nc's last lines before netstat.
+        std::thread::sleep(Duration::from_secs(1));
+        Ok(report)
+    })();
+    r.unwrap_or_else(|e| format!("\nhost: nc failed: {e}\n"))
+}
+
 const TESTS: &[Test] = &[
     Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "", check: None, net: None },
     Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "", check: None, net: None },
@@ -1474,6 +1543,18 @@ const TESTS: &[Test] = &[
         check: Some(check_mem),
         net: Some(("mem\r", "mem:", load_events)),
     },
+    // Capability manifests, `service("net")`: `nc` connects out to the
+    // host through the stack capability root granted it, which refuses
+    // anything but #connect and #ping.
+    Test {
+        args: "demo=net nc",
+        secs: 90,
+        input: nc_input,
+        expect: "root: run nc: grants console service net|nc: the stack refused #listen: true, #lossy: true|nc: ping 10.0.2.2: |nc: connected to 10.0.2.2:|hello from the host|nc: 24 byte(s) received, the peer closed|run: nc exited with code 0|host: nc sent \"hello from stage\"|host: nc closed its side|nc: crashing with the connection open|host: nc's connection ended after it crashed|2 connection(s) routed to a holder of their own, 0 route(s) in use, 1 reset because their holder died",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", nc_check)),
+    },
     // SSH design, step 1: two session shells with the user profile beside
     // the console shell, ended by exit and by killing their domains.
     Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
@@ -1534,7 +1615,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=term keymap=no", secs: 120, input: enter, expect: "term: all|console shell still answers|the Norwegian text typed came back", ready: "stage> ", check: None, net: Some(("", "term: ready", gui::term_no_check)) },
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     // The system monitor (see gui::monitor_check).
-    Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
+    Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: granted to monitor: console window observe|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

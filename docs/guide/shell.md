@@ -91,10 +91,11 @@ Each instance runs one program at a time for each linked instance.
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `pprimes N [WORKERS] [quiet] [crash\|hang]` | the same primes found by WORKERS worker actors (1 to 8, one per hart by default) that run on several harts at once; `quiet` prints only the Nth prime and the time it took; `crash` and `hang` make one worker fault or never answer, to show it restarted with nothing lost |
 | `notes [add TEXT \| www]` | keeps notes in a directory of its own, `data/notes` (its manifest asks for `data` and a read-only `www`): `notes` prints them, `notes add TEXT` adds one, `notes www` lists `www` and shows that writing there is refused |
+| `nc HOST PORT [TEXT]` | a small netcat (its manifest asks for `service("net")`): pings HOST, connects to HOST:PORT, sends TEXT and a newline, prints what comes back until the peer closes. `nc check` shows that the stack refuses `#listen` and `#lossy` through its capability; `nc crash HOST PORT` dies with the connection open, which the stack then resets. The host is 10.0.2.2 |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
 | `burn [SECONDS]` | uses the CPU, a dot every 5 ms round, for SECONDS or until stopped (for budgets) |
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
-| `monitor` | the system monitor: harts, the busiest domains (actors, mailboxes, CPU, budgets, pages) and the messages between them, once a second; run it from the terminal window with `run monitor &` (`beta:run monitor &` watches a linked instance), close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
+| `monitor` | the system monitor: harts, the busiest domains (actors, mailboxes, CPU, budgets, pages, what each program was granted) and the messages between them, once a second; run it from the terminal window with `run monitor &` (`beta:run monitor &` watches a linked instance), close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `editor FILE` | edit a UTF-8 file in `data/editor`; run `run editor FILE &` from a terminal window |
 | `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. The close box types `exit`, and once the shell has exited it closes the window |
 

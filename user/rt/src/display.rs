@@ -45,7 +45,7 @@ impl Surface {
     pub async fn new(memory: CapSlot, domain: CapSlot, width: u32, height: u32, frames: u32) -> Result<(Surface, CapSlot), Error> {
         let stride = width * 4;
         let pages = (stride as u64 * height as u64 * frames as u64).div_ceil(4096);
-        if width == 0 || height == 0 || frames == 0 || pages > 1024 {
+        if width == 0 || height == 0 || frames == 0 || pages > abi::layout::BUF_MAX_PAGES as u64 {
             return Err(Error::BadAddr);
         }
         let m = Memory(memory);

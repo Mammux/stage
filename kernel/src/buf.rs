@@ -27,8 +27,8 @@ use crate::domain::Domain;
 use crate::mem::paging::{PTE_R, PTE_W};
 use crate::mem::{frame, phys_to_virt, PAGE_SIZE};
 
-/// Largest buffer, in pages (4 MiB).
-pub const MAX_PAGES: usize = 1024;
+/// Largest buffer, in pages (8 MiB).
+pub const MAX_PAGES: usize = abi::layout::BUF_MAX_PAGES;
 
 pub struct Buffer {
     pub va: usize,

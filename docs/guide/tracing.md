@@ -22,7 +22,8 @@ start. Each hart keeps its last 4,096 events.
 
 In the terminal window (`cargo xtask run --gui`), `run monitor &` opens
 the system monitor: each hart's load, the busiest domains with their
-mailboxes, CPU and budgets, and the messages per second between domains,
+mailboxes, CPU, budgets and what each program was granted by its
+manifest, and the messages per second between domains,
 counted from the same rings once a second. It turns recording on if it
 is off. Its capability to the trace service only reads: it cannot stop,
 dump or clear the trace.

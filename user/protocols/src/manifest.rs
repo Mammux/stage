@@ -13,6 +13,14 @@
 //! | `observe`     | `Setup::Observe`: the trace service's `#snapshot` (the monitor) |
 //! | `data`        | `Setup::Data`: its own read-write directory, `data/NAME` |
 //! | `dir PATH`    | `Setup::Dir`: a read-only view of directory `PATH`      |
+//! | `service NAME`| `Setup::Service`: a client capability for a system service |
+//!
+//! The services root knows (a name it does not know is refused like an
+//! unknown line):
+//!
+//! | name  | the program gets                                                |
+//! |-------|-----------------------------------------------------------------|
+//! | `net` | the TCP/IP stack, for `#connect` and `#ping` only (`rt::net`)   |
 //!
 //! Every program gets its console and `#start`. One with no manifest gets
 //! nothing else. Version 1: lines this version does not know are refused
@@ -25,6 +33,13 @@ pub const SECTION: &str = ".stage.manifest";
 /// Most `dir` lines in one manifest.
 pub const MAX_DIRS: usize = 2;
 
+/// Most `service` lines in one manifest, and the longest service name.
+pub const MAX_SERVICES: usize = 2;
+pub const SERVICE_NAME_MAX: usize = 16;
+
+/// The services the root actor grants (see the table above).
+pub const SERVICES: &[&str] = &["net"];
+
 /// One need.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Need<'a> {
@@ -35,6 +50,7 @@ pub enum Need<'a> {
     Observe,
     Data,
     Dir(&'a str),
+    Service(&'a str),
 }
 
 impl<'a> Need<'a> {
@@ -47,9 +63,20 @@ impl<'a> Need<'a> {
             "shells" => Need::Shells,
             "observe" => Need::Observe,
             "data" => Need::Data,
-            l => Need::Dir(l.strip_prefix("dir ").map(str::trim).filter(|p| !p.is_empty())?),
+            l => match l.split_once(' ') {
+                Some(("dir", p)) => Need::Dir(Some(p.trim()).filter(|p| !p.is_empty())?),
+                Some(("service", n)) => Need::Service(Some(n.trim()).filter(|n| valid_service(n))?),
+                _ => return None,
+            },
         })
     }
+}
+
+/// A service name: 1 to [`SERVICE_NAME_MAX`] lower-case letters, digits
+/// or `-`. Whether the root actor knows it is a separate question
+/// ([`SERVICES`]).
+pub fn valid_service(n: &str) -> bool {
+    !n.is_empty() && n.len() <= SERVICE_NAME_MAX && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Why a manifest was refused.
@@ -60,6 +87,8 @@ pub enum Error {
     Unknown,
     /// More than [`MAX_DIRS`] `dir` lines.
     TooManyDirs,
+    /// More than [`MAX_SERVICES`] `service` lines.
+    TooManyServices,
 }
 
 /// A parsed manifest.
@@ -72,17 +101,18 @@ pub struct Manifest<'a> {
     pub observe: bool,
     pub data: bool,
     pub dirs: [Option<&'a str>; MAX_DIRS],
+    pub services: [Option<&'a str>; MAX_SERVICES],
 }
 
 impl<'a> Manifest<'a> {
     /// No manifest: the console only.
-    pub const NONE: Manifest<'static> = Manifest { workers: false, timer: false, window: false, shells: false, observe: false, data: false, dirs: [None; MAX_DIRS] };
+    pub const NONE: Manifest<'static> = Manifest { workers: false, timer: false, window: false, shells: false, observe: false, data: false, dirs: [None; MAX_DIRS], services: [None; MAX_SERVICES] };
 
     /// Parse the text of a manifest section.
     pub fn parse(text: &'a [u8]) -> Result<Manifest<'a>, Error> {
         let text = core::str::from_utf8(text).map_err(|_| Error::NotUtf8)?;
         let mut m = Manifest::NONE;
-        let mut dirs = 0;
+        let (mut dirs, mut services) = (0, 0);
         for line in text.split('\n').map(str::trim).filter(|l| !l.is_empty()) {
             match Need::parse(line).ok_or(Error::Unknown)? {
                 Need::Workers => m.workers = true,
@@ -94,6 +124,13 @@ impl<'a> Manifest<'a> {
                 Need::Dir(p) => {
                     *m.dirs.get_mut(dirs).ok_or(Error::TooManyDirs)? = Some(p);
                     dirs += 1;
+                }
+                Need::Service(n) => {
+                    // Listing one twice grants it once.
+                    if !m.services.contains(&Some(n)) {
+                        *m.services.get_mut(services).ok_or(Error::TooManyServices)? = Some(n);
+                        services += 1;
+                    }
                 }
             }
         }
@@ -110,7 +147,8 @@ impl<'a> Manifest<'a> {
     }
 
     /// The needs, in the order of the table above, for messages: calls
-    /// `f` with each one's name (`dir` with its path).
+    /// `f` with each one's name (`dir` with its path, `service` with its
+    /// name).
     pub fn each(&self, mut f: impl FnMut(&str, Option<&str>)) {
         for (on, name) in [(self.workers, "workers"), (self.timer, "timer"), (self.window, "window"), (self.shells, "shells"), (self.observe, "observe"), (self.data, "data")] {
             if on {
@@ -119,6 +157,9 @@ impl<'a> Manifest<'a> {
         }
         for p in self.dirs.iter().flatten() {
             f("dir", Some(p));
+        }
+        for n in self.services.iter().flatten() {
+            f("service", Some(n));
         }
     }
 }
@@ -198,14 +239,16 @@ mod tests {
 
     #[test]
     fn finds_the_section_and_parses_it() {
-        let e = elf(b"workers\ntimer\ndata\ndir www\n");
+        let e = elf(b"workers\ntimer\ndata\ndir www\nservice net\n");
         let m = Manifest::of_elf(&e).unwrap();
         assert!(m.workers && m.timer && m.data && !m.window && !m.observe);
         assert_eq!(m.dirs, [Some("www"), None]);
         let mut seen = Vec::new();
         m.each(|n, p| seen.push((std::string::String::from(n), p.map(std::string::String::from))));
-        assert_eq!(seen.len(), 4);
+        assert_eq!(m.services, [Some("net"), None]);
+        assert_eq!(seen.len(), 5);
         assert_eq!(seen[3], ("dir".into(), Some("www".into())));
+        assert_eq!(seen[4], ("service".into(), Some("net".into())));
     }
 
     #[test]
@@ -219,6 +262,12 @@ mod tests {
         assert_eq!(Manifest::parse(b"workers\nnet\n"), Err(Error::Unknown));
         assert_eq!(Manifest::parse(b"dir \n"), Err(Error::Unknown));
         assert_eq!(Manifest::parse(b"dir a\ndir b\ndir c\n"), Err(Error::TooManyDirs));
+        assert_eq!(Manifest::parse(b"service \n"), Err(Error::Unknown));
+        assert_eq!(Manifest::parse(b"service Net\n"), Err(Error::Unknown));
+        assert_eq!(Manifest::parse(b"service a-name-that-is-too-long\n"), Err(Error::Unknown));
+        assert_eq!(Manifest::parse(b"service a\nservice b\nservice c\n"), Err(Error::TooManyServices));
+        assert_eq!(Manifest::parse(b"service net\nservice net\n").map(|m| m.services), Ok([Some("net"), None]));
+        assert_eq!(Manifest::parse(b"dirs x\n"), Err(Error::Unknown));
         assert_eq!(Manifest::parse(&[0xff]), Err(Error::NotUtf8));
         assert_eq!(Manifest::parse(b""), Ok(Manifest::NONE));
     }

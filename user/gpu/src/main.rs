@@ -60,7 +60,7 @@ const DESC_F_WRITE: u16 = 2;
 
 /// The virtio device ID of a GPU.
 const ID_GPU: u32 = 16;
-const QSIZE: usize = 8;
+const QSIZE: usize = 16;
 
 // virtio-gpu commands and answers.
 const CMD_GET_DISPLAY_INFO: u32 = 0x0100;
@@ -82,18 +82,20 @@ const CURSOR: u32 = 2;
 const CURSOR_SIZE: u32 = 64;
 
 /// The mode when the device reports none.
-const DEFAULT_MODE: (u32, u32) = (1024, 768);
+const DEFAULT_MODE: (u32, u32) = (1280, 1024);
 /// Most pages a buffer capability can hold.
-const MAX_FB_PAGES: u64 = 1024;
+const MAX_FB_PAGES: u64 = rt::abi::layout::BUF_MAX_PAGES as u64;
 
-/// Eight pages of DMA memory: the control queue (page 0) and the cursor
+/// Twelve pages of DMA memory: the control queue (page 0) and the cursor
 /// queue (page 1), each with its descriptors at 0, available ring at
 /// 0x100 and used ring at 0x200; two control commands and their answers
 /// (page 2: request at 0 and 0x800, answer at 0x400 and 0xc00); the cursor
-/// command (page 3); and the framebuffer's backing entries (pages 4 to 7,
-/// 256 to a page).
+/// command (page 3); and the framebuffer's backing entries (pages 4 to
+/// 11, 256 to a page: one per framebuffer page at worst).
+/// Queues hold 16 descriptors (256 bytes, up to the available ring), as
+/// many as an attach of eight entry pages takes with room to spare.
 const DMA_VA: u64 = 0x2000_0000;
-const DMA_PAGES: usize = 8;
+const DMA_PAGES: usize = 12;
 const AVAIL: usize = 0x100;
 const USED: usize = 0x200;
 const CTRL_Q: usize = 0;
@@ -101,7 +103,7 @@ const CURSOR_Q: usize = 1;
 const CMDS: usize = 2;
 const CURSOR_CMD: usize = 3;
 const ENTRIES: usize = 4;
-const ENTRY_PAGES: usize = 4;
+const ENTRY_PAGES: usize = 8;
 /// The cursor image, 64 × 64 × 4 bytes.
 const CURSOR_VA: u64 = 0x2100_0000;
 const CURSOR_PAGES: usize = 4;
@@ -517,7 +519,7 @@ async fn init() -> Result<(), &'static str> {
     let (fb, va) = mem.alloc_buf(g.domain, pages).await.map_err(|_| "alloc framebuffer")?;
     (g.fb, g.fb_va) = (fb, va);
     // The backing pages in order, merged where they are contiguous. The
-    // entries go in four pages: up to 1,024 of them.
+    // entries go in eight pages: up to 2,048 of them.
     let pas = unsafe { &mut *core::ptr::addr_of_mut!(PAS) };
     for p in 0..pages as usize {
         pas[p] = mem.phys(g.domain, va + p as u64 * 4096, g.dma).await.map_err(|_| "#phys of the framebuffer")?;
