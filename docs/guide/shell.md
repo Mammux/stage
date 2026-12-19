@@ -11,6 +11,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | Command | What it does | Needs |
 |---|---|---|
 | `help` | lists the commands | |
+| `lisp` | enter the Lisp REPL; use `,quit` to return to the shell | |
 | `echo <text>` | prints the text | |
 | `time` | the time since boot | |
 | `mem` | kernel heap, frames, buffers, actors and domains in use | memory |
@@ -42,6 +43,27 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `link connect [IP:]PORT` | links to the instance there (default IP 10.0.2.2, the host) and says with whom | console or admin |
 | `link tamper NAME` | test hook: the next frame to NAME goes out with a bit flipped, so NAME ends the link | console or admin |
 | `exit` | ends the shell (and a remote session) | |
+
+## The Lisp REPL
+
+Type `lisp` at the shell prompt, then enter one expression per line.
+The evaluator supports integer arithmetic (`+`, `-`, `*`, `/`), numeric
+comparisons, `if`, `define`, quoted lists, `list`, `cons`, `car`, `cdr`,
+`null?` and `not`. `t` is true and `nil` is false or the empty list.
+Bindings persist until the shell exits.
+
+```lisp
+(define x 40)
+(+ x 2)
+'(hello stage)
+(if (> x 10) 'large 'small)
+```
+
+The REPL prints one result or a concise error for each input. Enter
+`,help` for a summary of forms and `,quit` to return to the shell. This
+is a deliberately small, bounded interpreter: integers are signed 64-bit,
+symbols are at most 16 ASCII bytes, and each expression has at most 32
+nested forms.
 
 With links to other instances (see
 [networking.md](networking.md#linking-instances)), a file name

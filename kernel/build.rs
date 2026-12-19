@@ -26,7 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build_keys.rs");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock", "monitor", "editor"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock", "monitor", "editor", "lisp"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../sockring/src").display());

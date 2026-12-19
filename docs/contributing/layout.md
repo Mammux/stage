@@ -80,6 +80,7 @@ root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (ru
               wall.rs (the real-time clock, read once at boot)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
+lisp/         no_std Lisp expression evaluator used by the shell REPL
 blk/          virtio-blk driver
 fs/           the copy-on-write file system
 net/          virtio-net driver and flow steering

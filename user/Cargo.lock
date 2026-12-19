@@ -606,6 +606,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-lisp"
+version = "0.1.0"
+
+[[package]]
 name = "stage-monitor"
 version = "0.1.0"
 dependencies = [
@@ -689,6 +693,7 @@ dependencies = [
 name = "stage-shell"
 version = "0.1.0"
 dependencies = [
+ "stage-lisp",
  "stage-rt",
 ]
 
