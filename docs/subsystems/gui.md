@@ -17,14 +17,15 @@ message's `devices` word says which are there (`abi::boot`).
 A user-mode virtio-gpu driver for 2D resources only, set up by the root
 actor like the other drivers (`#start`, `#grant`, `#init`).
 
-* **Memory.** Eight DMA pages hold the control queue and the cursor
-  queue, two command slots with their answers, the cursor command and up
-  to 1,024 backing entries. Four more hold the 64 × 64 cursor image. The
-  framebuffer is a buffer capability (`#alloc_buf`), so it is at most
-  1,024 pages: 1024 × 768 at 32 bits needs 768.
+* **Memory.** Twelve DMA pages hold the control queue and the cursor
+  queue (16 descriptors each), two command slots with their answers, the
+  cursor command and up to 2,048 backing entries. Four more hold the
+  64 × 64 cursor image. The framebuffer is a buffer capability
+  (`#alloc_buf`), so it is at most 2,048 pages
+  (`abi::layout::BUF_MAX_PAGES`): 1280 × 1024 at 32 bits needs 1,280.
 * **Set-up.** `#phys` gives the physical address of every page. The
   driver asks the device for the display mode (`GET_DISPLAY_INFO`;
-  1024 × 768 if it reports none), creates resource 1 in `B8G8R8X8`,
+  1280 × 1024 if it reports none), creates resource 1 in `B8G8R8X8`,
   attaches the framebuffer's pages as its backing (physically contiguous
   runs merged into one entry), sets it as scanout 0 and flushes it.
   Resource 2 is the cursor, an arrow drawn by the driver.
@@ -420,7 +421,7 @@ and `cos_half_deg` read a table at every half degree.
 
 ## Testing
 
-`cargo xtask test` gives the GUI demos a virtio-gpu (1024 × 768), a
+`cargo xtask test` gives the GUI demos a virtio-gpu (1280 × 1024), a
 virtio keyboard and a virtio tablet, no window, and a QMP socket
 (`target/qmp-<port>.sock`). The host side of each check (`xtask/src/gui.rs`)
 takes screendumps through QMP and compares pixels. A screendump does not

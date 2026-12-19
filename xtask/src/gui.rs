@@ -3,7 +3,7 @@
 //! checks of the GUI demos.
 //!
 //! A boot whose arguments name a GUI demo (`demo=gpu`, ...) gets a
-//! virtio-gpu (1024×768; 480×360 for `demo=term`, too small for an
+//! virtio-gpu (1280×1024; 480×360 for `demo=term`, too small for an
 //! 80 × 24 terminal), a virtio keyboard and a virtio tablet, no
 //! window, and a QMP socket at `target/qmp-<port>.sock`, through which
 //! its check takes screendumps and types and clicks. `gui=on` in the boot
@@ -17,8 +17,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The mode QEMU's GPU offers the guest.
-pub const WIDTH: usize = 1024;
-pub const HEIGHT: usize = 768;
+pub const WIDTH: usize = 1280;
+pub const HEIGHT: usize = 1024;
 
 /// The mode for a boot with `args`: `demo=term` gets a screen too small
 /// for an 80 × 24 terminal (`TERM_SCREEN`).
@@ -162,7 +162,8 @@ impl Qmp {
     /// from 0 to 0x7fff over the screen, as big as the last screendump).
     pub fn pointer(&mut self, x: usize, y: usize) -> Result<(), String> {
         let (w, h) = self.size;
-        let (vx, vy) = (x * 32768 / w, (y * 32768 + h - 1) / h);
+        // Rounded up, so that the guest's rounding down lands on the pixel.
+        let (vx, vy) = ((x * 32768 + w - 1) / w, (y * 32768 + h - 1) / h);
         self.execute(&format!(r#"{{"execute":"input-send-event","arguments":{{"events":[{{"type":"abs","data":{{"axis":"x","value":{vx}}}}},{{"type":"abs","data":{{"axis":"y","value":{vy}}}}}]}}}}"#)).map(drop)
     }
 
