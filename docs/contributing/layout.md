@@ -57,6 +57,8 @@ www/          files the web server serves (copied onto the disk)
 ## User workspace (`user/`)
 
 ```
+ui/           the GUI toolkit (stage-ui): tree.rs (widgets, layout, input), paint.rs
+              (drawing through rt::gfx::Draw, theme), host.rs (App, the window, app!)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply, within), actor.rs (actor!), team.rs
               (supervised actors in a program's domain), names.rs, caretaker.rs, supervisor.rs,
@@ -96,6 +98,7 @@ term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
 monitor/      disk program: the system monitor (run monitor & in the terminal)
+gallery/      disk program: every widget of the toolkit (run gallery & in the terminal)
 editor/       disk program: GUI text editor, confined to data/editor
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper

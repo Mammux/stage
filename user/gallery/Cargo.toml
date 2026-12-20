@@ -1,0 +1,15 @@
+[package]
+name = "stage-gallery"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gallery"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rt = { package = "stage-rt", path = "../rt" }
+ui = { package = "stage-ui", path = "../ui" }

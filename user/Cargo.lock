@@ -577,6 +577,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-gallery"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+ "stage-ui",
+]
+
+[[package]]
 name = "stage-gpu"
 version = "0.1.0"
 dependencies = [
@@ -758,6 +766,13 @@ dependencies = [
 
 [[package]]
 name = "stage-term"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-ui"
 version = "0.1.0"
 dependencies = [
  "stage-rt",
