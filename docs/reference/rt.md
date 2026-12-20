@@ -296,6 +296,7 @@ it one at a time and are answered in order.
 ## Drawing and windows (`rt::gfx`, `rt::display`)
 
 How the GUI works is in [subsystems/gui.md](../subsystems/gui.md).
+Widgets on top of these are in the toolkit, [ui.md](ui.md).
 
 | Item | What it does |
 |---|---|

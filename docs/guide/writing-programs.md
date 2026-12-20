@@ -198,7 +198,17 @@ is 10.0.2.2.
 
 ## A graphical program
 
-A program with `window` in its manifest, run from the terminal window's
+The short way is the toolkit, `user/ui`: implement `ui::App` (make
+widgets in `build`, react to `Action`s in `action`) and name the program
+with `ui::app!`, which writes the handler, the statics and the manifest.
+The host opens a window the size of the widget tree, draws only what
+changed, opens the window again after a compositor restart, falls back
+to a list window where the display refuses a surface (so the program
+also shows on another instance), and exits cleanly on the close box.
+[reference/ui.md](../reference/ui.md) has a complete example and the
+widgets; `user/gallery` uses every one.
+
+By hand: a program with `window` in its manifest, run from the terminal window's
 shell, gets what it needs for a window, in three messages before
 `#start`: collect them with
 `rt::program::Gui::take` in the handler, as `user/clock` does.
