@@ -17,6 +17,8 @@
 //! `#ok` (one at a time: another `#flush` while one runs gets
 //! `#error(Full)`, as does another `#mode` while one runs);
 //! `#cursor(x, y, visible)` moves the cursor plane without an answer.
+//! A visible cursor sends its image again at most every 100 ms while it
+//! moves, so a host display that lost it shows it again.
 //!
 //! The control queue is answered through the interrupt: a task submits
 //! its commands and waits for notification bit 0. The device handles the
@@ -80,6 +82,9 @@ const FORMAT_B8G8R8X8: u32 = 2;
 const FB: u32 = 1;
 const CURSOR: u32 = 2;
 const CURSOR_SIZE: u32 = 64;
+/// How often a moving cursor sends its image again: 100 ms of `rt::time`
+/// ticks (10 MHz on QEMU `virt`).
+const CURSOR_RESEND: u64 = 1_000_000;
 
 /// The mode when the device reports none.
 const DEFAULT_MODE: (u32, u32) = (1280, 1024);
@@ -144,6 +149,8 @@ struct Gpu {
     cursor_on: bool,
     /// A cursor move that waits for the last one: (x, y, visible).
     cursor_next: Option<(u32, u32, bool)>,
+    /// When the cursor image was last sent (`rt::time` ticks).
+    cursor_sent: u64,
 }
 
 static mut G: Gpu = Gpu {
@@ -166,6 +173,7 @@ static mut G: Gpu = Gpu {
     sharing: false,
     cursor_on: false,
     cursor_next: None,
+    cursor_sent: 0,
 };
 
 static mut EXEC: Executor<4, 64> = Executor::new();
@@ -326,7 +334,15 @@ impl Gpu {
             self.cursor_next = Some((x, y, visible));
             return;
         }
-        let update = visible != self.cursor_on;
+        // The image goes again with a move now and then: a host display
+        // can drop it (QEMU's GTK window shows no pointer after a grab and
+        // release or a change of console), and the device has no way to
+        // ask for it again.
+        let now = rt::time();
+        let update = visible != self.cursor_on || (visible && now.wrapping_sub(self.cursor_sent) >= CURSOR_RESEND);
+        if update {
+            self.cursor_sent = now;
+        }
         self.cursor_on = visible;
         let c = CURSOR_CMD;
         for off in (0..56).step_by(4) {

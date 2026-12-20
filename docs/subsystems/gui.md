@@ -42,7 +42,10 @@ actor like the other drivers (`#start`, `#grant`, `#init`).
   while one runs, but a `#mode` runs alongside a `#flush` (the root
   actor's tests ask for the mode while the compositor flushes). `#cursor(x, y, visible)`
   goes on the cursor queue with no answer: `UPDATE_CURSOR` when the
-  cursor appears or disappears, `MOVE_CURSOR` otherwise.
+  cursor appears or disappears, and at most every 100 ms while it moves,
+  `MOVE_CURSOR` otherwise. The repeats matter: QEMU's GTK window forgets
+  the image after a grab and release (Ctrl+Alt+G) or a change of console
+  and shows no pointer until the guest sends it again.
 * **Tasks.** `#init`, `#mode` and `#flush` each run as an `rt::exec`
   task; a task waiting for the device waits for notification bit 0.
 
