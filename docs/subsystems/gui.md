@@ -281,6 +281,74 @@ wall clock is then that epoch plus the timer (`rt::calendar::now_ns`).
 `cargo xtask run --gui` starts the RTC at the host's local time
 (`-rtc base=localtime`).
 
+## The toolkit (`user/ui`)
+
+The GUI design gives each app actor one widget tree. `ui::Ui` holds it
+without a heap: nodes in a static array and their text in a static byte
+pool, both sized by the app (`ui::app!`). A node has a kind (column,
+row, label, button, check box, field, slider, progress bar, list, area,
+spacer, separator), links to its parent, first and last child and next
+sibling, the rectangle layout gave it, and a few words of state (a
+check box's tick, a slider's value, a list's selection and first line
+shown, a field's cursor and first character shown). Children are added
+after their parents, so array order is a valid drawing order: parents
+before children, later siblings over earlier ones. The API is in
+[reference/ui.md](../reference/ui.md).
+
+**Layout** is two passes. `measure` works bottom up: text widgets ask
+for their text in 6 × 13 cells plus padding, fields and lists for a
+width in characters, sliders and progress bars for 160 pixels, columns
+and rows for their children plus gaps (6 pixels) and padding (8 around
+the root). `arrange` works top down: a container gives each child what
+it asked for along its direction, shares the spare room by `grow`
+weights, and stretches a child across if it stretches that way (a row
+centres those that do not). The window opens at the size the root asks
+for, within the screen.
+
+**Input.** `pointer` finds the deepest node under the pointer. A press
+gives a focusable widget the keyboard and acts at once on fields
+(cursor), sliders (value) and lists (selection); a release over the
+same button or check box clicks or toggles it; dragging moves a slider;
+areas get every pointer event over them or while pressed in them. `key`
+handles Tab and Shift+Tab (focus in tree order) and gives the rest to
+the focused widget. Fields edit UTF-8 in place in the pool, through
+`rt::keymap::Keys`, so the layout and dead keys work as in the terminal.
+Each input that changes something returns an `Action` for the app.
+
+**Damage and drawing.** A change marks the node's rectangle dirty; up
+to four rectangles are kept apart, and a fifth is merged into the one it
+grows least. `paint` draws every node that meets a rectangle, clipped
+to it through `Draw::view`, in array order; areas are drawn whole (the
+app's `area` gets a view of exactly the area). Drawing goes through
+`rt::gfx::Draw`, so the same code fills a surface's pixels or records a
+list window's commands.
+
+**The host** (`ui::host`) runs three tasks on an `Executor<4, 96>`.
+`run` opens the window: a two-frame surface window, or a two-layer list
+window when the display refuses the surface (a bridge proxy refuses
+buffer capabilities) or the program was run with `lists`. Then it draws
+whenever it is woken (`Executor::notify(REDRAW)` from the handler, after
+an event left damage): into the frame not on screen it draws the new
+damage and the previous present's damage, which that frame lacks, then
+presents the union. One drawing runs at a time; a caller that finds one
+running returns, and the running one looks for damage again after each
+present. A list window's commands go out every 12 nodes, so its 8 KiB
+queue never overflows. `watch` waits on `Window::watch`: when the window
+closes without the app ending (a compositor restart), it opens it again
+(`rt::display::reopen`, or a new list window) and draws the whole tree,
+which a list window needs because its layers died with the compositor.
+`ticker`, started when the app calls `ctx.every(ms)`, calls `App::tick`
+and draws. Events return credit with `#ack(8)` every eight. `finish`
+closes the window, drops every capability (they belong to the domain)
+and answers `#exited`.
+
+**The gallery** (`user/gallery`, `run gallery &`) is a 328 × 327 window
+with one of every widget: a name field and Greet button (Shout and
+Sparkle check boxes change the greeting), a slider with its value and a
+progress bar that follows it, a fruit list and an area painted the
+picked fruit's colour with a dot where it is clicked, a status line that
+counts seconds (ticks), and Quit.
+
 ## Capability features (step 5)
 
 ### Display capabilities behind caretakers; revoking a display
@@ -486,6 +554,25 @@ show the cursor plane.
   has the console shell `run clock`, which has no display. The second
   run is `run clock lists &`, a list window, whose readout and rim the
   host checks too.
+* `demo=ui`: a terminal. The host types `run gallery &` and finds the
+  gallery's widgets by their text anywhere in its window
+  (`xtask::gui::find_text`, the terminal's font at every pixel offset).
+  The name field has the keyboard: it types `stage` and Enter and reads
+  `Hello, stage!`; clicks Shout (`Hello, STAGE!`, the box filled); clicks
+  three quarters along the slider (its value label reads 65 to 85) and
+  presses End (100, and the progress bar green to its end); clicks
+  Cherry in the list (the line marked, the area in Cherry's colour with
+  its name) and the area (a white dot there); Shift+Tab back to the list
+  and Down (Date); waits for the status line to count two more seconds
+  (ticks), and clicks Quit. It runs `run gallery lists &`, greets `lists`
+  there and clicks the close box. A third `run gallery lists &` greets
+  `again`; the root actor then makes the compositor fault, and checks
+  that the supervisor restarts it, that the terminal and the gallery
+  open their windows again, and that the gallery draws its list window
+  anew (its window colour back on the framebuffer). The root actor
+  follows the windows through `#stats` and the terminal's `exited with
+  code 0` lines through `#screen`. Screendumps are kept as
+  `target/gallery.ppm` and `target/gallery-lists.ppm`.
 * `demo=drawlist`: one `winapp` draws a test scene (every command, a
   blit from a second frame, a view, shapes big enough to be drawn in
   bands) into its surface and into a list window beside it (`#scene`).

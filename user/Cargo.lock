@@ -577,6 +577,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-gallery"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+ "stage-ui",
+]
+
+[[package]]
 name = "stage-gpu"
 version = "0.1.0"
 dependencies = [
@@ -604,6 +612,10 @@ version = "0.1.0"
 dependencies = [
  "stage-rt",
 ]
+
+[[package]]
+name = "stage-lisp"
+version = "0.1.0"
 
 [[package]]
 name = "stage-monitor"
@@ -689,6 +701,7 @@ dependencies = [
 name = "stage-shell"
 version = "0.1.0"
 dependencies = [
+ "stage-lisp",
  "stage-rt",
 ]
 
@@ -753,6 +766,13 @@ dependencies = [
 
 [[package]]
 name = "stage-term"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-ui"
 version = "0.1.0"
 dependencies = [
  "stage-rt",

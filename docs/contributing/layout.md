@@ -57,6 +57,8 @@ www/          files the web server serves (copied onto the disk)
 ## User workspace (`user/`)
 
 ```
+ui/           the GUI toolkit (stage-ui): tree.rs (widgets, layout, input), paint.rs
+              (drawing through rt::gfx::Draw, theme), host.rs (App, the window, app!)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               (executor, ask, call, Reply, within), actor.rs (actor!), team.rs
               (supervised actors in a program's domain), names.rs, caretaker.rs, supervisor.rs,
@@ -80,6 +82,7 @@ root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (ru
               wall.rs (the real-time clock, read once at boot)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
+lisp/         no_std Lisp expression evaluator used by the shell REPL
 blk/          virtio-blk driver
 fs/           the copy-on-write file system
 net/          virtio-net driver and flow steering
@@ -95,6 +98,7 @@ term/         disk program: a terminal window running a shell (started at boot)
 plugin/       a plugin an app embeds in its window (GUI step 5)
 clock/        disk program: an analog clock in a window (run clock & in the terminal)
 monitor/      disk program: the system monitor (run monitor & in the terminal)
+gallery/      disk program: every widget of the toolkit (run gallery & in the terminal)
 editor/       disk program: GUI text editor, confined to data/editor
 entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
