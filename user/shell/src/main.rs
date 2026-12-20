@@ -90,6 +90,8 @@ struct Shell {
     busy: bool,
     after: After,
     replaying: bool,
+    lisp: bool,
+    interpreter: lisp::Interpreter,
     ahead: [u8; AHEAD],
     ahead_head: usize,
     ahead_tail: usize,
@@ -115,6 +117,8 @@ static mut SH: Shell = Shell {
     busy: false,
     after: After::Nothing,
     replaying: false,
+    lisp: false,
+    interpreter: lisp::Interpreter::new(),
     ahead: [0; AHEAD],
     ahead_head: 0,
     ahead_tail: 0,
@@ -208,7 +212,7 @@ fn start(f: impl core::future::Future<Output = ()>, after: After) {
 /// waited for it runs once the console has written everything so far, so
 /// the output of one command never mixes with what the next one causes.
 fn prompt() {
-    write(b"stage> ");
+    write(if sh().lisp { b"lisp> " } else { b"stage> " });
     let s = sh();
     if s.ahead_head != s.ahead_tail {
         start(flush(), After::Replay);
@@ -941,7 +945,7 @@ fn run(cmd: &str) {
     }
     match word {
         "help" => {
-            say!("commands: help, echo <text>, time, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
             say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
@@ -1092,6 +1096,11 @@ fn run(cmd: &str) {
             return start(spin(), After::Prompt);
         }
         "echo" => say!("{}", rest),
+        "lisp" if rest.trim().is_empty() => {
+            sh().lisp = true;
+            say!("Stage Lisp: integers, quote, lists, arithmetic, if, define; ,help for details, ,quit to leave");
+        }
+        "lisp" => say!("usage: lisp"),
         "time" => return start(time(), After::Prompt),
         "crash" if rest.trim().is_empty() => {
             say!("crash: spawning a helper in this domain and asking it to fault");
@@ -1114,6 +1123,10 @@ fn run(cmd: &str) {
 }
 
 fn input(b: u8) {
+    if sh().lisp {
+        lisp_input(b);
+        return;
+    }
     let s = sh();
     match b {
         b'\r' | b'\n' => {
@@ -1142,6 +1155,62 @@ fn input(b: u8) {
         // Printable ASCII and UTF-8 bytes (the terminal window sends
         // characters beyond ASCII so).
         b if (b >= 0x20 && b != 0x7f) && s.len < s.line.len() => {
+            s.line[s.len] = b;
+            s.len += 1;
+            write(&[b]);
+        }
+        _ => {}
+    }
+}
+
+fn lisp_input(b: u8) {
+    match b {
+        b'\r' | b'\n' => {
+            write(b"\r\n");
+            let s = sh();
+            let n = s.len;
+            s.len = 0;
+            let mut line = [0u8; 128];
+            line[..n].copy_from_slice(&s.line[..n]);
+            let line = core::str::from_utf8(&line[..n]).unwrap_or("");
+            match line.trim() {
+                ",quit" => {
+                    sh().lisp = false;
+                    say!("Leaving Lisp.");
+                    prompt();
+                }
+                ",help" => {
+                    say!("forms: (+ 1 2), (- 7 3), (* 2 4), (/ 8 2), (if test yes no), (define name value)");
+                    say!("lists: '(a b), (list 1 2), (cons a b), (car list), (cdr list), (null? value), (not value)");
+                    say!("comparisons: (= a b), (< a b), (> a b), (<= a b), (>= a b); true is t and false is nil");
+                    prompt();
+                }
+                "" => prompt(),
+                expression => {
+                    let mut out = [0; 256];
+                    match sh().interpreter.eval(expression, &mut out) {
+                        Ok(n) => {
+                            write(&out[..n]);
+                            write(b"\r\n");
+                        }
+                        Err(e) => say!("error: {}", e.message()),
+                    }
+                    prompt();
+                }
+            }
+        }
+        0x7f | 0x08 => {
+            let s = sh();
+            if s.len > 0 {
+                s.len -= 1;
+                while s.len > 0 && s.line[s.len] & 0xc0 == 0x80 {
+                    s.len -= 1;
+                }
+                write(b"\x08 \x08");
+            }
+        }
+        b if b >= 0x20 && b != 0x7f && sh().len < sh().line.len() => {
+            let s = sh();
             s.line[s.len] = b;
             s.len += 1;
             write(&[b]);
