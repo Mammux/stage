@@ -1622,6 +1622,8 @@ const TESTS: &[Test] = &[
     Test { args: "demo=clock", secs: 120, input: enter, expect: "clock: all|clock: window at|clock: closed|clock: no display here|clock: a list window", ready: "stage> ", check: None, net: Some(("", "clock: ready", gui::clock_check)) },
     // The system monitor (see gui::monitor_check).
     Test { args: "demo=monitor", secs: 150, input: enter, expect: "monitor: all|monitor: window at|monitor: the trace service refused #stop|monitor: busiest domain|monitor: granted to monitor: console window observe|monitor: closed|monitor: no display here|(a list window)", ready: "stage> ", check: None, net: Some(("", "monitor: ready", gui::monitor_check)) },
+    // The GUI toolkit's widget gallery (see gui::ui_check).
+    Test { args: "demo=ui", secs: 150, input: enter, expect: "ui: all|gallery: window at|gallery: window reopened at|gallery: hello, again|gallery: hello, stage|gallery: shout on|gallery: level 100|gallery: picked Cherry|gallery: dot at|gallery: picked Date|gallery: quit|gallery: hello, lists|(a list window)|gallery: closed|gallery: no display here", ready: "stage> ", check: None, net: Some(("", "ui: ready", gui::ui_check)) },
     Test { args: "demo=echo", secs: 60, input: echo_input, expect: "hello stage", ready: "end with q", check: None, net: None },
 ];
 

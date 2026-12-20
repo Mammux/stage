@@ -456,6 +456,8 @@ pub async fn test() {
         clock_test().await
     } else if t & boot::MONITOR_TEST != 0 {
         monitor_test().await
+    } else if t & boot::UI_TEST != 0 {
+        ui_test().await
     } else if t & boot::DRAWLIST_TEST != 0 {
         drawlist_test().await
     } else if t & boot::RWINDOW_TEST != 0 {
@@ -1083,6 +1085,95 @@ async fn clock_test() -> Result<(), &'static str> {
     crate::sessions::sleep_ms(2000).await;
     // The console shell has no display: the clock says so and exits 1.
     let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run clock\rexit\r");
+    Ok(())
+}
+
+/// `demo=ui` (the GUI toolkit): a terminal; the host types `run gallery
+/// &` into it, works every widget of the gallery and quits it, then runs
+/// `run gallery lists &` and closes that with its close box. The root
+/// actor follows the windows through the compositor's `#stats` and the
+/// terminal's `#screen`, then has the console shell (no display) try
+/// `run gallery`.
+async fn ui_test() -> Result<(), &'static str> {
+    if unsafe { COMP } == NO_CAP {
+        return Err("no compositor (is there a virtio-gpu device?)");
+    }
+    let t = start_terminal().await?;
+    println!("ui: ready");
+    let windows = || async { call(unsafe { COMP }, &Message::new(tag!("stats"))).await.map(|s| s.data[1]).unwrap_or(0) };
+    let mut c = Checks::new("ui");
+    for round in ["", " again"] {
+        let mut n = 0;
+        for _ in 0..900 {
+            n = windows().await;
+            if n == 2 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
+        }
+        c.check(n == 2, if round.is_empty() { "run gallery & in the terminal opens a second window" } else { "run gallery lists & opens it again, in a list window" });
+        for _ in 0..1200 {
+            n = windows().await;
+            if n == 1 {
+                break;
+            }
+            crate::sessions::sleep_ms(100).await;
+        }
+        c.check(n == 1, if round.is_empty() { "its Quit button closes it (the app exits)" } else { "and its close box closes it again" });
+    }
+    // A static buffer keeps the task small enough for root's executor.
+    static mut TEXT: [u8; 2048] = [0; 2048];
+    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
+    let mut said = false;
+    for _ in 0..50 {
+        let (len, _) = screen_text(t.actor, text).await.ok_or("#screen")?;
+        said = core::str::from_utf8(&text[..len]).unwrap_or("").matches("run: gallery exited with code 0").count() == 2;
+        if said {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(said, "the terminal's shell says the gallery exited with code 0, twice");
+    // A third time, as a list window, whose layers live in the compositor:
+    // the compositor faults under it, and the toolkit opens the window
+    // again and draws it anew from its widget tree.
+    let mut n = 0;
+    for _ in 0..900 {
+        n = windows().await;
+        if n == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(100).await;
+    }
+    c.check(n == 2, "run gallery lists & opens it a third time");
+    // Time for the host to type a name into it.
+    crate::sessions::sleep_ms(5000).await;
+    let _ = rt::send(unsafe { COMP }, NO_CAP, &Message::new(tag!("crash")));
+    let back = until(5000, || guisup().restarts(COMPOSITOR) == 1 && guisup().actor(COMPOSITOR) != NO_CAP).await;
+    c.check(back, "the compositor faults and its supervisor restarts it");
+    for _ in 0..100 {
+        n = windows().await;
+        if n == 2 {
+            break;
+        }
+        crate::sessions::sleep_ms(50).await;
+    }
+    c.check(n == 2, "the terminal and the gallery open their windows again");
+    let (m, fb) = screen().await?;
+    // The toolkit's window colour (`ui::theme::WINDOW`) fills most of the
+    // gallery (about 6,700 samples are the window), but the terminal may
+    // now cover much of it.
+    let drawn = until(5000, || sampled(&fb, rgb(44, 48, 58)) > 300).await;
+    c.check(drawn, "the gallery draws its list window again from its widget tree");
+    let _ = rt::drop_cap(m.framebuffer);
+    if c.failed > 0 {
+        return c.finish();
+    }
+    println!("ui: all {} checks passed", c.ok);
+    // Leave the host time for its last screendump before the boot ends.
+    crate::sessions::sleep_ms(2000).await;
+    // The console shell has no display: the gallery says so and exits 1.
+    let _ = rt::send_buf(b().shell, NO_CAP, &Message::new(tag!("bytes")), b"run gallery\rexit\r");
     Ok(())
 }
 

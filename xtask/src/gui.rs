@@ -38,7 +38,7 @@ pub fn mode(args: &str) -> (usize, usize) {
 }
 
 /// Boot arguments of the demos that need the GUI devices.
-const DEMOS: [&str; 11] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist", "demo=monitor"];
+const DEMOS: [&str; 12] = ["demo=rwindow", "demo=gpu", "demo=windows", "demo=input", "demo=term", "demo=winrevoke", "demo=winrestart", "demo=embed", "demo=clock", "demo=drawlist", "demo=monitor", "demo=ui"];
 
 /// Where `demo=clock`'s real-time clock starts (it runs on from there in
 /// real time), so the host knows what the hands should show.
@@ -1099,4 +1099,175 @@ mod tests {
             assert!(font::glyph(ch).is_some(), "{ch:?}");
         }
     }
+}
+
+/// Where `text` is drawn in `fg` inside `area` (x, y, w, h) of the
+/// screen, at any pixel: the top left of its first cell. Every pixel of
+/// each glyph's cell must be lit exactly where the glyph is.
+pub fn find_text(img: &Image, text: &str, fg: u32, area: (usize, usize, usize, usize)) -> Option<(usize, usize)> {
+    let glyphs: Vec<&[u8; CH]> = text.chars().map(|c| font::glyph(c).unwrap_or(&font::GLYPHS[0])).collect();
+    let (ax, ay, aw, ah) = area;
+    let fits = |g: &[u8; CH], x: usize, y: usize| (0..CH).all(|row| (0..CW).all(|col| (img.at(x + col, y + row) == fg) == (g[row] >> col & 1 != 0)));
+    for y in ay..(ay + ah).min(img.height.saturating_sub(CH)) {
+        for x in ax..(ax + aw).min(img.width.saturating_sub(CW * glyphs.len())) {
+            if glyphs.iter().enumerate().all(|(i, g)| fits(g, x + i * CW, y)) {
+                return Some((x, y));
+            }
+        }
+    }
+    None
+}
+
+/// The toolkit's colours (`user/ui`, `theme`), and the compositor's
+/// close box.
+const UI_TEXT: u32 = 0xdcdcdc;
+const UI_ACCENT: u32 = 0x406eaa;
+const UI_PROGRESS: u32 = 0x54a868;
+const UI_WELL: u32 = 0x1a1c22;
+const CLOSE_BOX: u32 = 0xc8463c;
+/// The gallery's surface: the second window, at 112,104.
+const GAL_X: usize = 112;
+const GAL_Y: usize = 104;
+
+/// `demo=ui` (the GUI toolkit): type `run gallery &` into the terminal.
+/// The gallery's window (surface at 112,104) opens with the keyboard in
+/// its name field: type `stage` and Enter, and read `Hello, stage!` off
+/// the screen. Click Shout (the greeting turns to capitals, the box
+/// fills); click three quarters along the slider (its value and the
+/// progress bar follow), then press End (100, a full bar); click
+/// Cherry in the list (the area turns its colour and names it); click in
+/// the area (a white dot there); Tab from the list to the area and
+/// back with Shift+Tab, then Down (Date). Quit ends it, and the shell
+/// says so. Then `run gallery lists &` opens it again as a list window:
+/// type a name there too, read the greeting, and close it with its
+/// close box. The screendump after the list is kept as
+/// `target/gallery.ppm`.
+pub fn ui_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+    let mut r = Report::new("ui");
+    if let Err(e) = ui_steps(port, &mut r) {
+        r.check(&format!("QMP: {e}"), false);
+    }
+    r.finish()
+}
+
+fn ui_steps(port: u16, r: &mut Report) -> Result<(), String> {
+    let term = |i: &Image| read_text(i, 68, 68, 80, 24, UI_TEXT);
+    let mut q = Qmp::connect(port)?;
+    q.wait_screen(20, |i| term(i).contains("stage>"))?;
+    q.type_text("run gallery &\n")?;
+    let win = (GAL_X, GAL_Y, 700, 600);
+    let img = q.wait_screen(30, |i| find_text(i, "Greet", UI_TEXT, win).is_some())?;
+    let Some(greet) = find_text(&img, "Greet", UI_TEXT, win) else {
+        r.check("the gallery's window opens with a Greet button", false);
+        return Ok(());
+    };
+    r.check(&format!("the gallery's window opens, its Greet button at {},{}", greet.0, greet.1), true);
+    let top = find_text(&img, "Every widget", UI_TEXT, (GAL_X, GAL_Y, 40, 40));
+    r.check(&format!("its first label is at the root column's padding ({top:?})"), top == Some((GAL_X + 8, GAL_Y + 10)));
+    // The name field has the keyboard.
+    q.type_text("stage\n")?;
+    let img = q.wait_screen(10, |i| find_text(i, "Hello, stage!", UI_TEXT, win).is_some())?;
+    let hello = find_text(&img, "Hello, stage!", UI_TEXT, win);
+    r.check("typing stage and Enter in the name field greets: Hello, stage!", hello.is_some());
+    let Some(shout) = find_text(&img, "Shout", UI_TEXT, win) else {
+        r.check("there is a Shout check box", false);
+        return Ok(());
+    };
+    q.click(shout.0 + 6, shout.1 + 6)?;
+    let img = q.wait_screen(10, |i| find_text(i, "Hello, STAGE!", UI_TEXT, win).is_some())?;
+    r.check("clicking Shout shouts it: Hello, STAGE!", find_text(&img, "Hello, STAGE!", UI_TEXT, win).is_some());
+    // The box is left of its text: 13 pixels and a 6-pixel gap.
+    let boxc = img.at(shout.0 - 6 - 3, shout.1 + 6);
+    r.check(&format!("and fills its box (got {boxc:06x})"), boxc == UI_ACCENT || boxc == 0xffffff);
+    // The slider lies between the Level label and its value.
+    let (Some(level), Some(value)) = (find_text(&img, "Level", UI_TEXT, win), find_text(&img, "40", UI_TEXT, win)) else {
+        r.check("there is a Level slider showing 40", false);
+        return Ok(());
+    };
+    let (x0, x1) = (level.0 + 5 * CW + 6, value.0 - 6);
+    q.click(x0 + (x1 - x0) * 3 / 4, level.1 + 6)?;
+    let read_value = |i: &Image| read_text(i, value.0, value.1, 3, 1, UI_TEXT).trim().parse::<i32>().ok();
+    let img = q.wait_screen(10, |i| read_value(i).is_some_and(|v| v != 40))?;
+    let v = read_value(&img).unwrap_or(-1);
+    r.check(&format!("clicking three quarters along the slider sets it to {v}"), (65..=85).contains(&v));
+    q.key("end")?;
+    let img = q.wait_screen(10, |i| read_value(i) == Some(100))?;
+    r.check("End takes it to 100", read_value(&img) == Some(100));
+    // The progress bar, under the slider's row, follows: green to its
+    // right end.
+    let bar_y = level.1 + CH + 12;
+    let green = (GAL_X..GAL_X + 700).filter(|&x| (bar_y..bar_y + 20).any(|y| img.at(x, y) == UI_PROGRESS)).count();
+    let full = (GAL_X..GAL_X + 700).filter(|&x| (bar_y..bar_y + 20).any(|y| img.at(x, y) == UI_WELL || img.at(x, y) == UI_PROGRESS)).count();
+    r.check(&format!("the progress bar follows it ({green} of {full} columns green)"), green > 100 && green + 8 >= full);
+    // The list and the area.
+    let Some(cherry) = find_text(&img, "Cherry", UI_TEXT, win) else {
+        r.check("the list shows Cherry", false);
+        return Ok(());
+    };
+    q.click(cherry.0 + 6, cherry.1 + 6)?;
+    // The area is right of the list.
+    let right = (cherry.0 + 60, GAL_Y, 600, 500);
+    let img = q.wait_screen(10, |i| find_text(i, "Cherry", 0xffffff, right).is_some())?;
+    let named = find_text(&img, "Cherry", 0xffffff, right);
+    r.check(&format!("clicking Cherry selects it, and the area names it ({named:?})"), named.is_some());
+    let Some((ax, ay)) = named.map(|(x, y)| (x - 8, y - 8)) else { return Ok(()) };
+    let colour = img.at(ax + 100, ay + 60);
+    r.check(&format!("and fills with Cherry's colour (got {colour:06x})"), colour == 0x961432);
+    let sel = img.at(cherry.0 - 3, cherry.1 + 6);
+    r.check(&format!("the list marks the selected line (got {sel:06x})"), sel == UI_ACCENT);
+    q.click(ax + 120, ay + 70)?;
+    let img = q.wait_screen(10, |i| i.at(ax + 120, ay + 70) == 0xffffff)?;
+    r.check("clicking in the area draws a dot there", img.at(ax + 120, ay + 70) == 0xffffff);
+    // The keyboard: the area has it now; Shift+Tab goes back to the list,
+    // and Down picks the next line.
+    q.shifted("tab")?;
+    q.key("down")?;
+    let img = q.wait_screen(10, |i| find_text(i, "Date", 0xffffff, right).is_some())?;
+    r.check("Shift+Tab back to the list and Down pick Date", find_text(&img, "Date", 0xffffff, right).is_some());
+    // Ticks: the status line counts the seconds the window is open.
+    let secs = |i: &Image| {
+        let (x, y) = find_text(i, "Open for ", UI_TEXT, win)?;
+        read_text(i, x + 9 * CW, y, 4, 1, UI_TEXT).trim().split(' ').next()?.parse::<u32>().ok()
+    };
+    let first = secs(&img);
+    let img = q.wait_screen(10, |i| secs(i).is_some_and(|s| Some(s) >= first.map(|f| f + 2)))?;
+    r.check(&format!("the status line counts the seconds open ({first:?}, then {:?})", secs(&img)), first.is_some() && secs(&img) >= first.map(|f| f + 2));
+    let _ = std::fs::write(super::root().join("target/gallery.ppm"), img.to_ppm());
+    let Some(quit) = find_text(&img, "Quit", UI_TEXT, win) else {
+        r.check("there is a Quit button", false);
+        return Ok(());
+    };
+    q.click(quit.0 + 6, quit.1 + 6)?;
+    let img = q.wait_screen(20, |i| term(i).contains("run: gallery exited with code 0"))?;
+    r.check("Quit ends it, and the shell says so", term(&img).contains("run: gallery exited with code 0"));
+    // Again, through a list window, 48, 40 further on.
+    q.type_text("run gallery lists &\n")?;
+    let (nx, ny) = (GAL_X + 48, GAL_Y + 40);
+    let win = (nx, ny, 700, 600);
+    let img = q.wait_screen(30, |i| find_text(i, "Greet", UI_TEXT, win).is_some())?;
+    r.check("run gallery lists & opens it again, in a list window", find_text(&img, "Greet", UI_TEXT, win).is_some());
+    q.type_text("lists\n")?;
+    let img = q.wait_screen(10, |i| find_text(i, "Hello, lists!", UI_TEXT, win).is_some())?;
+    r.check("the list window greets too: Hello, lists!", find_text(&img, "Hello, lists!", UI_TEXT, win).is_some());
+    let _ = std::fs::write(super::root().join("target/gallery-lists.ppm"), img.to_ppm());
+    // Its close box, the compositor's, in the title bar 10 pixels above
+    // the surface.
+    let Some(cx) = (nx..nx + 900).find(|&x| img.at(x, ny - 10) == CLOSE_BOX) else {
+        r.check("the list window has a close box", false);
+        return Ok(());
+    };
+    q.click(cx + 7, ny - 10)?;
+    let img = q.wait_screen(20, |i| term(i).contains("run: gallery exited with code 0") && find_text(i, "Greet", UI_TEXT, win).is_none())?;
+    r.check("and its close box ends it again", find_text(&img, "Greet", UI_TEXT, win).is_none());
+    // A third time, for the root actor to restart the compositor under
+    // it (it checks the rest): type a name first.
+    q.type_text("run gallery lists &\n")?;
+    let screen = (0, 0, WIDTH, HEIGHT);
+    let img = q.wait_screen(30, |i| find_text(i, "Greet", UI_TEXT, screen).is_some())?;
+    r.check("run gallery lists & opens it a third time", find_text(&img, "Greet", UI_TEXT, screen).is_some());
+    q.type_text("again\n")?;
+    let img = q.wait_screen(10, |i| find_text(i, "Hello, again!", UI_TEXT, screen).is_some())?;
+    r.check("and it greets: Hello, again!", find_text(&img, "Hello, again!", UI_TEXT, screen).is_some());
+    std::thread::sleep(Duration::from_secs(1));
+    Ok(())
 }
