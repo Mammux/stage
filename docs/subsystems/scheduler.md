@@ -63,7 +63,7 @@ the host and under loom.
   system monitor shows its domain at 394% of a hart with every hart
   98–99% busy; 100,000 primes take 63–74 ms against 244–261 ms with one
   worker. Home harts are per domain, so a program cannot pin its own
-  workers; nothing has needed that yet.
+  workers.
 * Idle harts set a flag, re-check their own queues and try to steal, then
   `wfi`. A SeqCst fence on both sides guarantees that either the sender
   sees the flag or the idle hart sees the work.

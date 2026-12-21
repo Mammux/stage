@@ -96,8 +96,4 @@ up again with `wait` and sends it to the new driver.
 
 ## Not done
 
-Compaction (free space can fragment), files larger than the largest free
-run, more than 511 entries, appending in place, and
-more than one disk. Capabilities from `#dir` are not behind a caretaker. Disk data reaches readers as message
-payloads copied out of the driver's DMA buffers, not through shared
-buffers.
+See [TODO.md](../../TODO.md#storage).

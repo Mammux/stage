@@ -189,9 +189,9 @@ request forwarded before the revocation is the target's and is answered
 as usual. The dead caretaker is reclaimed like any other actor.
 
 A client cannot revoke: it cannot re-badge its forward capability, and a
-`#revoke` sent through it is forwarded to the target. Not transitive yet:
-capabilities that come back through a caretaker are not wrapped (a
-membrane can come later).
+`#revoke` sent through it is forwarded to the target. Not transitive:
+capabilities that come back through a caretaker are not wrapped (see
+[TODO.md](../../TODO.md#user-space)).
 
 ```rust
 // In the grantor, on an rt::exec task:

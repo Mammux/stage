@@ -54,7 +54,7 @@ request:
 | how a subsystem works inside | its page in [docs/subsystems](docs/subsystems/) |
 | a crate or kernel source file (added, removed, renamed) | [docs/contributing/layout.md](docs/contributing/layout.md) |
 | a demo or its numbers | [docs/reference/demos.md](docs/reference/demos.md) |
-| a limitation lifted or added | [docs/history/limitations.md](docs/history/limitations.md) |
+| a limitation lifted or added, or an idea for later | [TODO.md](TODO.md); other docs link to it rather than keeping lists of their own |
 | anything that merges | one row in [docs/history/milestones.md](docs/history/milestones.md), and the README's status table for a milestone or direction |
 
 Write docs for the reader of that folder: the guide for users, the
