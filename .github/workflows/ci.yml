@@ -14,7 +14,7 @@ jobs:
       - name: Protocol codec tests (user workspace)
         run: cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple
       - name: Loom model checks
-        run: RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release
+        run: RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release && RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-amqp --release loom
       - name: Cache OpenSSH 9.9 client
         id: ossh
         uses: actions/cache@v4
