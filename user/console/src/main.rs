@@ -4,13 +4,15 @@
 //! already mapped the UART's registers at `uart_va` with `#map_mmio`. The
 //! driver binds the line to notification bit 0, enables the receive
 //! interrupt and drains whatever is already waiting.
-//! `#flush` with a continuation: answered with `#ok` once every earlier
-//! `#write` is out. `#notify`: drain the receive FIFO into `#byte(b)` messages to the
-//! subscriber, then `#ack` the line. `#write` + payload: transmit it.
+//! `#notify`: drain the receive FIFO into `#byte(b)` messages to the
+//! subscriber, then `#ack` the line. Everything else is the typed console
+//! protocol (`rt::console`): `#write` + payload transmits it, and `#flush`
+//! is answered with `#ok` once every earlier `#write` is out.
 #![no_std]
 #![no_main]
 
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
+use rt::console::{Request, Response};
 
 const RBR_THR: usize = 0;
 const IER: usize = 1;
@@ -51,17 +53,19 @@ fn console(_state: usize, d: &Delivery) {
                 drain();
                 let _ = rt::send(LINE, NO_CAP, &Message::new(tag!("ack")));
             }
-            // Everything sent before has been written: answer.
-            t if t == tag!("flush") => {
-                let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
-            }
-            t if t == tag!("write") => {
-                for &b in d.payload() {
-                    while reg(LSR).read_volatile() & LSR_THR_EMPTY == 0 {}
-                    reg(RBR_THR).write_volatile(b);
+            _ => match Request::decode(d, d.payload()) {
+                // Everything sent before has been written: answer.
+                Ok(Some(Request::Flush)) => {
+                    let _ = rt::respond(d.reply, Response::Ok);
                 }
-            }
-            _ => {}
+                Ok(Some(Request::Write { data })) => {
+                    for &b in data {
+                        while reg(LSR).read_volatile() & LSR_THR_EMPTY == 0 {}
+                        reg(RBR_THR).write_volatile(b);
+                    }
+                }
+                _ => {}
+            },
         }
     }
 }

@@ -32,6 +32,7 @@
 //!   as the shell takes the bytes. When the shell exits we send
 //!   `exit-status`, EOF and CLOSE.
 
+use rt::console;
 use rt::fs::Fs;
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
@@ -303,27 +304,29 @@ pub fn handle(d: &'static Delivery) {
             c.shell = cap(tag!("shell"));
             to_shell();
         }
-        (TTY, t) if t == tag!("write") => {
-            // SAFETY: the payload belongs to this delivery.
-            let p = unsafe { d.payload() };
-            let chout = unsafe { &mut *core::ptr::addr_of_mut!(CHOUT) };
-            let n = p.len().min(CHOUT_MAX - c.chout_len);
-            chout[c.chout_len..c.chout_len + n].copy_from_slice(&p[..n]);
-            c.chout_len += n;
-            c.dropped += (p.len() - n) as u64;
-            pump();
-        }
-        (TTY, t) if t == tag!("flush") => {
-            if c.chout_len == 0 {
-                let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
-            } else {
-                if c.flush_waiter != NO_CAP {
-                    let _ = rt::send(c.flush_waiter, NO_CAP, &Message::new(tag!("ok")));
-                    let _ = rt::drop_cap(c.flush_waiter);
-                }
-                c.flush_waiter = rt::keep(d.reply).unwrap_or(NO_CAP);
+        // SAFETY: the payload belongs to this delivery.
+        (TTY, _) => match console::Request::decode(d, unsafe { d.payload() }) {
+            Ok(Some(console::Request::Write { data })) => {
+                let chout = unsafe { &mut *core::ptr::addr_of_mut!(CHOUT) };
+                let n = data.len().min(CHOUT_MAX - c.chout_len);
+                chout[c.chout_len..c.chout_len + n].copy_from_slice(&data[..n]);
+                c.chout_len += n;
+                c.dropped += (data.len() - n) as u64;
+                pump();
             }
-        }
+            Ok(Some(console::Request::Flush)) => {
+                if c.chout_len == 0 {
+                    let _ = rt::respond(d.reply, console::Response::Ok);
+                } else {
+                    if c.flush_waiter != NO_CAP {
+                        let _ = rt::respond(c.flush_waiter, console::Response::Ok);
+                        let _ = rt::drop_cap(c.flush_waiter);
+                    }
+                    c.flush_waiter = rt::keep(d.reply).unwrap_or(NO_CAP);
+                }
+            }
+            _ => {}
+        },
         (BYE, t) if t == tag!("done") => {
             c.exit_pending = true;
             pump();
@@ -1209,7 +1212,7 @@ fn pump() {
         c.peer_window -= n as u64;
     }
     if c.chout_len == 0 && c.flush_waiter != NO_CAP {
-        let _ = rt::send(c.flush_waiter, NO_CAP, &Message::new(tag!("ok")));
+        let _ = rt::respond(c.flush_waiter, console::Response::Ok);
         let _ = rt::drop_cap(c.flush_waiter);
         c.flush_waiter = NO_CAP;
     }

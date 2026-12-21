@@ -16,6 +16,7 @@
 //! that used come back. Finally the console shell, which was never touched,
 //! is asked to answer and exit.
 
+use rt::console;
 use rt::domain::{DomainOpts, Memory, Spawn};
 use rt::abi::{down, kind, rights, tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::exec::{ask, join};
@@ -59,18 +60,19 @@ pub fn handle(d: &Delivery) -> bool {
         return false;
     }
     match (d.badge & !0xff, d.tag) {
-        (TTY, t) if t == tag!("write") => {
-            let t = term(i);
-            // SAFETY: the payload belongs to this delivery.
-            let p = unsafe { d.payload() };
-            let n = p.len().min(OUT_MAX - t.len);
-            t.out[t.len..t.len + n].copy_from_slice(&p[..n]);
-            t.len += n;
-        }
-        (TTY, t) if t == tag!("flush") => {
-            let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
-        }
-        (TTY, _) => {}
+        // SAFETY: the payload belongs to this delivery.
+        (TTY, _) => match console::Request::decode(d, unsafe { d.payload() }) {
+            Ok(Some(console::Request::Write { data })) => {
+                let t = term(i);
+                let n = data.len().min(OUT_MAX - t.len);
+                t.out[t.len..t.len + n].copy_from_slice(&data[..n]);
+                t.len += n;
+            }
+            Ok(Some(console::Request::Flush)) => {
+                let _ = rt::respond(d.reply, console::Response::Ok);
+            }
+            _ => {}
+        },
         (BYE, t) if t == tag!("done") => term(i).done = true,
         (BYE, _) => {}
         _ => return false,
