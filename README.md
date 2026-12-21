@@ -42,6 +42,7 @@ directions from its "Beyond milestone 8" section:
 | 13 | Writable storage: copy-on-write file system with directories, write rights and directory capabilities | done |
 | SSH | Remote shells over telnet and SSH, with login profiles | done |
 | Link | Messages between instances: a bridge per TCP link, proxies for the peer's capabilities; named instances, links authenticated with host keys and encrypted, other instances' disks from the shell, programs run across links, and their windows (the clock, the terminal) drawn from draw lists | done, up to 8 links per instance, no reconnection |
+| AMQP | A small AMQP 0-9-1 broker, `amqpd`, for clients on the host and for Stage programs (manifest `service("amqp")`) | done, in memory only |
 | Typed | Typed protocols: `messages!` tables (`stage-protocols`, depends on `abi` only) and async clients in `rt` | done for fs, blk, domain, console, program and `rt`'s own name server, caretakers, supervisor, proxies and `#grant` |
 | 14 | Real hardware | not started |
 
@@ -52,10 +53,10 @@ and what is not done yet, simplified or still to check in [TODO.md](TODO.md).
 
 | For | Start at |
 |---|---|
-| Running and using Stage | [docs/guide](docs/guide/): [getting started](docs/guide/getting-started.md), [the shell](docs/guide/shell.md), [networking](docs/guide/networking.md), [remote shells](docs/guide/remote-shells.md), [tracing](docs/guide/tracing.md), [writing a program](docs/guide/writing-programs.md) |
+| Running and using Stage | [docs/guide](docs/guide/): [getting started](docs/guide/getting-started.md), [the shell](docs/guide/shell.md), [networking](docs/guide/networking.md), [remote shells](docs/guide/remote-shells.md), [the AMQP broker](docs/guide/amqp.md), [tracing](docs/guide/tracing.md), [writing a program](docs/guide/writing-programs.md) |
 | The concepts and interfaces as built | [docs/reference](docs/reference/): [concepts](docs/reference/concepts.md), [system calls](docs/reference/syscalls.md), [kernel services](docs/reference/kernel-services.md), [typed protocols](docs/reference/protocols.md), [the `rt` runtime](docs/reference/rt.md), [the GUI toolkit](docs/reference/ui.md), [demos and numbers](docs/reference/demos.md) |
 | Changing Stage | [CONTRIBUTING.md](CONTRIBUTING.md), [layout](docs/contributing/layout.md), [testing](docs/contributing/testing.md), [debugging](docs/contributing/debugging.md); AI agents also read [AGENTS.md](AGENTS.md) |
-| How each part works inside | [docs/subsystems](docs/subsystems/): [scheduler](docs/subsystems/scheduler.md), [traps and timer](docs/subsystems/traps-and-timer.md), [memory](docs/subsystems/memory.md), [user mode](docs/subsystems/user-mode.md), [lifecycle](docs/subsystems/lifecycle.md), [banker](docs/subsystems/banker.md), [boot](docs/subsystems/boot.md), [trace](docs/subsystems/trace.md), [storage](docs/subsystems/storage.md), [network](docs/subsystems/network.md), [links between instances](docs/subsystems/link.md), [remote shells](docs/subsystems/ssh.md), [GUI](docs/subsystems/gui.md) |
+| How each part works inside | [docs/subsystems](docs/subsystems/): [scheduler](docs/subsystems/scheduler.md), [traps and timer](docs/subsystems/traps-and-timer.md), [memory](docs/subsystems/memory.md), [user mode](docs/subsystems/user-mode.md), [lifecycle](docs/subsystems/lifecycle.md), [banker](docs/subsystems/banker.md), [boot](docs/subsystems/boot.md), [trace](docs/subsystems/trace.md), [storage](docs/subsystems/storage.md), [network](docs/subsystems/network.md), [links between instances](docs/subsystems/link.md), [remote shells](docs/subsystems/ssh.md), [the AMQP broker](docs/subsystems/amqp.md), [GUI](docs/subsystems/gui.md) |
 | What is not done yet | [TODO.md](TODO.md): limitations, simplifications and future work, by area |
 | How Stage got here | [docs/history](docs/history/): [milestones and PRs](docs/history/milestones.md), [design documents](docs/history/design-docs.md), [design review 1](docs/history/design-review-1.md), [design review 2](docs/history/design-review-2.md), [web server build log](docs/history/web-server-steps.md), [SSH build log](docs/history/ssh-steps.md) |
 

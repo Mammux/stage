@@ -26,13 +26,13 @@ in [protocols.md](protocols.md).
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
   capability the root actor gives the monitor app for it.
 * `rt::manifest!(workers, timer, window, shells, observe, data,
-  dir("www"), service("net"))` declares what a disk program needs (any of them, in any
+  dir("www"), service("net"), listen(7000), provide("amqp"))` declares what a disk program needs (any of them, in any
   order); the root actor grants exactly that before `#start`
   ([guide](../guide/writing-programs.md#saying-what-it-needs-the-manifest)).
   `rt::program::Caps` collects every grant with `take(d)`: `gui`,
   `workers`, `data()` (an `Fs` for its own directory) and `dir(i)` (an
-  `Fs` for the i-th `dir`, read-only) and `service(name)` (the client
-  capability of a `service`).
+  `Fs` for the i-th `dir`, read-only), `service(name)` (the client
+  capability of a `service`), `net()`, `amqp()` and `listener()`.
 * `rt::program::Workers` collects a program's `#workers` set-up (the
   number of harts, a spawn capability for actors only, its own domain)
   and its `#timer` (the kernel's timer actor) with `take`;
@@ -323,6 +323,37 @@ connections' events.
 | `event(d)` | a connection event (`Data`, `Sent`, `Closed`) and its connection's badge |
 | `Inbox<N>`: `attach(conn)`, `take(d)`, `read(buf)`, `pending()`, `sent()`, `closed()` | keeps one connection's events for a task; `take` gives event credit back, `read` gives the stack room for more bytes (make `N` at least `WINDOW`, 4 KiB) |
 | `Ip`, `parse_ip` | an address shown and parsed as `a.b.c.d` |
+
+With `listen(PORT)` in the manifest, `Caps::listener()` gives a
+`Listener`:
+
+| | |
+|---|---|
+| `Listener::listen(credit)` | listen on the manifest's port, with credit for that many `#accepted` |
+| `accepted(d)` | an `#accepted` as a `Conn` (in the handler) |
+| `Listener::credit(n)` | credit for `n` more `#accepted` |
+| `Conn::route(holder)` | send the connection's events to another actor (the stack holds them until then); `Conn::event_credit(n)` and `consumed(n)` give that actor's route and window credit |
+| `event_of(d)` | a routed connection's event, whatever badge the holder's capability has |
+
+## The AMQP broker (`rt::amqp`)
+
+For a disk program whose manifest lists `service("amqp")`
+([guide](../guide/amqp.md#using-it-from-a-program)). `Caps::amqp()` gives
+an `Amqp`: a session of the running `amqpd` (one channel) and the
+program's own capability for its events. Errors are `AmqpError::Refused(code)`
+(an AMQP reply code), `Full` (the broker's store has no room: try again)
+or `Gone`.
+
+| | |
+|---|---|
+| `declare_queue(name, flags)` | `(messages, consumers)`; flags `QUEUE_PASSIVE`, `QUEUE_EXCLUSIVE`, `QUEUE_AUTO_DELETE` |
+| `declare_exchange(name, kind, passive)`, `delete_exchange`, `delete_queue`, `purge`, `bind(queue, exchange, key)`, `unbind` | as in AMQP |
+| `publish(exchange, key, body, mandatory)` | sends the body (up to 64 KiB, `MAX_BODY`) in 2 KiB pieces; answers `Published { queues, returned }` once the broker has it |
+| `consume(queue, prefetch, no_ack)` | a consumer number; its messages come to the `Inbox` |
+| `cancel(consumer)`, `get(queue)` | `get` answers `Got { tag, length, redelivered, remaining }`, its body coming to the inbox for consumer `GET` |
+| `ack(tag, multiple)`, `nack(tag, multiple, requeue)` | one-way |
+| `bye()` | end the session; unacknowledged messages go back |
+| `Inbox<N>`: `attach(&amqp)`, `take(d)`, `next(buf)`, `ready()`, `cancelled()`, `ended()` | keeps whole messages for a task; `next` gives credit back for the events a message took. Make `N` `INBOX` (64 KiB and headers), which holds whatever the session may send before it waits |
 
 ## Links to other instances (`rt::bridge`)
 

@@ -18,6 +18,7 @@ difference is either a bug or a recorded decision (see
 | [Stage: running programs across linked instances](https://claude.ai/artifact/67BXb9SnkHDJfwYgmkeTgS) | `run beta:hello` (remote load) and `beta:run hello` (remote run): runners, console relay, budgets, link loss | Recommended options chosen 2026-12-15 |
 | [Stage GUI: compositor, surfaces and windows](https://claude.ai/artifact/5yxmaeiPtk5ozoA2EKFcPC) | virtio-gpu and input drivers, compositor, windows as capabilities, `rt::gfx` | Adopted 2026-12-13; steps 1 to 4 built in PR 30, step 5 in PR 31 |
 | [Stage remote windows: graphical apps over the link](https://claude.ai/artifact/97QqSAdb5BTtRHEMckxQzk) | `beta:run clock` showing on alpha: list windows drawn from draw lists, the `Draw` trait, a display passed with a remote run | Display lists chosen over pixel forwarding 2026-12-16 |
+| [Stage AMQP server design](https://claude.ai/artifact/S752ttTkYEryjTbRjpyhmH) | `amqpd`, an AMQP 0-9-1 broker: actors, the shared message store, flow control, the `listen(PORT)` grant, Stage-native clients | `listen(PORT)` chosen over a root-started service and native clients added 2026-12-21; built in seven steps ([subsystems/amqp.md](../subsystems/amqp.md) lists where the build differs) |
 
 The links open for people the documents are shared with. Everything a
 contributor needs to work on the code is in this repository.

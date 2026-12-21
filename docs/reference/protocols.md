@@ -66,8 +66,8 @@ the layout.
 | `domain` | kernel spawn and memory actors; `NameRequest::Name` (spawn `#name`, a payload) | `Spawn` (`name`), `Memory` |
 | `trace` | kernel trace service: `start`, `stop`, `dump`, `snapshot(first, record)` answered `snapshot` with an `abi::snapshot` payload | `rt::trace::Tracer` (`snapshot`) |
 | `console` | console and session terminals: `write` (payload), `flush` | `Console` (`write!` sends one message) |
-| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)`; before `start`, for graphical programs (`Setup`): `display` (display, memory), `own` (domain, actor), `clock` (timer, Unix nanoseconds at tick 0), `shells` (a capability for `Shells`, own domain with SPAWN), `observe` (the trace service, `#snapshot` only: the monitor app), `workers` (the number of harts, the spawn actor for `#actor`, `#stop` and `#monitor` only, own domain with SPAWN), `timer` (the kernel's timer actor, SEND only), `data` (a read-write `fs` capability for the program's own directory), `dir(index)` (a read-only `fs` capability), `service(name)` (a client capability for the service `name`, and a capability to the program itself with badge `SERVICE_EVENTS` for the service's events), each sent only if the program's manifest asks for it; `Shells`: `shell(terminal, domain)` answered `shell` with the shell (the terminal app) | `Started`, `Args`, `Gui`, `Workers`, `Caps` |
-| `manifest` | not messages: the text a program's `rt::manifest!` puts in its ELF section `.stage.manifest`, one need a line (`workers`, `timer`, `window`, `shells`, `observe`, `data`, `dir PATH`, `service NAME`; `SERVICES` lists the names root grants); `Manifest::of_elf` finds and parses it (no section: only the console) | (root's loader) |
+| `program` | disk programs: `start` (console in caps[0], timebase, arguments), `exited(code)`; before `start`, for graphical programs (`Setup`): `display` (display, memory), `own` (domain, actor), `clock` (timer, Unix nanoseconds at tick 0), `shells` (a capability for `Shells`, own domain with SPAWN), `observe` (the trace service, `#snapshot` only: the monitor app), `workers` (the number of harts, the spawn actor for `#actor`, `#stop` and `#monitor` only, own domain with SPAWN), `timer` (the kernel's timer actor, SEND only), `data` (a read-write `fs` capability for the program's own directory), `dir(index)` (a read-only `fs` capability), `service(name)` (a client capability for the service `name`, and a capability to the program itself with badge `SERVICE_EVENTS` for the service's events), `listen(port)` (the stack, for `#listen` and `#credit` on that port, and a capability to the program itself with badge `LISTEN_EVENTS`), each sent only if the program's manifest asks for it; `Shells`: `shell(terminal, domain)` answered `shell` with the shell (the terminal app) | `Started`, `Args`, `Gui`, `Workers`, `Caps` |
+| `manifest` | not messages: the text a program's `rt::manifest!` puts in its ELF section `.stage.manifest`, one need a line (`workers`, `timer`, `window`, `shells`, `observe`, `data`, `dir PATH`, `service NAME`, `listen PORT`, `provide NAME`; `SERVICES` lists the names root grants, `PROVIDED` the services a program may provide, `listen_allowed` the ports); `Manifest::of_elf` finds and parses it (no section: only the console) | (root's loader) |
 | `names` | name server: `take`, `register`, `unregister`, `lookup`, `list`; `ok`, `found`, `none`, `names` | `rt::nameserver` (`register`, `lookup`) |
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
@@ -78,6 +78,7 @@ the layout.
 | `drawlist` | not messages: the commands in a `#draw` payload (`Target`, `Fill`, `Shade`, `Frame`, `Line`, `Text`, `Disc`, `Capsule`, `Blit`), `Cmd::encode`, `decode`, `Reader` | `rt::display::Pen`, `rt::gfx::render` |
 | `bridge` | a link bridge's control capability (version 2): `start`, `grant`, `keys`, `trust`, `names`, `publish`, `offer` (a name answered with a capability for this link alone), `init` (answered `up` with the peer's name), `peer`, `linkstats`, `close`, `waitlost`, `tamper`; proxies' `take` and `dropped` | `rt::bridge::Bridge` (`init`, `why`, `peer`, `stats`) |
 | `link` | not messages: the frames between two bridges (`Frame::encode`, `decode`), version 2 with `Hello` names and keys and `Auth`, pinned by host tests | used by `user/bridge` |
+| `amqp` | the AMQP broker (`amqpd`), below: `Request`, `Answer` and `FromBroker` inside it; `Factory` (root to `amqpd`); `Session` and `Event` (programs) | `rt::amqp` (`Amqp`, `Inbox`) |
 
 Clients are `async` methods on a capability that return owned results,
 for example `rt::fs::Fs(cap).open(b"hello").await -> Result<File, FsError>`.
@@ -92,6 +93,55 @@ go wrong with has codes of its own in `abi::fs` (`NOT_FOUND`, `NOT_DIR`,
 a directory capability whose directory was removed is `Gone`. Services decode into an
 `Incoming` (request, continuation, badge) and answer with
 `rt::respond(reply, response)`.
+
+## The AMQP broker
+
+`protocols::amqp` holds two protocols ([subsystems/amqp.md](../subsystems/amqp.md)).
+Names (exchange, queue, routing key, consumer tag) travel in the payload
+as AMQP short strings one after the other (`pack`, `unpack`). Host tests
+pin the layouts.
+
+**Inside `amqpd`**, between its actors and the broker actor, through
+capabilities badged with an owner number:
+
+| Message | Words | Answer |
+|---|---|---|
+| `open_channel`, `close_channel` | channel | `ok` |
+| `declare_exchange` (names exchange, type), `delete_exchange` (names exchange) | passive / if-unused | `ok` or `refused(code)` |
+| `declare_queue` (names queue), `delete_queue`, `purge` | `QUEUE_*` / `DELETE_*` flags | `ok(messages, consumers, name)`, `ok(count)` |
+| `bind`, `unbind` (names queue, exchange, key) | | `ok` |
+| `consume` (names queue, tag), `cancel` (names tag) | channel, exclusive | `ok(consumer, name = tag)`, `ok(consumer or NONE)` |
+| `publish` | channel, handle (a message in the shared store) | `ok(queues)` (0: the asker frees or returns it), `refused(FULL)` |
+| `get` (names queue) | channel | `ok(tag, handle, redelivered, remaining)` or `empty` |
+| `recover` | channel | `ok` |
+| `ack`, `nack`, `qos`, `flow`, `written(count)`, `stalled`, one-way | | errors come back as `channel_error` |
+| `bye` | | `ok` once nothing more will be sent |
+
+From the broker, one-way: `deliver(channel, consumer, tag, handle,
+redelivered)` (at most `WINDOW`, 256, before `written`),
+`cancelled(channel, consumer)`, `channel_error(channel, code, method)`,
+`room`.
+
+**For programs** (manifest `service("amqp")`): root asks the provider
+`session(program)` with caps[0] the program's events capability
+(`Factory`), answered `session` with a SEND-only capability to the
+session (`FactoryReply`). Through it the program asks `Session`:
+
+| Message | Words | Answer |
+|---|---|---|
+| `declare_exchange`, `delete_exchange`, `declare_queue`, `bind`, `unbind`, `purge`, `delete_queue` | as inside | as inside |
+| `publish` (names exchange, key) then `body` pieces of up to 2 KiB, one-way | length, mandatory | once the body is in: `ok(queues, returned)`, `refused(FULL)` (no room in the store), `refused(311)` (over 64 KiB) |
+| `consume` (names queue) | prefetch (0: 256), no_ack | `ok(consumer)` |
+| `cancel` | consumer | `ok(consumer or NONE)` |
+| `get` (names queue) | | `ok(tag, length, redelivered, remaining)`, the body following as a `delivery` for consumer `GET`; or `empty` |
+| `ack`, `nack`, one-way | tag, multiple (, requeue) | |
+| `credit`, one-way | n more events | |
+| `bye` | | `ok`; unacknowledged messages go back |
+
+Events to the program (badge `SERVICE_EVENTS`), at most `EVENT_CREDIT`
+(32) before it gives credit back: `delivery(consumer, tag, length,
+redelivered)` with the first 2 KiB, `part(tag)` with each next 2 KiB,
+`cancelled(consumer)`, `session_ended(code)`.
 
 ## A disk program
 

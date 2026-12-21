@@ -1,6 +1,7 @@
 //! `run amqpd &`: a small AMQP 0-9-1 broker on TCP port 5672.
 //!
-//! Its manifest asks for `listen(5672)`, `workers` and `timer`. It is one
+//! Its manifest asks for `listen(5672)`, `workers`, `timer`, `data` (the
+//! users file) and `provide("amqp")` (sessions for programs). It is one
 //! domain of actors (`docs/subsystems/amqp.md`):
 //!
 //! * the **main actor** (state 0) listens on the port, starts the others

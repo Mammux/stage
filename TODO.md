@@ -88,8 +88,10 @@ when a change leaves something out or an idea for later comes up.
 
 ## Network
 
-* For programs (`service("net")`): no listening, UDP or DNS; active open
-  (`#connect`) only.
+* For programs (`service("net")`): no UDP or DNS. Listening only with
+  `listen(PORT)` in the manifest, one port, from 1024, not a system
+  service's; any program may ask for any such port (first come, first
+  served).
 * A dead program's idle connection lasts until the peer next sends: the
   stack notices the holder is gone only when an event to it fails.
 * Active open (`#connect`) only on shard 0.
@@ -100,6 +102,26 @@ when a change leaves something out or an idea for later comes up.
 * The stack's buffers are not charged to its clients' bankers.
 * Check the design's 2.5x speed-up at `-smp 4` on a host with 8 or more
   cores: a 4-core host shows 1.9 to 2.4x.
+
+## AMQP
+
+* In memory only: no durable queues or persistent messages, so a
+  restart of `amqpd` loses everything. If only the broker actor dies,
+  the chunks its messages held stay taken until `amqpd` restarts.
+* No virtual hosts besides `/`, no transactions (`tx.*`), no `headers`
+  exchange, no exchange-to-exchange bindings, no TLS, and PLAIN login
+  only, with passwords in clear in `data/amqpd/users`.
+* Arguments tables are read and ignored: no message TTL, dead-lettering,
+  queue length limits or priorities.
+* `basic.qos` counts messages per consumer: `global` and a prefetch size
+  are not supported. Frame max is 4,096 bytes; bodies up to 64 KiB.
+* At most 16 AMQP connections and 16 program sessions at once, 256
+  queues, 64 exchanges, 1,024 bindings, 8,192 queued messages and 4 MiB
+  of bodies.
+* A program's session is one channel, and `amqpcat` publishes one
+  message at a time (every publish waits for its confirm).
+* One program provides a service (`provide NAME`), the last one root
+  ran; no name server lookup, and only `amqp` is known.
 
 ## Links between instances
 
