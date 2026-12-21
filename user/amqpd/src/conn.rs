@@ -55,6 +55,9 @@ pub const CHANNEL_MAX: u16 = 16;
 const CONSUMERS: usize = 32;
 /// Deliveries (and `basic.get` answers) waiting to be written.
 const PENDING: usize = WINDOW as usize + 16;
+/// Heartbeat interval offered, in seconds (the client may lower it, or
+/// turn heartbeats off with 0).
+const HEARTBEAT: u16 = 60;
 /// Route credit given back in batches of this many events.
 const ROUTE_BATCH: u64 = 16;
 
@@ -122,9 +125,12 @@ struct Channel {
     exchange: Short,
     key: Short,
     mandatory: bool,
+    /// `confirm.select`: each publish is acknowledged, numbered from 1.
+    confirm: bool,
+    seq: u64,
 }
 
-const CHANNEL: Channel = Channel { state: Chan::Closed, publish: Pub::None, exchange: SHORT, key: SHORT, mandatory: false };
+const CHANNEL: Channel = Channel { state: Chan::Closed, publish: Pub::None, exchange: SHORT, key: SHORT, mandatory: false, confirm: false, seq: 0 };
 
 #[derive(Clone, Copy)]
 struct Consumer {
@@ -136,10 +142,24 @@ struct Consumer {
     tag: Short,
 }
 
-/// Something to write: a delivery, or a `basic.get` answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `basic.deliver` to a consumer.
+    Deliver,
+    /// `basic.get-ok`.
+    Get,
+    /// `basic.return` of a message no queue took (`tag` is the reply
+    /// code); the store's handle is ours until it is written.
+    Return,
+    /// A publisher confirm, `basic.ack` of `tag` (after a return).
+    Confirm,
+}
+
+/// Something to write: a delivery, a `basic.get` answer, a returned
+/// message or a confirm that must come after one.
 #[derive(Clone, Copy)]
 struct Pend {
-    get: bool,
+    kind: Kind,
     channel: u16,
     consumer: u16,
     tag: u64,
@@ -208,6 +228,16 @@ struct Conn {
     phead: usize,
     plen: usize,
     writing: Option<Writing>,
+    /// Pending entries other than deliveries (answers to the client's
+    /// requests): no frame is read while there are any, so answers keep
+    /// their order.
+    sync: usize,
+    /// Timer ticks per second; heartbeat interval in ticks (0: none);
+    /// when bytes last came and went.
+    timebase: u64,
+    heartbeat: u64,
+    last_in: u64,
+    last_out: u64,
     /// Deliveries written or dropped, to tell the broker.
     written: u64,
     /// `no_ack` deliveries written, to acknowledge.
@@ -314,6 +344,8 @@ fn from_main(k: usize, c: &mut Conn, d: &Delivery) {
             }
             reset(c);
             (c.phase, c.conn, c.badge, c.take, c.credit) = (Phase::Header, conn, d.data[0], take, START_WINDOW);
+            c.timebase = d.data[3].max(1);
+            (c.last_in, c.last_out) = (rt::time(), rt::time());
             let _ = k;
         }
         t if t == tag!("abort") => {
@@ -324,6 +356,7 @@ fn from_main(k: usize, c: &mut Conn, d: &Delivery) {
         }
         t if t == tag!("tick") => {
             c.stalled = false;
+            beat(c);
             if let Some(a) = c.retry.take() {
                 if let Asked::Publish { ch, handle } = a {
                     if !ask(c, Request::Publish { channel: ch as u64, handle: handle.0 as u64 }, a) {
@@ -349,6 +382,7 @@ fn event(k: usize, c: &mut Conn, d: &Delivery) {
     }
     match e {
         rt::net::Event::Data(b) => {
+            c.last_in = rt::time();
             let buf = inb(k);
             let n = b.len().min(IN_MAX - c.ilen);
             buf[c.ilen..c.ilen + n].copy_from_slice(&b[..n]);
@@ -359,7 +393,8 @@ fn event(k: usize, c: &mut Conn, d: &Delivery) {
         rt::net::Event::Closed => {
             if !matches!(c.phase, Phase::Bye) {
                 // The client went: nothing more to write.
-                (c.olen, c.clen, c.writing) = (0, 0, None);
+                (c.olen, c.clen) = (0, 0);
+                abandon(c);
                 c.phase = Phase::Ending;
             }
         }
@@ -374,7 +409,7 @@ fn from_broker(c: &mut Conn, d: &Delivery) {
                 return;
             }
             let no_ack = c.consumers.iter().any(|x| x.used && x.id == consumer as u16 && x.no_ack);
-            push(c, Pend { get: false, channel: channel as u16, consumer: consumer as u16, tag, handle: Handle(handle as u32), redelivered: redelivered != 0, remaining: 0, no_ack });
+            push(c, Pend { kind: Kind::Deliver, channel: channel as u16, consumer: consumer as u16, tag, handle: Handle(handle as u32), redelivered: redelivered != 0, remaining: 0, no_ack });
         }
         FromBroker::Cancelled { channel, consumer } => {
             if !matches!(c.phase, Phase::Running) {
@@ -388,6 +423,7 @@ fn from_broker(c: &mut Conn, d: &Delivery) {
                 }
             }
         }
+        FromBroker::Room {} => c.stalled = false,
         FromBroker::ChannelError { channel, code, method: m } => {
             if matches!(c.phase, Phase::Running) && open(c, channel as u16) {
                 channel_error(c, channel as u16, code as u16, (m >> 16) as u16, m as u16);
@@ -398,10 +434,13 @@ fn from_broker(c: &mut Conn, d: &Delivery) {
 
 fn push(c: &mut Conn, p: Pend) {
     if c.plen == PENDING {
-        // Cannot happen while the broker keeps to the window; count it
-        // as written so the window stays right.
-        c.written += 1;
+        // Cannot happen while the broker keeps to the window (and a
+        // connection has one synchronous answer out at a time).
+        dropped(c, p);
         return;
+    }
+    if p.kind != Kind::Deliver {
+        c.sync += 1;
     }
     c.pending[(c.phead + c.plen) % PENDING] = p;
     c.plen += 1;
@@ -482,6 +521,15 @@ fn finish(c: &mut Conn) {
     reset(c);
 }
 
+/// Stop writing the delivery being written (the connection is gone).
+fn abandon(c: &mut Conn) {
+    if let Some(w) = c.writing.take() {
+        if w.pend.kind == Kind::Return {
+            STORE.free(w.pend.handle);
+        }
+    }
+}
+
 /// No connection (field by field: the whole is too big for the stack).
 fn reset(c: &mut Conn) {
     if let Some(Asked::Publish { handle, .. }) = c.retry {
@@ -498,7 +546,16 @@ fn reset(c: &mut Conn) {
     for x in c.consumers.iter_mut() {
         x.used = false;
     }
-    (c.phead, c.plen, c.writing, c.written, c.alen) = (0, 0, None, 0, 0);
+    // Returned messages not yet written are still ours.
+    for i in 0..c.plen {
+        let p = c.pending[(c.phead + i) % PENDING];
+        if p.kind == Kind::Return {
+            STORE.free(p.handle);
+        }
+    }
+    abandon(c);
+    (c.phead, c.plen, c.sync, c.written, c.alen) = (0, 0, 0, 0, 0);
+    (c.heartbeat, c.last_in, c.last_out) = (0, 0, 0);
     (c.wait, c.retry, c.stalled) = (None, None, false);
 }
 
@@ -576,6 +633,7 @@ fn flush(c: &mut Conn) {
             Ok(_) => {
                 sent += n;
                 c.unacked += n;
+                c.last_out = rt::time();
             }
             Err(Error::Full) => c.tcp_full = true,
             Err(_) => {
@@ -634,22 +692,24 @@ fn fill(c: &mut Conn) {
         let p = c.pending[c.phead];
         c.phead = (c.phead + 1) % PENDING;
         c.plen -= 1;
+        if p.kind != Kind::Deliver {
+            c.sync -= 1;
+        }
         if !open(c, p.channel) {
-            // Its channel closed: the broker took it back.
-            if !p.get {
-                c.written += 1;
-            }
+            // Its channel closed: the broker took deliveries back.
+            dropped(c, p);
+            continue;
+        }
+        if let Kind::Confirm = p.kind {
+            method(c, p.channel, &Method::BasicAck { delivery_tag: p.tag, multiple: false });
             continue;
         }
         let Some(meta) = STORE.meta(p.handle) else {
-            if !p.get {
-                c.written += 1;
-            }
+            dropped(c, p);
             continue;
         };
-        let tag = match p.get {
-            true => None,
-            false => match c.consumers.iter().find(|x| x.used && x.id == p.consumer && x.channel == p.channel) {
+        let consumer = match p.kind {
+            Kind::Deliver => match c.consumers.iter().find(|x| x.used && x.id == p.consumer && x.channel == p.channel) {
                 Some(x) => Some(x.tag),
                 None => {
                     // Cancelled meanwhile: give it back.
@@ -658,10 +718,12 @@ fn fill(c: &mut Conn) {
                     continue;
                 }
             },
+            _ => None,
         };
-        let m = match &tag {
-            None => Method::BasicGetOk { delivery_tag: p.tag, redelivered: p.redelivered, exchange: meta.exchange, key: meta.key, message_count: p.remaining },
-            Some(t) => Method::BasicDeliver { tag: t.get(), delivery_tag: p.tag, redelivered: p.redelivered, exchange: meta.exchange, key: meta.key },
+        let m = match (p.kind, &consumer) {
+            (Kind::Deliver, Some(t)) => Method::BasicDeliver { tag: t.get(), delivery_tag: p.tag, redelivered: p.redelivered, exchange: meta.exchange, key: meta.key },
+            (Kind::Return, _) => Method::BasicReturn { code: p.tag as u16, text: text(p.tag as u16), exchange: meta.exchange, key: meta.key },
+            _ => Method::BasicGetOk { delivery_tag: p.tag, redelivered: p.redelivered, exchange: meta.exchange, key: meta.key, message_count: p.remaining },
         };
         let mut w = Writer::new(&mut c.out[c.olen..]);
         w.method(p.channel, &m);
@@ -675,12 +737,28 @@ fn fill(c: &mut Conn) {
 
 /// A delivery is written.
 fn delivered(c: &mut Conn, p: Pend) {
-    if !p.get {
-        c.written += 1;
+    match p.kind {
+        Kind::Deliver => c.written += 1,
+        // Returned messages are ours until written.
+        Kind::Return => {
+            STORE.free(p.handle);
+        }
+        _ => {}
     }
     if p.no_ack && c.alen < PENDING {
         c.acks[c.alen] = (p.channel, p.tag);
         c.alen += 1;
+    }
+}
+
+/// Something to write that will not be written.
+fn dropped(c: &mut Conn, p: Pend) {
+    match p.kind {
+        Kind::Deliver => c.written += 1,
+        Kind::Return => {
+            STORE.free(p.handle);
+        }
+        _ => {}
     }
 }
 
@@ -707,7 +785,7 @@ fn input(k: usize, c: &mut Conn) {
         if !matches!(c.phase, Phase::Start | Phase::Tune | Phase::Open | Phase::Running | Phase::Closing) {
             return;
         }
-        if c.wait.is_some() || c.retry.is_some() || c.broker_full || c.stalled || CTL_MAX - c.clen < CONTROL_ROOM {
+        if c.wait.is_some() || c.retry.is_some() || c.sync > 0 || c.broker_full || c.stalled || CTL_MAX - c.clen < CONTROL_ROOM {
             return;
         }
         // SAFETY: the buffer is not written while this frame is handled.
@@ -754,7 +832,8 @@ fn start(c: &mut Conn) {
 fn login(response: &[u8]) -> bool {
     let mut parts = response.split(|&b| b == 0);
     let (_authz, user, pass) = (parts.next(), parts.next(), parts.next());
-    user == Some(b"guest") && pass == Some(b"guest") && parts.next().is_none()
+    let (Some(user), Some(pass), None) = (user, pass, parts.next()) else { return false };
+    crate::users::check(user, pass)
 }
 
 fn frame(c: &mut Conn, kind: u8, ch: u16, payload: &[u8]) -> Step {
@@ -823,10 +902,11 @@ fn connection_method(c: &mut Conn, m: Method) -> Step {
                 connection_error(c, code::ACCESS_REFUSED, class, id);
                 return Step::Next;
             }
-            method(c, 0, &Method::ConnectionTune { channel_max: CHANNEL_MAX, frame_max: FRAME_MIN as u32, heartbeat: 0 });
+            method(c, 0, &Method::ConnectionTune { channel_max: CHANNEL_MAX, frame_max: FRAME_MIN as u32, heartbeat: HEARTBEAT });
             c.phase = Phase::Tune;
         }
-        (Phase::Tune, Method::ConnectionTuneOk { channel_max, frame_max, .. }) => {
+        (Phase::Tune, Method::ConnectionTuneOk { channel_max, frame_max, heartbeat }) => {
+            c.heartbeat = heartbeat.min(HEARTBEAT) as u64 * c.timebase;
             let fm = if frame_max == 0 { FRAME_MIN } else { frame_max as usize };
             if fm != FRAME_MIN {
                 // We offered 4096, the smallest any peer must take.
@@ -913,6 +993,10 @@ fn channel_method(c: &mut Conn, ch: u16, m: Method) -> Step {
             let flags = flag(if_unused, DELETE_IF_UNUSED) | flag(if_empty, DELETE_IF_EMPTY);
             ask_names(c, &[queue], Asked::DeleteQueue { ch, no_wait }, |names| Request::DeleteQueue { flags, names })
         }
+        Method::BasicQos { prefetch_size: 1.., .. } => {
+            connection_error(c, code::NOT_IMPLEMENTED, class, id);
+            Step::Next
+        }
         Method::BasicQos { prefetch_count, .. } => {
             if !one_way(c, Request::Qos { channel: chw, prefetch: prefetch_count as u64 }) {
                 return Step::Hold;
@@ -930,6 +1014,18 @@ fn channel_method(c: &mut Conn, ch: u16, m: Method) -> Step {
         Method::BasicCancel { tag, no_wait } => {
             c.ctx.set(tag);
             ask_names(c, &[tag], Asked::Cancel { ch, no_wait }, |names| Request::Cancel { channel: chw, names })
+        }
+        Method::BasicPublish { immediate: true, .. } => {
+            // As RabbitMQ.
+            connection_error(c, code::NOT_IMPLEMENTED, class, id);
+            Step::Next
+        }
+        Method::ConfirmSelect { no_wait } => {
+            c.channels[ch as usize - 1].confirm = true;
+            if !no_wait {
+                method(c, ch, &Method::ConfirmSelectOk);
+            }
+            Step::Next
         }
         Method::BasicPublish { exchange, key, mandatory, .. } => {
             let chan = &mut c.channels[ch as usize - 1];
@@ -1027,7 +1123,11 @@ fn header(c: &mut Conn, ch: u16, payload: &[u8]) -> Step {
             }
         }
         Err(StoreError::Full) => {
-            // Wait for room (a tick looks again).
+            // Wait for room: the broker says when there is (a tick looks
+            // again too).
+            if !one_way(c, Request::Stalled {}) {
+                return Step::Hold;
+            }
             c.stalled = true;
             Step::Hold
         }
@@ -1175,11 +1275,26 @@ fn answered(c: &mut Conn, asked: Asked, d: &Delivery) {
             }
         }
         Asked::Publish { ch, handle } => match a {
-            Answer::Ok { a: 0, .. } => {
-                // No queue took it (mandatory returns come in step 5).
-                STORE.free(handle);
+            Answer::Ok { a: queues, .. } => {
+                let chan = &mut c.channels[ch as usize - 1];
+                let returned = queues == 0 && chan.mandatory;
+                let seq = chan.confirm.then(|| {
+                    chan.seq += 1;
+                    chan.seq
+                });
+                if returned {
+                    push(c, Pend { kind: Kind::Return, channel: ch, consumer: 0, tag: code::NO_ROUTE as u64, handle, redelivered: false, remaining: 0, no_ack: false });
+                } else if queues == 0 {
+                    // No queue took it, and nobody wants it back.
+                    STORE.free(handle);
+                }
+                match seq {
+                    // The confirm comes after the return.
+                    Some(seq) if returned => push(c, Pend { kind: Kind::Confirm, channel: ch, consumer: 0, tag: seq, handle, redelivered: false, remaining: 0, no_ack: false }),
+                    Some(seq) => method(c, ch, &Method::BasicAck { delivery_tag: seq, multiple: false }),
+                    None => {}
+                }
             }
-            Answer::Ok { .. } => {}
             Answer::Refused { code } if code == FULL => c.retry = Some(asked),
             _ => {
                 STORE.free(handle);
@@ -1188,7 +1303,7 @@ fn answered(c: &mut Conn, asked: Asked, d: &Delivery) {
         },
         Asked::Get { ch, no_ack } => match a {
             Answer::Ok { a: tag, b: handle, c: redelivered, d: remaining, .. } => {
-                push(c, Pend { get: true, channel: ch, consumer: 0, tag, handle: Handle(handle as u32), redelivered: redelivered != 0, remaining: remaining as u32, no_ack });
+                push(c, Pend { kind: Kind::Get, channel: ch, consumer: 0, tag, handle: Handle(handle as u32), redelivered: redelivered != 0, remaining: remaining as u32, no_ack });
             }
             Answer::Empty {} => method(c, ch, &Method::BasicGetEmpty),
             _ => channel_error(c, ch, refused.unwrap_or(code::INTERNAL_ERROR), 60, 70),
@@ -1202,15 +1317,37 @@ fn answered(c: &mut Conn, asked: Asked, d: &Delivery) {
     }
 }
 
+/// A tick: send a heartbeat if we have been quiet for half the interval;
+/// a client quiet for two intervals is gone.
+fn beat(c: &mut Conn) {
+    if c.heartbeat == 0 || !matches!(c.phase, Phase::Open | Phase::Running | Phase::Closing) {
+        return;
+    }
+    let now = rt::time();
+    if now.saturating_sub(c.last_in) > 2 * c.heartbeat {
+        (c.olen, c.clen) = (0, 0);
+        abandon(c);
+        c.phase = Phase::Ending;
+        return;
+    }
+    if now.saturating_sub(c.last_out) >= c.heartbeat / 2 && c.clen + 8 <= CTL_MAX {
+        c.ctl[c.clen..c.clen + 8].copy_from_slice(&[FRAME_HEARTBEAT, 0, 0, 0, 0, 0, 0, amqp::wire::FRAME_END]);
+        c.clen += 8;
+        // Counted as sent once it is handed to the stack.
+        c.last_out = now;
+    }
+}
+
 /// Forget the waiting deliveries of channel `ch`.
 fn drop_pending(c: &mut Conn, ch: u16) {
     let mut kept = 0;
     for i in 0..c.plen {
         let p = c.pending[(c.phead + i) % PENDING];
         if p.channel == ch {
-            if !p.get {
-                c.written += 1;
+            if p.kind != Kind::Deliver {
+                c.sync -= 1;
             }
+            dropped(c, p);
         } else {
             c.pending[(c.phead + kept) % PENDING] = p;
             kept += 1;

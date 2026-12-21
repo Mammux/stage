@@ -16,6 +16,9 @@ use rt::protocols::amqp::{DELETE_IF_EMPTY, DELETE_IF_UNUSED, QUEUE_AUTO_DELETE, 
 
 use crate::{BROKER_MORE, CHUNKS, OWNER, STORE};
 
+/// Free chunks that make room for any message (64 KiB and its header).
+const ROOM: usize = crate::MAX_BODY / amqp::store::CHUNK + 2;
+
 /// Deliveries per handler run.
 const BUDGET: usize = 64;
 
@@ -71,6 +74,8 @@ struct State {
     me: CapSlot,
     /// A `#more` is on its way.
     more: bool,
+    /// Owners waiting for room in the store (a bit each).
+    stalled: u64,
 }
 
 /// All zero bytes: no space in the program file.
@@ -87,6 +92,7 @@ fn st() -> &'static mut State {
         ready: false,
         me: NO_CAP,
         more: false,
+        stalled: 0,
     })
 }
 
@@ -108,6 +114,14 @@ pub fn handle(d: &'static Delivery) {
         if (owner as usize) < MAX_OWNERS {
             request(s, owner, d);
         }
+    }
+    if s.stalled != 0 && STORE.free_chunks() >= ROOM {
+        for o in 0..MAX_OWNERS {
+            if s.stalled & 1 << o != 0 && s.outs.owners[o] != NO_CAP {
+                let _ = rt::send(s.outs.owners[o], NO_CAP, &FromBroker::Room {}.encode().message);
+            }
+        }
+        s.stalled = 0;
     }
     if s.broker.pump(BUDGET, &mut s.outs) && !s.more && s.me != NO_CAP {
         s.more = rt::send(s.me, NO_CAP, &Message::new(tag!("more"))).is_ok();
@@ -284,6 +298,7 @@ fn request(s: &mut State, owner: Owner, d: &Delivery) {
             let o = &mut s.outs.out[owner as usize];
             *o = o.saturating_sub(count.min(u16::MAX as u64) as u16);
         }
+        Request::Stalled {} => s.stalled |= 1 << owner,
         Request::Bye {} => {
             b.close_owner(owner, &mut s.outs);
             s.outs.out[owner as usize] = 0;

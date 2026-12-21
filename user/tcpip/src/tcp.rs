@@ -130,8 +130,9 @@ pub struct Tcb {
     snd_max: u32,
     rcv_nxt: u32,
     peer_wnd: u32,
-    /// The window we last offered.
+    /// The window we last offered, and `rcv_nxt` then.
     adv_wnd: u32,
+    adv_at: u32,
     /// How many more bytes the client is ready for: the window we offer.
     credit: u32,
     cwnd: u32,
@@ -1004,6 +1005,7 @@ impl Stack {
         c.ack_delayed = false;
         let wnd = c.credit.min(u16::MAX as u32);
         c.adv_wnd = wnd;
+        c.adv_at = c.rcv_nxt;
         let (ip, l, r, rcv) = (c.ip, c.lport, c.rport, c.rcv_nxt);
         self.tcp_segment(ip, l, r, seq, rcv, flags, wnd as u16, data);
     }
@@ -1089,6 +1091,15 @@ impl Stack {
 
     /// Where connection `i`'s events go, and the credit they use: its
     /// route's if it has one, else its listener's.
+    /// A connection a program's listener accepted and has not routed yet:
+    /// its events wait for the `#route` (which the program sends once it
+    /// has an actor for it), so the listener gets only `#accepted` and
+    /// may hold credit for several at once.
+    fn held(i: usize) -> bool {
+        let c = tcb(i);
+        c.route == 0 && c.owner != 0
+    }
+
     fn target(&mut self, i: usize) -> (CapSlot, &mut i64) {
         match tcb(i).route {
             0 => {
@@ -1106,6 +1117,9 @@ impl Stack {
     fn take_credit(&mut self, i: usize) -> bool {
         if let Some(r) = self.ring_of(i) {
             return self.ring_room(r);
+        }
+        if Self::held(i) {
+            return false;
         }
         let (_, credit) = self.target(i);
         if *credit <= 0 {
@@ -1265,6 +1279,10 @@ impl Stack {
     fn tell_closed(&mut self, i: usize) {
         if let Some(r) = self.ring_of(i) {
             return self.ring_closed(r, i);
+        }
+        if Self::held(i) {
+            tcb(i).pend_closed = true;
+            return self.wait_pending(i);
         }
         let (cap, credit) = self.target(i);
         if *credit != i64::MAX {
@@ -1810,6 +1828,7 @@ impl Stack {
         c.peer_wnd = wnd;
         c.credit = WINDOW as u32;
         c.adv_wnd = WINDOW as u32;
+        c.adv_at = seq;
         c.mss = mss.min(MSS as u16);
         c.cwnd = 10 * c.mss as u32;
         c.ssthresh = 64 * 1024;
@@ -1875,8 +1894,12 @@ impl Stack {
     pub fn tcp_read(&mut self, i: usize, n: u64) {
         let c = tcb(i);
         c.credit = (c.credit as u64 + n).min(u16::MAX as u64) as u32;
-        // Tell a peer we had slowed down that it may go on.
-        if c.adv_wnd < WINDOW as u32 / 2 && c.credit >= WINDOW as u32 / 2 {
+        // Tell a peer we had slowed down that it may go on: the window it
+        // still sees is what we last offered less what it sent since.
+        // (Waiting for a delayed acknowledgement here stalls a sender that
+        // has used its window for 100 ms.)
+        let left = c.adv_wnd.saturating_sub(c.rcv_nxt.wrapping_sub(c.adv_at));
+        if left < WINDOW as u32 / 2 && c.credit >= WINDOW as u32 / 2 {
             self.ack_now(i);
         }
     }

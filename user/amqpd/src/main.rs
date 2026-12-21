@@ -22,12 +22,14 @@
 
 mod broker;
 mod conn;
+mod users;
 
 use core::fmt::Write;
 
 use amqp::store::Store;
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Message, NO_CAP, REPLY_NEW};
 use rt::net::{accepted, event_of, Listener};
+use rt::exec::Executor;
 use rt::program::{Caps, Started};
 use rt::team::{Event, Restart, Team};
 
@@ -55,6 +57,13 @@ pub const OWNER: u64 = 1 << 63 | 1 << 40;
 
 /// How often the main actor ticks the connection actors.
 const TICK_MS: u64 = 250;
+
+static mut EXEC: Executor<1, 1024> = Executor::new();
+
+fn exec() -> &'static mut Executor<1, 1024> {
+    // SAFETY: only the main actor uses it.
+    unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
+}
 
 static mut TEAM: Team<{ CONNS + 1 }> = Team::new();
 
@@ -114,10 +123,22 @@ fn fail(why: &str) {
     m().running = false;
 }
 
-/// Start once the start message and the capabilities are in.
-fn begin() {
+/// Start once the start message and the capabilities are in: read the
+/// users file, then start the team.
+async fn begin() {
     let m = m();
-    let Some(start) = m.start else { return };
+    let Some(mut start) = m.start else { return };
+    if let Some(data) = m.caps.data() {
+        match users::load(data).await {
+            Ok(0) => {}
+            Ok(n) => {
+                let _ = write!(start.console, "amqpd: {} user(s) in data/amqpd/users\r\n", n);
+            }
+            Err(e) => {
+                let _ = write!(start.console, "amqpd: could not read data/amqpd/users: {:?}\r\n", e);
+            }
+        }
+    }
     let Some(l) = m.caps.listener() else { return fail("no listen(5672) grant") };
     if !m.caps.workers.ready() || m.caps.workers.timer == NO_CAP {
         return fail("no workers or timer grant");
@@ -143,15 +164,16 @@ fn arm() {
     m.alarm = rt::send(m.caps.workers.timer, REPLY_NEW, &after).unwrap_or(0);
 }
 
-/// Listen once the broker is up (with one message of credit: one
-/// `#accepted` at a time).
+/// Listen once the broker is up, with credit for an `#accepted` per
+/// connection actor (a program listener's connections send no events
+/// until they are routed).
 fn listen() {
     let m = m();
     let Some(l) = m.listener else { return };
     if m.listen_ask != 0 {
         return;
     }
-    let mut msg = Message::with(tag!("listen"), [l.port as u64, 1]);
+    let mut msg = Message::with(tag!("listen"), [l.port as u64, CONNS as u64]);
     msg.caps[0] = l.events;
     m.listen_ask = rt::send(l.stack, REPLY_NEW, &msg).unwrap_or(0);
 }
@@ -205,7 +227,8 @@ fn accept(c: rt::net::Conn) {
         m.refused += 1;
         return close(c);
     };
-    let mut take = Message::with(tag!("take"), [c.badge, c.ip as u64, c.port as u64]);
+    let timebase = m.start.map_or(10_000_000, |s| s.timebase);
+    let mut take = Message::with(tag!("take"), [c.badge, c.ip as u64, c.port as u64, timebase]);
     take.caps[0] = c.cap;
     let Ok(t) = rt::send(team().cap(i), REPLY_NEW, &take) else { return close(c) };
     m.slots[i] = Slot { busy: true, route: 0, conn: c.cap, take: t };
@@ -275,13 +298,13 @@ fn ended(i: usize, d: &Delivery) {
 
 fn main_handle(d: &'static Delivery) {
     let m = m();
-    if m.caps.take(d) {
+    if exec().deliver(d) || m.caps.take(d) {
         return;
     }
     if m.start.is_none() {
         if let Some(Ok(s)) = Started::from(d).map(Started::keep) {
             m.start = Some(s);
-            begin();
+            let _ = exec().spawn(begin());
         }
         return;
     }
@@ -352,7 +375,7 @@ fn handle(state: usize, d: &'static Delivery) {
     }
 }
 
-// What it needs from the root actor: actors of its own, the timer, and
-// the right to listen on its port.
-rt::manifest!(workers, timer, listen(5672));
+// What it needs from the root actor: actors of its own, the timer, its
+// data directory (the users file) and the right to listen on its port.
+rt::manifest!(workers, timer, data, listen(5672));
 rt::entry!(_start, handle);

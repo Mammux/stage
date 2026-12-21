@@ -72,6 +72,10 @@ crate::messages! {
         /// closes and its exclusive queues go. Answered once nothing more
         /// will be sent to it.
         Bye("bye") {},
+        /// The store had no room for the owner's message: send
+        /// [`FromBroker::Room`] once a whole largest message fits.
+        /// One-way.
+        Stalled("stalled") {},
     }
 }
 
@@ -97,6 +101,8 @@ crate::messages! {
         /// A one-way request failed: close the channel with `code`
         /// (`method` is class << 16 | method of the request).
         ChannelError("channel_error") { word channel @ 0, word code @ 1, word method @ 2 },
+        /// After `Stalled`: the store has room again.
+        Room("room") {},
     }
 }
 
