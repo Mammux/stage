@@ -32,7 +32,7 @@
 //! relay before it kills the link's guest domain.
 
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
-use rt::console::Request as Console;
+use rt::console::{Request as Console, Response as ConsoleResponse};
 use rt::domain::SpawnRequest;
 use rt::println;
 use rt::program::{Args, Request as Program};
@@ -206,7 +206,7 @@ fn relay(i: usize, d: &Delivery) {
         }
         if s.fwd == d.badge {
             s.fwd = 0;
-            if d.kind == kind::BROKEN || d.tag != tag!("ok") {
+            if !matches!(ConsoleResponse::decode(d, &[]), Ok(ConsoleResponse::Ok)) {
                 return console_gone(i);
             }
         } else {
@@ -257,25 +257,27 @@ fn relay(i: usize, d: &Delivery) {
             let _ = rt::drop_cap(actor);
             pump(i);
         }
-        CON if d.tag == tag!("write") => {
-            // SAFETY: the payload belongs to this delivery.
-            let data = unsafe { d.payload() };
-            let n = data.len().min(BUF - s.len);
-            s.buf[s.len..s.len + n].copy_from_slice(&data[..n]);
-            s.len += n;
-            s.lost += (data.len() - n) as u64;
-            pump(i);
-        }
-        CON if d.tag == tag!("flush") => {
-            match (s.flushes.iter().position(|c| *c == NO_CAP), rt::keep(d.reply)) {
-                (Some(k), Ok(r)) => s.flushes[k] = r,
-                (None, Ok(r)) => {
-                    let _ = rt::send(r, NO_CAP, &Message::new(tag!("ok")));
-                }
-                _ => {}
+        // SAFETY: the payload belongs to this delivery.
+        CON => match Console::decode(d, unsafe { d.payload() }) {
+            Ok(Some(Console::Write { data })) => {
+                let n = data.len().min(BUF - s.len);
+                s.buf[s.len..s.len + n].copy_from_slice(&data[..n]);
+                s.len += n;
+                s.lost += (data.len() - n) as u64;
+                pump(i);
             }
-            pump(i);
-        }
+            Ok(Some(Console::Flush)) => {
+                match (s.flushes.iter().position(|c| *c == NO_CAP), rt::keep(d.reply)) {
+                    (Some(k), Ok(r)) => s.flushes[k] = r,
+                    (None, Ok(r)) => {
+                        let _ = rt::respond(r, ConsoleResponse::Ok);
+                    }
+                    _ => {}
+                }
+                pump(i);
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -303,7 +305,7 @@ fn pump(i: usize) {
         return;
     }
     for c in s.flushes.iter_mut().filter(|c| **c != NO_CAP) {
-        let _ = rt::send(core::mem::replace(c, NO_CAP), NO_CAP, &Message::new(tag!("ok")));
+        let _ = rt::respond(core::mem::replace(c, NO_CAP), ConsoleResponse::Ok);
     }
     if s.ended {
         finish(i);

@@ -39,6 +39,7 @@
 use core::fmt::Write as _;
 
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
+use rt::console;
 use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, BORDER, TITLE_H};
 use rt::keymap::Keys;
 use rt::exec::{call, Executor};
@@ -589,13 +590,14 @@ fn term(_state: usize, d: &'static Delivery) {
     }
     let t = t();
     match (d.badge, d.tag) {
-        (TTY, x) if x == tag!("write") => {
-            // SAFETY: the payload belongs to this delivery.
-            t.write(unsafe { d.payload() });
-        }
-        (TTY, x) if x == tag!("flush") && d.is_request() => {
-            let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
-        }
+        // SAFETY: the payload belongs to this delivery.
+        (TTY, _) => match console::Request::decode(d, unsafe { d.payload() }) {
+            Ok(Some(console::Request::Write { data })) => t.write(data),
+            Ok(Some(console::Request::Flush)) => {
+                let _ = rt::respond(d.reply, console::Response::Ok);
+            }
+            _ => {}
+        },
         (BYE, x) if x == tag!("done") => {
             t.exited = true;
             t.write(b"\r\n[shell exited]\r\n");

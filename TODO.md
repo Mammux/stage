@@ -46,8 +46,6 @@ when a change leaves something out or an idea for later comes up.
   supervised; their peers hold their capabilities from boot.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
-* The console driver and the telnet and SSH terminal handlers still
-  match tags by hand instead of using typed protocols.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 

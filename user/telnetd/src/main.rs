@@ -32,6 +32,7 @@ use core::mem::MaybeUninit;
 
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::caretaker::{Caretaker, Revocable};
+use rt::console;
 use rt::exec::{ask, ask_buf, Executor};
 use rt::names::Names;
 use rt::println;
@@ -514,19 +515,21 @@ fn conn(_state: usize, d: &'static Delivery) {
                 c.held_closed = true;
             }
         }
-        (TTY, t) if t == tag!("write") => {
-            // SAFETY: the payload belongs to this delivery.
-            let p = unsafe { d.payload() };
-            for chunk in p.split_inclusive(|&b| b == IAC) {
-                out(chunk);
-                if chunk.last() == Some(&IAC) {
-                    out(&[IAC]);
+        // SAFETY: the payload belongs to this delivery.
+        (TTY, _) => match console::Request::decode(d, unsafe { d.payload() }) {
+            Ok(Some(console::Request::Write { data })) => {
+                for chunk in data.split_inclusive(|&b| b == IAC) {
+                    out(chunk);
+                    if chunk.last() == Some(&IAC) {
+                        out(&[IAC]);
+                    }
                 }
             }
-        }
-        (TTY, t) if t == tag!("flush") => {
-            let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
-        }
+            Ok(Some(console::Request::Flush)) => {
+                let _ = rt::respond(d.reply, console::Response::Ok);
+            }
+            _ => {}
+        },
         (BYE, t) if t == tag!("done") => {
             // The shell exited: what it wrote goes first, then FIN.
             flush();
