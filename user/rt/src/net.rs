@@ -27,6 +27,14 @@
 //! A connection the program does not close is reset when the program
 //! dies: the stack's next event to it fails, and the stack sends RST.
 //!
+//! A program whose manifest lists `listen(PORT)` gets a [`Listener`]
+//! (`Caps::listener`): [`Listener::listen`] starts listening on that port
+//! with some credit, each connection arrives as an `#accepted` that
+//! [`accepted`] turns into a [`Conn`], and [`Listener::credit`] gives the
+//! credit back. [`Conn::route`] sends one connection's events to another
+//! actor (one per connection, as `amqpd` does); [`event_of`] reads them
+//! there, whatever badge that actor's capability carries.
+//!
 //! ```ignore
 //! static mut INBOX: Inbox<{ rt::net::WINDOW }> = Inbox::new();
 //! // In the handler:
@@ -45,6 +53,7 @@
 use abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 
 use crate::program::SERVICE_EVENTS;
+use protocols::program::LISTEN_EVENTS;
 
 /// The receive window the stack gives each connection: bytes it delivers
 /// before [`Inbox::read`] makes room.
@@ -104,6 +113,45 @@ impl Net {
     }
 }
 
+/// The stack, as a program whose manifest lists `listen(PORT)` gets it:
+/// it may listen on `port` (and connect and ping, like [`Net`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Listener {
+    pub port: u16,
+    /// The stack, through a capability that may listen on `port` only.
+    pub stack: CapSlot,
+    /// The program itself (SEND and GRANT, badge `LISTEN_EVENTS`), the
+    /// listener the stack keeps.
+    pub events: CapSlot,
+}
+
+impl Listener {
+    /// Listen on the port. The stack sends `#accepted` and the events of
+    /// connections not yet routed elsewhere, using one message of
+    /// `credit` each (0: no limit), which [`credit`](Self::credit) gives
+    /// back. `Full` if another program listens there.
+    pub async fn listen(&self, credit: u64) -> Result<(), Error> {
+        let mut m = Message::with(tag!("listen"), [self.port as u64, credit]);
+        m.caps[0] = self.events;
+        crate::exec::call(self.stack, &m).await?;
+        Ok(())
+    }
+
+    /// Give `n` messages of credit back.
+    pub fn credit(&self, n: u64) {
+        let _ = crate::send(self.stack, NO_CAP, &Message::with(tag!("credit"), [self.port as u64, n]));
+    }
+}
+
+/// If `d` is the stack's `#accepted` for a [`Listener`]: the new
+/// connection (its capability kept), or why it could not be kept.
+pub fn accepted(d: &Delivery) -> Option<Result<Conn, Error>> {
+    if d.badge != LISTEN_EVENTS || d.tag != tag!("accepted") || d.caps[0] == NO_CAP {
+        return None;
+    }
+    Some(crate::keep(d.caps[0]).map(|cap| Conn { cap, badge: d.data[3], ip: d.data[1] as u32, port: d.data[2] as u16 }))
+}
+
 /// An open connection: its capability (each request through it names the
 /// connection) and the badge its events carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +172,28 @@ impl Conn {
             crate::exec::call_buf(self.cap, &Message::new(tag!("write")), part).await?;
         }
         Ok(())
+    }
+
+    /// Send this connection's events (`#data`, `#sent`, `#closed`) to
+    /// `holder` from now on, with 32 messages of credit of their own,
+    /// which the holder gives back with [`event_credit`](Self::event_credit).
+    pub async fn route(self, holder: CapSlot) -> Result<(), Error> {
+        let mut m = Message::new(tag!("route"));
+        m.caps[0] = holder;
+        crate::exec::call(self.cap, &m).await?;
+        Ok(())
+    }
+
+    /// Give `n` messages of event credit back (for a routed connection;
+    /// [`Inbox::take`] does this itself).
+    pub fn event_credit(self, n: u64) {
+        let _ = crate::send(self.cap, NO_CAP, &Message::with(tag!("credit"), [0, n]));
+    }
+
+    /// The program has dealt with `n` more received bytes: the stack may
+    /// send as many more ([`Inbox::read`] does this itself).
+    pub fn consumed(self, n: u64) {
+        let _ = crate::send(self.cap, NO_CAP, &Message::with(tag!("read"), [n]));
     }
 
     /// Send FIN once everything written is sent. The peer's bytes still
@@ -156,6 +226,13 @@ pub fn event(d: &Delivery) -> Option<(u64, Event<'_>)> {
     if d.badge != SERVICE_EVENTS {
         return None;
     }
+    event_of(d)
+}
+
+/// The connection event `d` is, whatever its badge (for an actor that a
+/// connection was routed to, which knows its own badges), with the badge
+/// of its connection.
+pub fn event_of(d: &Delivery) -> Option<(u64, Event<'_>)> {
     let e = match d.tag {
         // SAFETY: the payload belongs to this delivery.
         t if t == tag!("data") => Event::Data(unsafe { d.payload() }),

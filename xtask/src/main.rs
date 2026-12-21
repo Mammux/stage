@@ -144,18 +144,31 @@ fn telnet_port(port: u16) -> u16 {
     port + 3
 }
 
+/// The host port forwarded to the AMQP broker (guest TCP port 5672,
+/// `amqpd`): the echo port + 5.
+fn amqp_port(port: u16) -> u16 {
+    port + 5
+}
+
+/// The host port forwarded to guest TCP port 7000, where `nc -l`
+/// listens: the echo port + 6.
+fn listen_port(port: u16) -> u16 {
+    port + 6
+}
+
 /// The Unix socket of the network card in raw-frame mode:
 /// `STAGE_RAW_SOCKET`, or `target/net.sock`.
 fn raw_socket() -> PathBuf {
     env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
 }
 
-/// A port no one on the host is listening on, with the three after it
-/// free too (web server, SSH, telnet), for a test run.
+/// A port no one on the host is listening on, with the six after it
+/// free too (web server, SSH, telnet, link, AMQP, `nc -l`), for a test
+/// run.
 fn free_port() -> u16 {
     for _ in 0..20 {
         let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
-        if p < u16::MAX - 3 && (1..=3).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
+        if p < u16::MAX - 6 && (1..=6).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
             return p;
         }
     }
@@ -221,7 +234,7 @@ fn qemu_with(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&Pat
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23{extra}", http_port(port), ssh_port(port), telnet_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23,hostfwd=tcp:127.0.0.1:{}-:5672,hostfwd=tcp:127.0.0.1:{}-:7000{extra}", http_port(port), ssh_port(port), telnet_port(port), amqp_port(port), listen_port(port)),
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -1374,7 +1387,7 @@ fn nc_input() -> Vec<u8> {
 /// `run nc check`, then `run nc` to a listener on the host (10.0.2.2 is
 /// the host on QEMU's user network): it must send its line, print the
 /// answer and close once the host has.
-fn nc_check(_port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let r = (|| -> std::io::Result<String> {
         let l = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -1428,6 +1441,32 @@ fn nc_check(_port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => report.push_str("host: nc's connection ended after it crashed\n"),
             other => report.push_str(&format!("host: after nc crashed, the connection gave {other:?}\n")),
         }
+        // `nc -l` (manifest `listen(7000)`): connect to it through the
+        // forwarded port. slirp accepts the host's connect before the
+        // guest listens, and closes it if the guest has nobody there, so
+        // try until the greeting comes.
+        type_(b"run nc -l\r");
+        let t0 = Instant::now();
+        let (s, greeting) = loop {
+            if t0.elapsed() > Duration::from_secs(60) {
+                return Err(std::io::Error::other("nc -l never answered"));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", listen_port(base))) else { continue };
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut line = String::new();
+            if BufReader::new(s.try_clone()?).read_line(&mut line).is_ok_and(|n| n > 0) {
+                break (s, line);
+            }
+        };
+        report.push_str(&format!("host: nc -l said {:?}\n", greeting.trim_end()));
+        let mut w = s.try_clone()?;
+        w.write_all(b"hello, listener\n")?;
+        w.shutdown(std::net::Shutdown::Write)?;
+        let mut rest = Vec::new();
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let _ = (&s).read_to_end(&mut rest);
+        report.push_str("host: nc -l closed its side\n");
         // Give the shell a moment to print nc's last lines before netstat.
         std::thread::sleep(Duration::from_secs(1));
         Ok(report)
@@ -1554,9 +1593,9 @@ const TESTS: &[Test] = &[
     // anything but #connect and #ping.
     Test {
         args: "demo=net nc",
-        secs: 90,
+        secs: 150,
         input: nc_input,
-        expect: "root: run nc: grants console service net|nc: the stack refused #listen: true, #lossy: true|nc: ping 10.0.2.2: |nc: connected to 10.0.2.2:|hello from the host|nc: 24 byte(s) received, the peer closed|run: nc exited with code 0|host: nc sent \"hello from stage\"|host: nc closed its side|nc: crashing with the connection open|host: nc's connection ended after it crashed|2 connection(s) routed to a holder of their own, 0 route(s) in use, 1 reset because their holder died",
+        expect: "nc: the stack refused #listen: true, #lossy: true|nc: ping 10.0.2.2: |nc: connected to 10.0.2.2:|hello from the host|nc: 24 byte(s) received, the peer closed|run: nc exited with code 0|host: nc sent \"hello from stage\"|host: nc closed its side|nc: crashing with the connection open|host: nc's connection ended after it crashed|nc: the stack refused #listen on port 7001: true|root: run nc: grants console service net listen 7000|nc: listening on tcp port 7000|nc: accepted 10.0.2.2:|host: nc -l said \"hello from the listener\"|hello, listener|nc: 16 byte(s) received, the peer closed|host: nc -l closed its side|3 connection(s) routed to a holder of their own, 0 route(s) in use, 1 reset because their holder died",
         ready: "stage> ",
         check: None,
         net: Some(("", "stage> ", nc_check)),

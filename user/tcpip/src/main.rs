@@ -79,7 +79,11 @@
 //!   only `#connect` and `#ping`, and have `tcp::OWNER_CONNS` connections
 //!   open at once (`Full` past that; up to `tcp::MAX_OWNERS` such
 //!   clients). A connection whose holder has died (an event to it fails
-//!   with `Dead`: the program ended without closing it) is reset.
+//!   with `Dead`: the program ended without closing it) is reset. With
+//!   `LISTEN_BADGE` too (manifest `listen PORT`), it may also `#listen`
+//!   and give `#credit` on the port in badge bits 32 to 47; the
+//!   connections it accepts count against the same limit, and a dead
+//!   program's listener gives the port up to the next `#listen`.
 //! - `#lossy(n)`: for testing, throw away every `n`th TCP data segment
 //!   this stack sends (0 turns it off), so retransmission has work to do.
 #![no_std]
@@ -111,6 +115,19 @@ pub const STATS_BADGE: u64 = 1 << 61;
 /// connections per badge. Root mints it as `CLIENT | PROGRAM_BADGE | n`
 /// with a number of its own for each program.
 pub const PROGRAM_BADGE: u64 = 1 << 60;
+
+/// With `PROGRAM_BADGE`, the badge bit of a program that may also listen
+/// (manifest `listen PORT`): `#listen` and `#credit` on the port in badge
+/// bits 32 to 47 only. Root mints it as `CLIENT | PROGRAM_BADGE |
+/// LISTEN_BADGE | port << 32 | n`.
+pub const LISTEN_BADGE: u64 = 1 << 59;
+
+/// Whether a program client with badge `b` may send `d`: `#connect` and
+/// `#ping`, and with `LISTEN_BADGE`, `#listen` and `#credit` on its port.
+fn program_may(b: u64, d: &Delivery) -> bool {
+    let port = b >> 32 & 0xffff;
+    d.tag == tag!("connect") || d.tag == tag!("ping") || (b & LISTEN_BADGE != 0 && (d.tag == tag!("listen") || d.tag == tag!("credit")) && d.data[0] == port)
+}
 
 struct Pending {
     next_hop: u32,
@@ -653,7 +670,7 @@ fn handle(_state: usize, d: &Delivery) {
         return;
     }
     // A program may open connections and ping, nothing else.
-    if d.badge & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE && ![tag!("connect"), tag!("ping")].contains(&d.tag) {
+    if d.badge & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE && !program_may(d.badge, d) {
         if d.reply != NO_CAP {
             answer(d.reply, Err(Error::BadCap));
         }
@@ -735,7 +752,8 @@ fn handle(_state: usize, d: &Delivery) {
             }
         }
         t if t == tag!("listen") => {
-            let r = s.tcp_listen(d.data[0] as u16, d.caps[0], d.data[1]);
+            let owner = if d.badge & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE { d.badge } else { 0 };
+            let r = s.tcp_listen(d.data[0] as u16, d.caps[0], d.data[1], owner);
             if r.is_ok() {
                 println!("tcpip: tcp port {} has a listener", d.data[0]);
             }

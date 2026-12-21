@@ -300,6 +300,8 @@ pub struct Grants {
     /// `service NAME`: the services it gets, by index in
     /// `manifest::SERVICES`.
     services: [Option<usize>; rt::protocols::manifest::MAX_SERVICES],
+    /// `listen PORT`.
+    pub listen: Option<u16>,
 }
 
 impl Grants {
@@ -320,6 +322,12 @@ impl Grants {
                 g.services[k] = Some(manifest::SERVICES.iter().position(|s| s == n)?);
             }
         }
+        // A port below 1024 or one the system serves is refused like an
+        // unknown need.
+        g.listen = match m.listen {
+            Some(p) if !manifest::listen_allowed(p) => return None,
+            p => p,
+        };
         Some(g)
     }
 
@@ -351,6 +359,9 @@ impl Grants {
         if self.services.iter().flatten().any(|&s| manifest::SERVICES[s] == "net") {
             b |= g::NET;
         }
+        if self.listen.is_some() {
+            b |= g::LISTEN;
+        }
         let dirs = self.dirs.iter().filter(|d| d.1 > 0).count() as u32;
         b | dirs.min(3) << g::DIRS_SHIFT
     }
@@ -379,6 +390,9 @@ impl Grants {
         }
         for s in self.services.iter().flatten() {
             let _ = write!(l, " service {}", manifest::SERVICES[*s]);
+        }
+        if let Some(p) = self.listen {
+            let _ = write!(l, " listen {}", p);
         }
         l.flush();
     }
@@ -413,6 +427,9 @@ impl Grants {
         }
         for s in self.services.iter().flatten() {
             give_service(actor, *s)?;
+        }
+        if let Some(port) = self.listen {
+            give_listen(actor, port)?;
         }
         if !self.data && self.dirs.iter().all(|d| d.1 == 0) {
             return Ok(());
@@ -493,6 +510,48 @@ fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
     let _ = rt::drop_cap(events);
     if sent.is_err() {
         let _ = rt::drop_cap(service);
+        return Err("could not start it");
+    }
+    Ok(())
+}
+
+/// The stack's badge bit for a program that may also listen (`tcpip`'s
+/// `LISTEN_BADGE`), with the port in bits 32 to 47.
+const LISTEN_BADGE: u64 = 1 << 59;
+
+/// Give `actor` manifest `listen PORT` (`Setup::Listen`): a client
+/// capability to the stack's first shard that may listen on `port` (and
+/// connect and ping), and a capability to the program itself (badge
+/// `LISTEN_EVENTS`) to listen with.
+fn give_listen(actor: CapSlot, port: u16) -> Result<(), &'static str> {
+    use rt::abi::rights;
+    use rt::program::Setup;
+    use rt::protocols::program::LISTEN_EVENTS;
+    let stack = crate::boot::b().net_stack();
+    if stack == NO_CAP {
+        return Err("no network for it");
+    }
+    // SAFETY: root's handlers and tasks run on one hart at a time.
+    let n = unsafe {
+        let p = &mut *core::ptr::addr_of_mut!(PROGRAMS);
+        *p = (*p + 1) & 0xffff_ffff;
+        *p
+    };
+    let stack = crate::boot::client(stack, crate::boot::PROGRAM_BADGE | LISTEN_BADGE | (port as u64) << 32 | n);
+    if stack == NO_CAP {
+        return Err("could not start it");
+    }
+    let Ok(events) = rt::mint(actor, LISTEN_EVENTS, rights::SEND | rights::GRANT) else {
+        let _ = rt::drop_cap(stack);
+        return Err("could not start it");
+    };
+    let m = Setup::Listen { port: port as u64, stack, events }.encode();
+    let sent = rt::send(actor, NO_CAP, &m.message);
+    // As for a service: the stack capability moved, the events one was
+    // copied.
+    let _ = rt::drop_cap(events);
+    if sent.is_err() {
+        let _ = rt::drop_cap(stack);
         return Err("could not start it");
     }
     Ok(())

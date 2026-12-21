@@ -260,6 +260,10 @@ pub struct Listener {
     pub credit: i64,
     /// The socket ring that stands for the listener, or `NO_RING`.
     pub ring: u8,
+    /// For a program's listener (manifest `listen PORT`), its client
+    /// badge: its connections count against that program's
+    /// `OWNER_CONNS`. 0 for the system's own.
+    pub owner: u64,
 }
 
 /// The big tables are separate zero-initialised statics, so they live in
@@ -351,7 +355,7 @@ pub struct Tcp {
 impl Tcp {
     pub const fn new() -> Tcp {
         Tcp {
-            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING }; MAX_LISTENERS],
+            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0 }; MAX_LISTENERS],
             routes: [Route { cap: NO_CAP, credit: 0 }; MAX_ROUTES],
             routed: 0,
             connects: [Connect { conn: 0, gen: 0, reply: NO_CAP }; MAX_CONNECTS],
@@ -1275,7 +1279,9 @@ impl Stack {
     /// nobody is left to read or close it.
     fn send_failed(&mut self, i: usize, e: Error) {
         let c = tcb(i);
-        if e != Error::Dead || c.route == 0 || c.doomed {
+        // A program's connection (one it opened, or one its listener
+        // accepted) has nobody else to close it either.
+        if e != Error::Dead || (c.route == 0 && c.owner == 0) || c.doomed {
             return;
         }
         c.doomed = true;
@@ -1774,12 +1780,23 @@ impl Stack {
         let l = self.listener_for(dport)?;
         let ring = self.tcp.listeners[l].ring;
         let room = if ring != NO_RING { self.ring_accepts(ring as usize) } else { self.tcp.listeners[l].credit > 0 };
-        if !room {
+        // A program's listener: room in its connection limit too.
+        let owner = match self.tcp.listeners[l].owner {
+            0 => None,
+            b => Some((self.owner_slot(b), b)),
+        };
+        if !room || owner.is_some_and(|(o, _)| o.is_none()) {
             // No room to tell the listener: let the peer try again.
             self.tcp.no_credit += 1;
             return None;
         }
         let i = self.conn_alloc()?;
+        if let Some((Some(o), b)) = owner {
+            let ow = &mut self.tcp.owners[o];
+            ow.badge = b;
+            ow.conns += 1;
+            tcb(i).owner = o as u8 + 1;
+        }
         let c = tcb(i);
         c.state = State::Established;
         c.ip = src;
@@ -1817,9 +1834,13 @@ impl Stack {
         let mut m = Message::with(tag!("accepted"), [i as u64, src as u64, sport as u64, Self::badge(i)]);
         m.caps[0] = cap;
         let listener = self.tcp.listeners[l].cap;
-        let sent = rt::send(listener, NO_CAP, &m).is_ok();
+        let sent = rt::send(listener, NO_CAP, &m);
         let _ = rt::drop_cap(cap);
-        if !sent {
+        if sent == Err(Error::Dead) && self.tcp.listeners[l].owner != 0 {
+            // A program's listener that died: the port is free again.
+            self.unlisten(l);
+        }
+        if sent.is_err() {
             // The listener never heard of it: undo, and let the peer's
             // next segment try again.
             self.refund_credit(i);
@@ -1919,10 +1940,46 @@ impl Stack {
         self.tcp.routes.iter().filter(|r| r.cap != NO_CAP).count() as u64
     }
 
-    pub fn tcp_listen(&mut self, port: u16, cap: CapSlot, credit: u64) -> Result<(), Error> {
+    /// `#listen(port, credit)` with caps [listener]. `owner` is the
+    /// badge of a program client (`PROGRAM_BADGE | LISTEN_BADGE`), whose
+    /// connections count against its `OWNER_CONNS`. A port that a
+    /// program listens on is refused with `Full` unless that program has
+    /// died (a `#listener` notice to it fails): then the new listener
+    /// takes the port over. A program may not take a port the system
+    /// listens on.
+    pub fn tcp_listen(&mut self, port: u16, cap: CapSlot, credit: u64, owner: u64) -> Result<(), Error> {
+        if cap == NO_CAP {
+            return Err(Error::BadCap);
+        }
+        if let Some(l) = self.listener_for(port) {
+            let old = &self.tcp.listeners[l];
+            if old.owner != 0 {
+                if rt::send(old.cap, NO_CAP, &Message::with(tag!("listener"), [port as u64])) != Err(Error::Dead) {
+                    return Err(Error::Full);
+                }
+                self.unlisten(l);
+            } else if owner != 0 {
+                // The system's own port.
+                return Err(Error::Full);
+            }
+        }
         let slot = self.tcp.listeners.iter_mut().find(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
-        *slot = Listener { port, cap: rt::keep(cap)?, credit: if credit == 0 { i64::MAX } else { credit as i64 }, ring: NO_RING };
+        *slot = Listener { port, cap: rt::keep(cap)?, credit: if credit == 0 { i64::MAX } else { credit as i64 }, ring: NO_RING, owner };
         Ok(())
+    }
+
+    /// Forget listener `l` (a program's that died). Its connections that
+    /// were never routed elsewhere are reset by their next event.
+    fn unlisten(&mut self, l: usize) {
+        let old = core::mem::replace(&mut self.tcp.listeners[l], Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0 });
+        let _ = rt::drop_cap(old.cap);
+    }
+
+    /// The owner slot for program badge `b`: the one it has, or a free
+    /// one; `None` if it has `OWNER_CONNS` already or no slot is free.
+    fn owner_slot(&self, b: u64) -> Option<usize> {
+        let o = self.tcp.owners.iter().position(|o| o.conns > 0 && o.badge == b).or_else(|| self.tcp.owners.iter().position(|o| o.conns == 0))?;
+        (self.tcp.owners[o].conns < OWNER_CONNS).then_some(o)
     }
 
     /// `#credit(port, n)` from a listener.
