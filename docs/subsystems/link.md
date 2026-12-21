@@ -242,11 +242,4 @@ the `user` profile under the link's guest domain.
 
 ## Not done
 
-Signed binaries (a program from a pinned peer is trusted as a local
-file is: capabilities bound what it can do), per-peer budgets or a
-`run` right in `peers`, more than one program at a time per link,
-reconnection (link again by hand), a capability coming home as itself
-(`Yours`), three-party handoff (a capability from B that A passes to C
-still goes through A), buffer capabilities across a link, keys signed
-by a trusted signing key instead of listed one by one in `peers`,
-revoking a key without a new build, and rekeying a long-lived link.
+See [TODO.md](../../TODO.md#links-between-instances).

@@ -46,7 +46,7 @@ directions from its "Beyond milestone 8" section:
 | 14 | Real hardware | not started |
 
 Every pull request is listed in [docs/history/milestones.md](docs/history/milestones.md),
-and what is simplified or missing in [docs/history/limitations.md](docs/history/limitations.md).
+and what is not done yet, simplified or still to check in [TODO.md](TODO.md).
 
 ## Documentation
 
@@ -56,6 +56,7 @@ and what is simplified or missing in [docs/history/limitations.md](docs/history/
 | The concepts and interfaces as built | [docs/reference](docs/reference/): [concepts](docs/reference/concepts.md), [system calls](docs/reference/syscalls.md), [kernel services](docs/reference/kernel-services.md), [typed protocols](docs/reference/protocols.md), [the `rt` runtime](docs/reference/rt.md), [the GUI toolkit](docs/reference/ui.md), [demos and numbers](docs/reference/demos.md) |
 | Changing Stage | [CONTRIBUTING.md](CONTRIBUTING.md), [layout](docs/contributing/layout.md), [testing](docs/contributing/testing.md), [debugging](docs/contributing/debugging.md); AI agents also read [AGENTS.md](AGENTS.md) |
 | How each part works inside | [docs/subsystems](docs/subsystems/): [scheduler](docs/subsystems/scheduler.md), [traps and timer](docs/subsystems/traps-and-timer.md), [memory](docs/subsystems/memory.md), [user mode](docs/subsystems/user-mode.md), [lifecycle](docs/subsystems/lifecycle.md), [banker](docs/subsystems/banker.md), [boot](docs/subsystems/boot.md), [trace](docs/subsystems/trace.md), [storage](docs/subsystems/storage.md), [network](docs/subsystems/network.md), [links between instances](docs/subsystems/link.md), [remote shells](docs/subsystems/ssh.md), [GUI](docs/subsystems/gui.md) |
+| What is not done yet | [TODO.md](TODO.md): limitations, simplifications and future work, by area |
 | How Stage got here | [docs/history](docs/history/): [milestones and PRs](docs/history/milestones.md), [design documents](docs/history/design-docs.md), [design review 1](docs/history/design-review-1.md), [design review 2](docs/history/design-review-2.md), [web server build log](docs/history/web-server-steps.md), [SSH build log](docs/history/ssh-steps.md) |
 
 The design itself lives in the design document ("Actor OS on RISC-V — Rust
