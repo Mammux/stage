@@ -1,0 +1,15 @@
+[package]
+name = "stage-amqp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "AMQP 0-9-1 codec, message store and broker core for amqpd (no_std, host-tested)"
+
+[lib]
+name = "amqp"
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
