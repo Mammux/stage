@@ -106,6 +106,92 @@ crate::messages! {
     }
 }
 
+crate::messages! {
+    /// From root to the program that provides the `amqp` service
+    /// (`amqpd`'s main actor), through a capability badged
+    /// `program::PROVIDER`: a session for the program root is starting.
+    /// `events` reaches that program (badge `SERVICE_EVENTS`).
+    pub request enum Factory {
+        Session("session") { word program @ 0, cap events @ 0 },
+    }
+}
+
+crate::messages! {
+    /// The factory's answer: a SEND-only capability to the new session.
+    pub reply enum FactoryReply {
+        Session("session") { cap session @ 0 },
+        Error("error") { code code @ 0 },
+    }
+}
+
+crate::messages! {
+    /// A Stage program's requests to its session (manifest
+    /// `service("amqp")`, `rt::amqp`), through the SEND-only capability
+    /// root handed it. A session is one channel of the broker. Asks are
+    /// answered with [`Answer`] (an AMQP reply code in `Refused`), one at
+    /// a time; the others are one-way.
+    pub request enum Session<'a> {
+        /// As the broker's [`Request`] of the same name.
+        DeclareExchange("declare_exchange") { word passive @ 0, payload names },
+        DeleteExchange("delete_exchange") { word if_unused @ 0, payload names },
+        DeclareQueue("declare_queue") { word flags @ 0, payload names },
+        Bind("bind") { payload names },
+        Unbind("unbind") { payload names },
+        Purge("purge") { payload names },
+        DeleteQueue("delete_queue") { word flags @ 0, payload names },
+        /// Publish a message of `length` bytes (names exchange, key); its
+        /// body follows as [`Session::Body`]s. Answered once the body is
+        /// in: `Ok(queues, returned)`, `returned` 1 if no queue took a
+        /// `mandatory` message; `Refused(FULL)` if the store had no room
+        /// (the body is skipped; try again later).
+        Publish("publish") { word length @ 0, word mandatory @ 1, payload names },
+        /// Up to 2 KiB of the body of the message being published.
+        /// One-way.
+        Body("body") { payload data },
+        /// Consume from a queue (names queue), with at most `prefetch`
+        /// messages unacknowledged (0: the broker's default). Answered
+        /// `Ok(consumer)`.
+        Consume("consume") { word prefetch @ 0, word no_ack @ 1, payload names },
+        /// Answered `Ok(consumer)`, or `Ok(NONE)` if there was none.
+        Cancel("cancel") { word consumer @ 0 },
+        /// One message from a queue (names queue): `Ok(tag, length,
+        /// redelivered, remaining)`, its body following as an
+        /// [`Event::Delivery`] for consumer [`GET`]; or [`Answer::Empty`].
+        Get("get") { payload names },
+        /// One-way.
+        Ack("ack") { word tag @ 0, word multiple @ 1 },
+        /// One-way.
+        Nack("nack") { word tag @ 0, word multiple @ 1, word requeue @ 2 },
+        /// The program has room for `n` more events. One-way.
+        Credit("credit") { word n @ 0 },
+        /// End the session: unacknowledged messages go back to their
+        /// queues. Answered `Ok`.
+        Bye("bye") {},
+    }
+}
+
+crate::messages! {
+    /// A session's events to its program (badge `SERVICE_EVENTS`), at
+    /// most [`EVENT_CREDIT`] before the program gives credit back.
+    pub request enum Event<'a> {
+        /// A message for `consumer` (or [`GET`]): the first 2 KiB of its
+        /// `length` bytes; the rest follow at once as [`Event::Part`]s.
+        Delivery("delivery") { word consumer @ 0, word tag @ 1, word length @ 2, word redelivered @ 3, payload body },
+        /// More of the body of message `tag`.
+        Part("part") { word tag @ 0, payload body },
+        /// The consumer's queue was deleted.
+        Cancelled("cancelled") { word consumer @ 0 },
+        /// The session is over (the broker ended it).
+        Ended("session_ended") { word code @ 0 },
+    }
+}
+
+/// Events a session sends before its program gives credit back: one
+/// whole largest message (64 KiB in 2 KiB pieces).
+pub const EVENT_CREDIT: u64 = 32;
+/// The consumer of a [`Session::Get`]'s message.
+pub const GET: u64 = u64::MAX;
+
 /// `DeclareQueue` flags.
 pub const QUEUE_PASSIVE: u64 = 1;
 pub const QUEUE_EXCLUSIVE: u64 = 2;
@@ -183,5 +269,21 @@ mod tests {
         assert_eq!(Answer::decode(page.delivery(), page.payload()), Ok(Answer::Ok { a: 1, b: 2, c: 3, d: 4, name: b"\x01x" }));
         let page = delivery(tag!("ack"), kind::REQUEST, [1, 5, 0, 0, 0], &[]);
         assert_eq!(Request::decode(page.delivery(), &[]), Ok(Some(Request::Ack { channel: 1, tag: 5, multiple: 0 })));
+    }
+
+    #[test]
+    fn keeps_session_layout() {
+        let w = Factory::Session { program: 7, events: abi::CapSlot(3) }.encode();
+        assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("session"), 7, abi::CapSlot(3)));
+        let w = Session::Publish { length: 70_000, mandatory: 1, names: b"\x00\x01q" }.encode();
+        assert_eq!((w.message.tag, w.message.data[..2].to_vec(), w.payload), (tag!("publish"), [70_000, 1].to_vec(), &b"\x00\x01q"[..]));
+        let w = Session::Consume { prefetch: 16, no_ack: 0, names: b"\x01q" }.encode();
+        assert_eq!((w.message.tag, w.message.data[..2].to_vec()), (tag!("consume"), [16, 0].to_vec()));
+        let w = Event::Delivery { consumer: GET, tag: 4, length: 3000, redelivered: 1, body: b"hi" }.encode();
+        assert_eq!((w.message.tag, w.message.data[..4].to_vec(), w.payload), (tag!("delivery"), [GET, 4, 3000, 1].to_vec(), &b"hi"[..]));
+        let page = delivery(tag!("part"), kind::REQUEST, [4, 0, 0, 0, 0], b"rest");
+        assert_eq!(Event::decode(page.delivery(), page.payload()), Ok(Some(Event::Part { tag: 4, body: b"rest" })));
+        let page = delivery(tag!("credit"), kind::REQUEST, [32, 0, 0, 0, 0], &[]);
+        assert_eq!(Session::decode(page.delivery(), &[]), Ok(Some(Session::Credit { n: 32 })));
     }
 }

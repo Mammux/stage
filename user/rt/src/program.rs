@@ -282,6 +282,13 @@ impl Caps {
         self.services.iter().find(|s| s.0 == t && s.1 != NO_CAP).map(|s| s.1)
     }
 
+    /// The AMQP broker (manifest `service("amqp")`): a session of the
+    /// running `amqpd`, with the program's capability to itself for the
+    /// session's events.
+    pub fn amqp(&self) -> Option<crate::amqp::Amqp> {
+        crate::amqp::of(self.service("amqp")?, self.events)
+    }
+
     /// The network (manifest `service("net")`): a client of the TCP/IP
     /// stack that may open connections and ping, with the program's
     /// capability to itself for the connections' events.
@@ -330,6 +337,9 @@ macro_rules! manifest {
     };
     (@acc [$($acc:expr),*] listen($p:literal) $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* "listen ", $p, "\n"] $($($rest)*)?);
+    };
+    (@acc [$($acc:expr),*] provide($n:literal) $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* "provide ", $n, "\n"] $($($rest)*)?);
     };
     (@acc [$($acc:expr),*] service($n:literal) $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* "service ", $n, "\n"] $($($rest)*)?);

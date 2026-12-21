@@ -216,6 +216,14 @@ impl Client {
         }
     }
 
+    /// A queue's messages ready and consumers (a passive declare).
+    pub fn counts(&mut self, ch: u16, name: &str) -> Result<(u32, u32)> {
+        self.send(ch, &Method::QueueDeclare { queue: name.as_bytes(), passive: true, durable: false, exclusive: false, auto_delete: false, no_wait: false, arguments: Table::EMPTY })?;
+        let p = self.expect(ch, |m| matches!(m, Method::QueueDeclareOk { .. }))?;
+        let Ok(Method::QueueDeclareOk { message_count, consumer_count, .. }) = Method::decode(&p) else { unreachable!() };
+        Ok((message_count, consumer_count))
+    }
+
     pub fn bind(&mut self, ch: u16, queue: &str, exchange: &str, key: &str) -> Result<()> {
         self.send(ch, &Method::QueueBind { queue: queue.as_bytes(), exchange: exchange.as_bytes(), key: key.as_bytes(), no_wait: false, arguments: Table::EMPTY })?;
         self.expect(ch, |m| matches!(m, Method::QueueBindOk)).map(drop)

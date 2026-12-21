@@ -15,6 +15,7 @@
 //! | `dir PATH`    | `Setup::Dir`: a read-only view of directory `PATH`      |
 //! | `service NAME`| `Setup::Service`: a client capability for a system service |
 //! | `listen PORT` | `Setup::Listen`: the stack, for `#listen` on TCP port `PORT` only |
+//! | `provide NAME`| nothing: root asks this program for the sessions of service `NAME` |
 //!
 //! The services root knows (a name it does not know is refused like an
 //! unknown line):
@@ -22,6 +23,12 @@
 //! | name  | the program gets                                                |
 //! |-------|-----------------------------------------------------------------|
 //! | `net` | the TCP/IP stack, for `#connect` and `#ping` only (`rt::net`)   |
+//! | `amqp`| a session of the AMQP broker `amqpd` (`rt::amqp`), if it runs  |
+//!
+//! A service a program provides ([`PROVIDED`]) comes from the last
+//! program root ran whose manifest says `provide NAME`: root asks its main
+//! actor for a session for each program that needs the service
+//! (`protocols::amqp::Factory`).
 //!
 //! A program may listen on one port, 1024 or above and not one the
 //! system serves itself ([`listen_allowed`]); root refuses any other.
@@ -42,7 +49,10 @@ pub const MAX_SERVICES: usize = 2;
 pub const SERVICE_NAME_MAX: usize = 16;
 
 /// The services the root actor grants (see the table above).
-pub const SERVICES: &[&str] = &["net"];
+pub const SERVICES: &[&str] = &["net", "amqp"];
+
+/// The services a program may provide (`provide NAME`).
+pub const PROVIDED: &[&str] = &["amqp"];
 
 /// TCP ports the system serves itself, which no program may listen on:
 /// echo, SSH, telnet, the web server and links.
@@ -65,6 +75,7 @@ pub enum Need<'a> {
     Dir(&'a str),
     Service(&'a str),
     Listen(u16),
+    Provide(&'a str),
 }
 
 impl<'a> Need<'a> {
@@ -81,6 +92,7 @@ impl<'a> Need<'a> {
                 Some(("dir", p)) => Need::Dir(Some(p.trim()).filter(|p| !p.is_empty())?),
                 Some(("service", n)) => Need::Service(Some(n.trim()).filter(|n| valid_service(n))?),
                 Some(("listen", p)) => Need::Listen(p.trim().parse().ok().filter(|&p| p > 0)?),
+                Some(("provide", n)) => Need::Provide(Some(n.trim()).filter(|n| valid_service(n))?),
                 _ => return None,
             },
         })
@@ -106,6 +118,8 @@ pub enum Error {
     TooManyServices,
     /// More than one `listen` line.
     TooManyListens,
+    /// More than one `provide` line.
+    TooManyProvides,
 }
 
 /// A parsed manifest.
@@ -121,11 +135,13 @@ pub struct Manifest<'a> {
     pub services: [Option<&'a str>; MAX_SERVICES],
     /// `listen PORT`.
     pub listen: Option<u16>,
+    /// `provide NAME`.
+    pub provide: Option<&'a str>,
 }
 
 impl<'a> Manifest<'a> {
     /// No manifest: the console only.
-    pub const NONE: Manifest<'static> = Manifest { workers: false, timer: false, window: false, shells: false, observe: false, data: false, dirs: [None; MAX_DIRS], services: [None; MAX_SERVICES], listen: None };
+    pub const NONE: Manifest<'static> = Manifest { workers: false, timer: false, window: false, shells: false, observe: false, data: false, dirs: [None; MAX_DIRS], services: [None; MAX_SERVICES], listen: None, provide: None };
 
     /// Parse the text of a manifest section.
     pub fn parse(text: &'a [u8]) -> Result<Manifest<'a>, Error> {
@@ -156,6 +172,12 @@ impl<'a> Manifest<'a> {
                         return Err(Error::TooManyListens);
                     }
                     m.listen = Some(p);
+                }
+                Need::Provide(n) => {
+                    if m.provide.is_some_and(|q| q != n) {
+                        return Err(Error::TooManyProvides);
+                    }
+                    m.provide = Some(n);
                 }
             }
         }
@@ -188,6 +210,9 @@ impl<'a> Manifest<'a> {
         }
         if self.listen.is_some() {
             f("listen", None);
+        }
+        if let Some(n) = self.provide {
+            f("provide", Some(n));
         }
     }
 }
@@ -309,6 +334,9 @@ mod tests {
         assert_eq!(Manifest::parse(b"listen 70000\n"), Err(Error::Unknown));
         assert_eq!(Manifest::parse(b"listen 5672\nlisten 5673\n"), Err(Error::TooManyListens));
         assert_eq!(Manifest::parse(b"listen 5672\nlisten 5672\n").map(|m| m.listen), Ok(Some(5672)));
+        assert_eq!(Manifest::parse(b"provide amqp\n").map(|m| m.provide), Ok(Some("amqp")));
+        assert_eq!(Manifest::parse(b"provide amqp\nprovide net\n"), Err(Error::TooManyProvides));
+        assert_eq!(Manifest::parse(b"provide\n"), Err(Error::Unknown));
         assert_eq!(Manifest::parse(&[0xff]), Err(Error::NotUtf8));
         assert_eq!(Manifest::parse(b""), Ok(Manifest::NONE));
     }

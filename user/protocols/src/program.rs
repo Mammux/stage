@@ -106,6 +106,9 @@ pub const SERVICE_EVENTS: u64 = 1 << 63 | 0x5e7;
 /// [`Setup::Listen`]: the stack's `#accepted` (and the events of a
 /// connection not yet routed elsewhere) carry it.
 pub const LISTEN_EVENTS: u64 = 1 << 63 | 0x5e8;
+/// The badge of the capability root keeps to a program whose manifest
+/// says `provide NAME`, to ask it for sessions (`protocols::amqp::Factory`).
+pub const PROVIDER: u64 = 1 << 63 | 0x5e9;
 
 /// The badges a terminal's capabilities to itself carry for its shell:
 /// its console and tty (`#write`, `#flush`) and its report (`#done`).

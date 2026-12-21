@@ -11,7 +11,11 @@
 //!   deliveries to the connection actors;
 //! * 16 **connection actors** (members 1 to 16, [`conn`]) each speak AMQP
 //!   with one client at a time: they parse frames, ask the broker, and
-//!   write methods and messages back.
+//!   write methods and messages back;
+//! * 16 **session actors** (members 17 to 32, [`session`]) each serve one
+//!   Stage program whose manifest asks for `service("amqp")`: root asks
+//!   the main actor (manifest `provide("amqp")`) for a session when it
+//!   starts such a program.
 //!
 //! Message bodies never travel in messages: they live in one [`STORE`]
 //! of 2 KiB chunks that every actor of the domain shares (a lock-free
@@ -22,6 +26,7 @@
 
 mod broker;
 mod conn;
+mod session;
 mod users;
 
 use core::fmt::Write;
@@ -54,6 +59,13 @@ pub const FROM_BROKER: u64 = 1 << 63 | 0xa3_0002;
 pub const BROKER_MORE: u64 = 1 << 63 | 0xa3_0003;
 /// An owner's capability to the broker: this bit and the owner number.
 pub const OWNER: u64 = 1 << 63 | 1 << 40;
+/// A program's capability to its session: this bit, a number that
+/// changes with each session, and the session.
+pub const CLIENT: u64 = 1 << 63 | 1 << 41;
+/// Team members: the broker, the connection actors, the session actors.
+const MEMBERS: usize = 1 + CONNS + session::SESSIONS;
+/// The first session actor's member number (and owner number).
+const FIRST_SESSION: usize = CONNS + 1;
 
 /// How often the main actor ticks the connection actors.
 const TICK_MS: u64 = 250;
@@ -65,9 +77,9 @@ fn exec() -> &'static mut Executor<1, 1024> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
-static mut TEAM: Team<{ CONNS + 1 }> = Team::new();
+static mut TEAM: Team<MEMBERS> = Team::new();
 
-fn team() -> &'static mut Team<{ CONNS + 1 }> {
+fn team() -> &'static mut Team<MEMBERS> {
     // SAFETY: only the main actor touches the team, one delivery at a time.
     unsafe { &mut *core::ptr::addr_of_mut!(TEAM) }
 }
@@ -87,6 +99,19 @@ struct Slot {
 
 const SLOT: Slot = Slot { busy: false, route: 0, conn: NO_CAP, take: 0 };
 
+/// A session actor, as the main actor sees it.
+#[derive(Clone, Copy)]
+struct Seat {
+    /// The badge of the `#open` ask (answered when the session ends);
+    /// 0 when free.
+    open: u64,
+    /// The program's client badge, and the badge of our `#monitor` of it.
+    client: u64,
+    watch: u64,
+}
+
+const SEAT: Seat = Seat { open: 0, client: 0, watch: 0 };
+
 struct Main {
     caps: Caps,
     start: Option<Started>,
@@ -96,11 +121,13 @@ struct Main {
     alarm: u64,
     tick: u64,
     slots: [Slot; CONNS + 1],
+    seats: [Seat; session::SESSIONS],
+    sessions: u64,
     accepted: u64,
     refused: u64,
 }
 
-static mut MAIN: Main = Main { caps: Caps::new(), start: None, listener: None, listen_ask: 0, running: false, alarm: 0, tick: 0, slots: [SLOT; CONNS + 1], accepted: 0, refused: 0 };
+static mut MAIN: Main = Main { caps: Caps::new(), start: None, listener: None, listen_ask: 0, running: false, alarm: 0, tick: 0, slots: [SLOT; CONNS + 1], seats: [SEAT; session::SESSIONS], sessions: 0, accepted: 0, refused: 0 };
 
 fn m() -> &'static mut Main {
     // SAFETY: only the main actor (state 0) touches it.
@@ -145,7 +172,7 @@ async fn begin() {
     }
     STORE.init();
     team().add(_start, 1, Restart::Permanent);
-    for i in 1..=CONNS {
+    for i in 1..MEMBERS {
         team().add(_start, i as u64 + 1, Restart::Permanent);
     }
     team().limit(5, start.timebase);
@@ -205,7 +232,7 @@ fn broker_up() {
         msg.caps[0] = me;
         let _ = rt::send(b, NO_CAP, &msg);
     }
-    for i in 1..=CONNS {
+    for i in 1..MEMBERS {
         wire(i);
     }
     listen();
@@ -296,10 +323,55 @@ fn ended(i: usize, d: &Delivery) {
     }
 }
 
+/// Root asks for a session for a program it is starting
+/// (`protocols::amqp::Factory`): pick a free session actor, watch the
+/// program, open the session with a capability to the program, and
+/// answer with a SEND-only capability to the session.
+fn session(d: &Delivery) {
+    use rt::protocols::amqp::{Factory, FactoryReply};
+    let m = m();
+    let refuse = |d: &Delivery| {
+        let _ = rt::respond(d.reply, FactoryReply::Error { code: rt::protocols::Code::Full });
+    };
+    let Ok(Some(Factory::Session { events, .. })) = Factory::decode(d, &[]) else { return refuse(d) };
+    let free = (0..session::SESSIONS).find(|&k| m.seats[k].open == 0 && team().is_up(FIRST_SESSION + k));
+    let (Some(k), true) = (free, m.running && team().is_up(0)) else { return refuse(d) };
+    let i = FIRST_SESSION + k;
+    m.sessions += 1;
+    let client = CLIENT | (m.sessions & 0xff_ffff) << 8 | k as u64;
+    // The events capability has GRANT: each send copies it.
+    let mut open = Message::with(tag!("open"), [client]);
+    open.caps[0] = events;
+    let Ok(o) = rt::send(team().cap(i), REPLY_NEW, &open) else { return refuse(d) };
+    let watch = rt::protocols::domain::SpawnRequest::Monitor { actor: events }.encode();
+    let w = rt::send(m.caps.workers.spawn, REPLY_NEW, &watch.message).unwrap_or(0);
+    m.seats[k] = Seat { open: o, client, watch: w };
+    let Ok(cap) = rt::mint(team().cap(i), client, rights::SEND) else {
+        let _ = rt::send(team().cap(i), NO_CAP, &Message::with(tag!("end"), [client]));
+        return refuse(d);
+    };
+    if rt::respond(d.reply, FactoryReply::Session { session: cap }).is_err() {
+        let _ = rt::drop_cap(cap);
+        let _ = rt::send(team().cap(i), NO_CAP, &Message::with(tag!("end"), [client]));
+    }
+}
+
+/// Session `k` ended (its actor answered `#open`) or its actor died.
+fn session_ended(k: usize, d: &Delivery) {
+    m().seats[k] = SEAT;
+    let told = d.kind == kind::REPLY && d.tag == tag!("ok") && d.data[0] == 1;
+    if !told && team().is_up(0) {
+        let _ = rt::send(team().cap(0), NO_CAP, &Message::with(tag!("lost"), [(FIRST_SESSION + k) as u64]));
+    }
+}
+
 fn main_handle(d: &'static Delivery) {
     let m = m();
     if exec().deliver(d) || m.caps.take(d) {
         return;
+    }
+    if d.badge == rt::protocols::program::PROVIDER && d.is_request() {
+        return session(d);
     }
     if m.start.is_none() {
         if let Some(Ok(s)) = Started::from(d).map(Started::keep) {
@@ -347,14 +419,24 @@ fn main_handle(d: &'static Delivery) {
         if let Some(i) = (1..=CONNS).find(|&i| m.slots[i].take == d.badge) {
             return ended(i, d);
         }
+        if let Some(k) = (0..session::SESSIONS).find(|&k| m.seats[k].open == d.badge) {
+            return session_ended(k, d);
+        }
+        if let Some(k) = (0..session::SESSIONS).find(|&k| m.seats[k].watch == d.badge) {
+            // The program died: end its session.
+            m.seats[k].watch = 0;
+            let _ = rt::send(team().cap(FIRST_SESSION + k), NO_CAP, &Message::with(tag!("end"), [m.seats[k].client]));
+            return;
+        }
     }
     match team().handle(d) {
         Event::None => {}
         Event::Up(0) => broker_up(),
         Event::Up(i) => wire(i),
         Event::Down { member: 0, .. } => {
-            // Everything the broker knew is gone: so are the connections.
-            for i in 1..=CONNS {
+            // Everything the broker knew is gone: so are the connections
+            // and the sessions.
+            for i in 1..MEMBERS {
                 team().kill(i);
             }
         }
@@ -371,11 +453,13 @@ fn handle(state: usize, d: &'static Delivery) {
     match state {
         0 => main_handle(d),
         1 => broker::handle(d),
-        s => conn::handle(s - 1, d),
+        s if s - 1 <= CONNS => conn::handle(s - 1, d),
+        s => session::handle(s - 1 - FIRST_SESSION, d),
     }
 }
 
 // What it needs from the root actor: actors of its own, the timer, its
-// data directory (the users file) and the right to listen on its port.
-rt::manifest!(workers, timer, data, listen(5672));
+// data directory (the users file) and the right to listen on its port;
+// and it provides the `amqp` service to programs.
+rt::manifest!(workers, timer, data, listen(5672), provide("amqp"));
 rt::entry!(_start, handle);

@@ -302,6 +302,9 @@ pub struct Grants {
     services: [Option<usize>; rt::protocols::manifest::MAX_SERVICES],
     /// `listen PORT`.
     pub listen: Option<u16>,
+    /// `provide NAME`: the service it provides, by index in
+    /// `manifest::PROVIDED`.
+    provide: Option<usize>,
 }
 
 impl Grants {
@@ -328,6 +331,9 @@ impl Grants {
             Some(p) if !manifest::listen_allowed(p) => return None,
             p => p,
         };
+        if let Some(n) = m.provide {
+            g.provide = Some(manifest::PROVIDED.iter().position(|s| *s == n)?);
+        }
         Some(g)
     }
 
@@ -356,8 +362,13 @@ impl Grants {
                 }
             }
         }
-        if self.services.iter().flatten().any(|&s| manifest::SERVICES[s] == "net") {
-            b |= g::NET;
+        for (name, bit) in [("net", g::NET), ("amqp", g::AMQP)] {
+            if self.services.iter().flatten().any(|&s| manifest::SERVICES[s] == name) {
+                b |= bit;
+            }
+        }
+        if self.provide.is_some() {
+            b |= g::PROVIDE;
         }
         if self.listen.is_some() {
             b |= g::LISTEN;
@@ -394,6 +405,9 @@ impl Grants {
         if let Some(p) = self.listen {
             let _ = write!(l, " listen {}", p);
         }
+        if let Some(s) = self.provide {
+            let _ = write!(l, " provide {}", manifest::PROVIDED[s]);
+        }
         l.flush();
     }
 
@@ -426,10 +440,13 @@ impl Grants {
             give_cap(actor, timer, Setup::Timer { timer }.encode().message)?;
         }
         for s in self.services.iter().flatten() {
-            give_service(actor, *s)?;
+            give_service(actor, *s).await?;
         }
         if let Some(port) = self.listen {
             give_listen(actor, port)?;
+        }
+        if let Some(s) = self.provide {
+            provide(actor, s);
         }
         if !self.data && self.dirs.iter().all(|d| d.1 == 0) {
             return Ok(());
@@ -470,18 +487,72 @@ impl Grants {
 /// program).
 static mut PROGRAMS: u64 = 0;
 
+/// The programs that provide a service (`provide NAME`), by index in
+/// `manifest::PROVIDED`: a SEND capability to each one's main actor,
+/// badged `PROVIDER`. The last one run wins.
+static mut PROVIDERS: [CapSlot; rt::protocols::manifest::PROVIDED.len()] = [NO_CAP; rt::protocols::manifest::PROVIDED.len()];
+
+/// Remember `actor` as the provider of `PROVIDED[s]`.
+fn provide(actor: CapSlot, s: usize) {
+    use rt::protocols::program::PROVIDER;
+    let Ok(cap) = rt::mint(actor, PROVIDER, rt::abi::rights::SEND) else { return };
+    // SAFETY: root's handlers and tasks run on one hart at a time.
+    let old = unsafe { core::mem::replace(&mut (*core::ptr::addr_of_mut!(PROVIDERS))[s], cap) };
+    if old != NO_CAP {
+        let _ = rt::drop_cap(old);
+    }
+}
+
+/// A session of provided service `name` for program number `program`:
+/// ask its provider (`protocols::amqp::Factory`), with a copy of
+/// `events`.
+async fn session(name: &str, program: u64, events: CapSlot) -> Result<CapSlot, &'static str> {
+    use rt::protocols::amqp::{Factory, FactoryReply};
+    let not_running = "service amqp not running";
+    let s = manifest::PROVIDED.iter().position(|p| *p == name).ok_or("could not start it")?;
+    // SAFETY: root's handlers and tasks run on one hart at a time.
+    let factory = unsafe { (*core::ptr::addr_of!(PROVIDERS))[s] };
+    if factory == NO_CAP {
+        return Err(not_running);
+    }
+    let m = Factory::Session { program, events }.encode();
+    match rt::exec::call(factory, &m.message).await {
+        Ok(r) => match FactoryReply::decode(&r, &[]) {
+            Ok(FactoryReply::Session { session }) if session != NO_CAP => Ok(session),
+            _ => Err("could not start it"),
+        },
+        Err(rt::exec::CallError::Refused(_)) => Err("could not start it"),
+        // Dead or broken: the provider has ended.
+        Err(_) => {
+            // SAFETY: as above.
+            let old = unsafe { core::mem::replace(&mut (*core::ptr::addr_of_mut!(PROVIDERS))[s], NO_CAP) };
+            if old != NO_CAP {
+                let _ = rt::drop_cap(old);
+            }
+            Err(not_running)
+        }
+    }
+}
+
 /// Give `actor` service `SERVICES[s]` (`Setup::Service`): for `net`, a
 /// client capability to the stack's first shard that may only `#connect`
-/// and `#ping` (tcpip's `PROGRAM_BADGE`), and a capability to the program
-/// itself for its connections' events.
-fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
+/// and `#ping` (tcpip's `PROGRAM_BADGE`); for `amqp`, a session from the
+/// program that provides it (`amqpd`). Either way with a capability to
+/// the program itself for the service's events.
+async fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
     use rt::abi::rights;
     use rt::program::{Setup, SERVICE_EVENTS};
     let name = manifest::SERVICES[s];
+    // SEND and GRANT, so that sending it on (as a connection's holder)
+    // copies it.
+    let Ok(events) = rt::mint(actor, SERVICE_EVENTS, rights::SEND | rights::GRANT) else {
+        return Err("could not start it");
+    };
     let service = match name {
         "net" => {
             let stack = crate::boot::b().net_stack();
             if stack == NO_CAP {
+                let _ = rt::drop_cap(events);
                 return Err("no network for it");
             }
             // SAFETY: root's handlers and tasks run on one hart at a time.
@@ -492,17 +563,27 @@ fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
             };
             crate::boot::client(stack, crate::boot::PROGRAM_BADGE | n)
         }
+        "amqp" => {
+            // SAFETY: root's handlers and tasks run on one hart at a time.
+            let n = unsafe {
+                let p = &mut *core::ptr::addr_of_mut!(PROGRAMS);
+                *p = (*p + 1) & 0xffff_ffff;
+                *p
+            };
+            match session(name, n, events).await {
+                Ok(c) => c,
+                Err(why) => {
+                    let _ = rt::drop_cap(events);
+                    return Err(why);
+                }
+            }
+        }
         _ => NO_CAP,
     };
     if service == NO_CAP {
+        let _ = rt::drop_cap(events);
         return Err("could not start it");
     }
-    // SEND and GRANT, so that sending it on (as a connection's holder)
-    // copies it.
-    let Ok(events) = rt::mint(actor, SERVICE_EVENTS, rights::SEND | rights::GRANT) else {
-        let _ = rt::drop_cap(service);
-        return Err("could not start it");
-    };
     let m = Setup::Service { name: rt::abi::tag_of(name), service, events }.encode();
     let sent = rt::send(actor, NO_CAP, &m.message);
     // The client capability is SEND only: it moved, unless the send
