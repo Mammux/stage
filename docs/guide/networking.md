@@ -99,8 +99,8 @@ in alpha's terminal window: the clock runs on beta and its window,
 labelled `beta:clock`, shows on alpha's screen, where its close box
 ends it. `beta:run monitor &` shows beta's system monitor the same way:
 beta's harts and domains, in a window here. Only the terminal window's
-shell gives a display; from the console shell the clock says it has none. The terminal itself does not
-run across a link yet.
+shell gives a display; from the console shell the clock says it has none. `beta:run term &`
+opens a terminal window here with a shell on beta.
 
 Any number of instances can link to one that listens, and an instance
 can link to several (up to 8 links). Two links to the same name, or a

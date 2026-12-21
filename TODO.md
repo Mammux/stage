@@ -1,0 +1,147 @@
+# TODO
+
+What Stage does not do yet, does in a simpler way than the design
+document describes, or still has to check. This is the one list of
+future work: the other docs describe what is true now and link here.
+
+Keep it current. Remove an item when it is done (and record the change
+in [docs/history/milestones.md](docs/history/milestones.md)); add one
+when a change leaves something out or an idea for later comes up.
+
+## Directions not started
+
+* **Real hardware** (direction 14 of the design document). Only QEMU's
+  `virt` machine is supported.
+
+## Kernel
+
+* Kernel actors are S-mode closures addressed by `ActorId`; only user
+  actors go through capabilities.
+* Kernel actors take interrupts only between actors; user handlers take
+  them directly.
+* The kernel console and IRQ line actors use device registers directly
+  from S-mode.
+* The kernel and direct map use 1 GiB pages from the boot table, so the
+  per-hart kernel stacks have no guard pages.
+* No resumable preemption: a handler that overruns its slice is killed,
+  not suspended. The banker cannot `#suspend` a domain.
+* Cap-table growth is not charged to a domain.
+* Reference counting does not collect cycles: actors that hold
+  capabilities to each other live until stopped.
+* Home harts are per domain, so a program cannot pin its own workers to
+  harts (nothing has needed it so far).
+* SBI calls are a small hand-written module rather than the `sbi-rt`
+  crate, and CSRs are accessed with inline assembly rather than the
+  `riscv` crate.
+
+## User space
+
+* The root actor's flat image is one RWX region. Its ELF loader fills
+  segments with `#load` payloads rather than shared buffers.
+* Disk data reaches its reader as payloads copied out of the driver's
+  DMA buffers, not through shared buffers.
+* Caretakers are not transitive: capabilities that come back through a
+  caretaker are not wrapped. A membrane would do it.
+* The console driver, the shell and the network stack shards are not
+  supervised; their peers hold their capabilities from boot.
+* Proxies have no per-request async helper for waiting on answers of
+  their own.
+* The console driver and the telnet and SSH terminal handlers still
+  match tags by hand instead of using typed protocols.
+* Wire format v1 cannot tell a missing file from a missing write right
+  on `#remove` (`FsError::NotFoundOrNotPermitted`).
+
+## Trace
+
+* No per-actor trace filters, and the oldest events are overwritten when
+  a ring wraps.
+
+## Storage
+
+* No compaction: free space can fragment.
+* No files larger than the largest free run.
+* No appending in place.
+* At most 511 files and directories on a disk in all.
+* One disk only.
+* A capability from `#dir` is not behind a caretaker, so `revoke` does
+  not reach it.
+
+## GUI
+
+* One damage rectangle per present, one display (scanout 0), no window
+  resizing, and no alpha between windows.
+* No keyboard layouts besides US ASCII.
+* An app without event credit loses key events (they are counted).
+* The terminal knows no escape sequences (they are skipped) and has no
+  scrollback.
+* After a compositor restart, windows reopen where the new compositor
+  places them, not where they were, and the focus starts empty.
+* The display mode is read once at boot: resizing QEMU's window later
+  does not resize the screen or the terminal.
+* An embedded plugin gets no input events, and an app embeds at most one.
+* No time zones: the clock shows what the real-time clock holds (local
+  time under `cargo xtask run --gui`, UTC under a plain `cargo xtask
+  run`). The wall clock is read once at boot and then follows the timer.
+* Only the terminal window's shell gives the programs it runs a display.
+  A label is kept per program name: every running copy of `clock` shares
+  one, so revoking it closes them all.
+
+## Network
+
+* For programs (`service("net")`): no listening, UDP or DNS; active open
+  (`#connect`) only.
+* A dead program's idle connection lasts until the peer next sends: the
+  stack notices the holder is gone only when an event to it fails.
+* Active open (`#connect`) only on shard 0.
+* No IP fragments or options, and no DHCP.
+* No answering pings from the host (QEMU's user network does not pass
+  them in).
+* Stack shards are not restarted.
+* The stack's buffers are not charged to its clients' bankers.
+* Check the design's 2.5x speed-up at `-smp 4` on a host with 8 or more
+  cores: a 4-core host shows 1.9 to 2.4x.
+
+## Links between instances
+
+* One-way sends have no backpressure across a link: a send the bridge
+  has no room for is dropped and counted. Streams must take credit from
+  their receiver.
+* No reconnection: link again by hand.
+* A capability that comes home arrives as a proxy for a proxy, not as
+  itself (`Yours`).
+* No three-party handoff: a capability from B that A passes to C still
+  goes through A.
+* No buffer capabilities across a link.
+* At most 8 links per instance, and one listener (port 4433).
+
+### Trust and keys
+
+* Trust is a `peers` file made at build time: every instance of a build
+  trusts every name in its `target/link/`, and anyone holding that
+  directory can be any of those names.
+* No keys signed by a trusted signing key (CA) instead of listed one by
+  one in `peers`.
+* No revoking a key short of a new build, and no rekeying of a
+  long-lived link.
+
+### Running programs across links
+
+* No signed binaries: a program from a pinned peer is trusted as a local
+  file is (capabilities bound what it can do).
+* Every pinned peer may run programs here, with the same fixed budgets
+  (10 s of CPU, 4 MiB of pages, 256 KiB of kernel memory) and only a
+  console: no per-peer budgets and no `run` right in `peers`.
+* One program at a time for each link, and one load at a time in all.
+* A program for a peer may write 16 KiB between flushes; more is lost
+  (and reported).
+
+### Windows over a link
+
+* Only programs that draw through `rt::gfx::Draw` (the clock, the
+  terminal, the toolkit's apps) work: `winapp`'s plugin and anything
+  that writes pixels itself need a surface, which cannot cross.
+* A remote terminal's shell gets no display, so `run clock &` in it says
+  there is none.
+* A label has at most two list windows.
+* Events to a remote window are one-way sends inside the 32-event
+  credit, so a bridge with a full transmit buffer could drop one.
