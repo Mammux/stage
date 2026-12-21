@@ -64,7 +64,9 @@ impl<const N: usize> FreeList<N> {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> FreeList<N> {
         assert!(N > 0 && N < 0xffff);
-        FreeList { head: AtomicU64::new(NIL as u64), next: [const { AtomicU32::new(NIL) }; N], free: AtomicU32::new(0) }
+        // All zero (a `static` of it costs no space in the program file):
+        // `fill` makes the list.
+        FreeList { head: AtomicU64::new(0), next: [const { AtomicU32::new(0) }; N], free: AtomicU32::new(0) }
     }
 
     #[cfg(loom)]
@@ -74,6 +76,8 @@ impl<const N: usize> FreeList<N> {
 
     /// Put every chunk on the list (once, before anyone takes one).
     pub fn fill(&self) {
+        self.head.store(NIL as u64, Relaxed);
+        self.free.store(0, Relaxed);
         for i in (0..N as u32).rev() {
             self.push(i);
         }
@@ -163,7 +167,7 @@ impl<const N: usize> Store<N> {
     #[cfg(not(loom))]
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Store<N> {
-        Store { list: FreeList::new(), gens: [const { AtomicU32::new(0) }; N], links: [const { UnsafeCell::new(NIL) }; N], data: [const { UnsafeCell::new([0; CHUNK]) }; N] }
+        Store { list: FreeList::new(), gens: [const { AtomicU32::new(0) }; N], links: [const { UnsafeCell::new(0) }; N], data: [const { UnsafeCell::new([0; CHUNK]) }; N] }
     }
 
     #[cfg(loom)]

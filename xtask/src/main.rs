@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod amqp;
 mod font;
 mod gui;
 mod load;
@@ -1474,6 +1475,140 @@ fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     r.unwrap_or_else(|e| format!("\nhost: nc failed: {e}\n"))
 }
 
+fn amqp_input() -> Vec<u8> {
+    b"exit\r".to_vec()
+}
+
+/// `demo=net amqp`: start `amqpd`, then talk AMQP 0-9-1 to it from the
+/// host: a work queue, a fanout and a topic exchange.
+fn amqp_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+    type_(b"run amqpd &\r");
+    let port = amqp_port(base);
+    let r = (|| -> amqp::Result<String> {
+        let mut report = String::from("\n");
+        let mut c = amqp::Client::connect(port, Duration::from_secs(60))?;
+        report.push_str("host: amqp connection open\n");
+        c.open(1)?;
+        // A passive declare of a queue that does not exist closes the
+        // channel with 404; the connection goes on.
+        let code = c.passive(1, "nothing-here")?;
+        report.push_str(&format!("host: amqp passive declare of a missing queue: {code:?}\n"));
+        c.open(1)?;
+        report.push_str(&amqp_work_queue(port, &mut c)?);
+        report.push_str(&amqp_fanout(&mut c)?);
+        report.push_str(&amqp_topic(&mut c)?);
+        c.close()?;
+        report.push_str("host: amqp connection closed\n");
+        Ok(report)
+    })();
+    r.unwrap_or_else(|e| format!("\nhost: amqp failed: {e}\n"))
+}
+
+/// Work queue: two consumers with prefetch 1 share 1,000 messages; none
+/// may be lost or delivered twice.
+fn amqp_work_queue(port: u16, c: &mut amqp::Client) -> amqp::Result<String> {
+    const N: usize = 1000;
+    let q = c.queue(1, "work", false)?;
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let q = q.clone();
+            std::thread::spawn(move || -> amqp::Result<Vec<usize>> {
+                let mut w = amqp::Client::connect(port, Duration::from_secs(10))?;
+                w.open(1)?;
+                w.qos(1, 1)?;
+                w.consume(1, &q, false)?;
+                let mut got = Vec::new();
+                loop {
+                    let (ch, m) = w.delivery()?;
+                    let body = String::from_utf8_lossy(&m.body).into_owned();
+                    w.ack(ch, m.tag)?;
+                    if body == "stop" {
+                        break;
+                    }
+                    got.push(body.trim_start_matches("task ").parse::<usize>().map_err(|e| format!("{body:?}: {e}"))?);
+                }
+                w.close()?;
+                Ok(got)
+            })
+        })
+        .collect();
+    // Let both consumers start before the messages come.
+    std::thread::sleep(Duration::from_millis(1500));
+    let t0 = Instant::now();
+    for i in 0..N {
+        c.publish(1, "", &q, format!("task {i}").as_bytes())?;
+    }
+    for _ in 0..2 {
+        c.publish(1, "", &q, b"stop")?;
+    }
+    let mut counts = Vec::new();
+    let mut all = Vec::new();
+    for w in workers {
+        let got = w.join().map_err(|_| "a consumer panicked")??;
+        counts.push(got.len());
+        all.extend(got);
+    }
+    let ms = t0.elapsed().as_millis();
+    all.sort();
+    let doubled = all.windows(2).filter(|w| w[0] == w[1]).count();
+    all.dedup();
+    let lost = N - all.len();
+    Ok(format!("host: amqp work queue: {N} messages, consumers got {} and {}, {lost} lost, {doubled} doubled ({ms} ms)\n", counts[0], counts[1]))
+}
+
+/// Fanout: every bound queue gets every message.
+fn amqp_fanout(c: &mut amqp::Client) -> amqp::Result<String> {
+    c.exchange(1, "logs", "fanout")?;
+    let qs = [c.queue(1, "", true)?, c.queue(1, "", true)?];
+    for q in &qs {
+        c.bind(1, q, "logs", "")?;
+        c.consume(1, q, true)?;
+    }
+    for i in 0..10 {
+        c.publish(1, "logs", "", format!("log {i}").as_bytes())?;
+    }
+    let mut n = 0;
+    for _ in 0..20 {
+        c.delivery()?;
+        n += 1;
+    }
+    Ok(format!("host: amqp fanout: 10 messages to 2 queues, {n} delivered\n"))
+}
+
+/// Topic exchange, with the RabbitMQ tutorial's bindings.
+fn amqp_topic(c: &mut amqp::Client) -> amqp::Result<String> {
+    c.open(2)?;
+    c.exchange(2, "topics", "topic")?;
+    let a = c.queue(2, "", true)?;
+    let b = c.queue(2, "", true)?;
+    c.bind(2, &a, "topics", "*.orange.*")?;
+    c.bind(2, &b, "topics", "*.*.rabbit")?;
+    c.bind(2, &b, "topics", "lazy.#")?;
+    let keys = ["quick.orange.rabbit", "lazy.orange.elephant", "quick.orange.fox", "lazy.brown.fox", "lazy.pink.rabbit", "quick.brown.fox"];
+    for k in keys {
+        c.publish(2, "topics", k, k.as_bytes())?;
+    }
+    // Consume after publishing (the queues hold them), each queue on a
+    // channel of its own so the channel says which queue it came from.
+    c.open(3)?;
+    c.consume(2, &a, true)?;
+    c.consume(3, &b, true)?;
+    let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+    // 3 for a, 4 for b.
+    for _ in 0..7 {
+        let (ch, m) = c.delivery()?;
+        let k = String::from_utf8_lossy(&m.key).into_owned();
+        if ch == 2 {
+            got_a.push(k);
+        } else {
+            got_b.push(k);
+        }
+    }
+    got_a.sort();
+    got_b.sort();
+    Ok(format!("host: amqp topic: *.orange.* got {}; *.*.rabbit and lazy.# got {}\n", got_a.join(" "), got_b.join(" ")))
+}
+
 const TESTS: &[Test] = &[
     Test { args: "demo=hello", secs: 20, input: no_input, expect: "", ready: "", check: None, net: None },
     Test { args: "demo=pingpong", secs: 120, input: no_input, expect: "", ready: "", check: None, net: None },
@@ -1599,6 +1734,17 @@ const TESTS: &[Test] = &[
         ready: "stage> ",
         check: None,
         net: Some(("", "stage> ", nc_check)),
+    },
+    // AMQP: `amqpd` (manifest `listen(5672)`) speaks AMQP 0-9-1 with
+    // clients on the host.
+    Test {
+        args: "demo=net amqp",
+        secs: 150,
+        input: amqp_input,
+        expect: "root: run amqpd: grants console workers timer listen 5672|amqpd: listening on tcp port 5672|host: amqp connection open|host: amqp passive declare of a missing queue: Some(404)|host: amqp work queue: 1000 messages, consumers got|, 0 lost, 0 doubled|host: amqp fanout: 10 messages to 2 queues, 20 delivered|host: amqp topic: *.orange.* got lazy.orange.elephant quick.orange.fox quick.orange.rabbit; *.*.rabbit and lazy.# got lazy.brown.fox lazy.orange.elephant lazy.pink.rabbit quick.orange.rabbit|host: amqp connection closed",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", amqp_check)),
     },
     // SSH design, step 1: two session shells with the user profile beside
     // the console shell, ended by exit and by killing their domains.

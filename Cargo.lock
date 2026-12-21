@@ -825,6 +825,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "stage-abi",
+ "stage-amqp",
  "stage-sshcrypto",
 ]
 

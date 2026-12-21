@@ -271,48 +271,38 @@ const UNACK: Unacked = Unacked { handle: Handle(0), next: NIL, tag: 0, queue: 0,
 const BUILTIN: [(&[u8], Kind); 4] = [(b"", Kind::Direct), (b"amq.direct", Kind::Direct), (b"amq.fanout", Kind::Fanout), (b"amq.topic", Kind::Topic)];
 
 impl<const M: usize> Broker<M> {
-    /// An empty broker; call [`init`](Self::init) before use.
+    /// An empty broker, all zero bytes (so a `static` of it costs no
+    /// space in the program file); call [`init`](Self::init) before use.
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Broker<M> {
-        Broker {
-            exchanges: [EXCHANGE; MAX_EXCHANGES],
-            queues: [QUEUE; MAX_QUEUES],
-            bindings: [BINDING; MAX_BINDINGS],
-            consumers: [CONSUMER; MAX_CONSUMERS],
-            entries: [ENTRY; ENTRIES],
-            free_entry: NIL,
-            entries_used: 0,
-            unacked: [UNACK; UNACKED],
-            free_unacked: NIL,
-            unacked_used: 0,
-            chans: [[CHAN; MAX_CHANNELS]; MAX_OWNERS],
-            refs: [0; M],
-            dirty: [0; MAX_QUEUES / 64],
-            retry: [0; MAX_QUEUES / 64],
-            serial: 0,
-            cursor: [NIL; MAX_QUEUES],
-        }
+        // SAFETY: every field is an integer, a bool, a field-less enum
+        // whose first variant is 0, or an `Option<u16>` (`None` is 0);
+        // const evaluation rejects the value otherwise.
+        unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
     }
 
     /// Make the free lists and the built-in exchanges (and forget
-    /// everything else: also for a restart).
+    /// everything else: also for a restart). Element by element, so
+    /// nothing the size of a table is built on the stack.
     pub fn init(&mut self) {
-        self.exchanges = [EXCHANGE; MAX_EXCHANGES];
-        self.queues = [QUEUE; MAX_QUEUES];
-        self.bindings = [BINDING; MAX_BINDINGS];
-        self.consumers = [CONSUMER; MAX_CONSUMERS];
-        self.chans = [[CHAN; MAX_CHANNELS]; MAX_OWNERS];
-        self.refs = [0; M];
+        self.exchanges.iter_mut().for_each(|x| *x = EXCHANGE);
+        self.queues.iter_mut().for_each(|x| *x = QUEUE);
+        self.bindings.iter_mut().for_each(|x| *x = BINDING);
+        self.consumers.iter_mut().for_each(|x| *x = CONSUMER);
+        self.chans.iter_mut().flatten().for_each(|x| *x = CHAN);
+        self.refs.iter_mut().for_each(|x| *x = 0);
+        self.cursor.iter_mut().for_each(|x| *x = NIL);
         self.dirty = [0; MAX_QUEUES / 64];
         self.retry = [0; MAX_QUEUES / 64];
+        self.serial = 0;
         self.free_entry = NIL;
         for i in (0..ENTRIES).rev() {
-            self.entries[i].next = self.free_entry;
+            self.entries[i] = Entry { next: self.free_entry, ..ENTRY };
             self.free_entry = i as u32;
         }
         self.free_unacked = NIL;
         for i in (0..UNACKED).rev() {
-            self.unacked[i].next = self.free_unacked;
+            self.unacked[i] = Unacked { next: self.free_unacked, ..UNACK };
             self.free_unacked = i as u32;
         }
         self.entries_used = 0;

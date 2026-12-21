@@ -497,6 +497,21 @@ name = "stage-abi"
 version = "0.1.0"
 
 [[package]]
+name = "stage-amqp"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
+name = "stage-amqpd"
+version = "0.1.0"
+dependencies = [
+ "stage-amqp",
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-blk"
 version = "0.1.0"
 dependencies = [

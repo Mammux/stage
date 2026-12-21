@@ -26,13 +26,14 @@ fn main() {
     println!("cargo:rerun-if-changed=build_keys.rs");
 
     let user = dir.join("../user");
-    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock", "monitor", "editor", "lisp", "ui", "gallery"] {
+    for p in ["Cargo.toml", "Cargo.lock", "prog.ld", "rt", "protocols", "root", "console", "shell", "blk", "fs", "hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "term", "plugin", "clock", "monitor", "editor", "lisp", "ui", "gallery", "amqpd"] {
         println!("cargo:rerun-if-changed={}", user.join(p).display());
     }
     println!("cargo:rerun-if-changed={}", dir.join("../sockring/src").display());
     println!("cargo:rerun-if-changed={}", dir.join("../www").display());
     println!("cargo:rerun-if-changed={}", dir.join("../abi/src").display());
     println!("cargo:rerun-if-changed={}", dir.join("../sshcrypto/src").display());
+    println!("cargo:rerun-if-changed={}", dir.join("../amqp/src").display());
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let target_dir = out.join("user-target");
@@ -94,11 +95,11 @@ fn main() {
     fs::write(disk, img).unwrap();
 }
 
-const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-httpd", "stage-rng", "stage-entropy", "stage-sshkeys", "stage-cryptobench", "stage-telnetd", "stage-sshd", "stage-bridge", "stage-spew", "stage-primes", "stage-pprimes", "stage-notes", "stage-nc", "stage-burn", "stage-gpu", "stage-input", "stage-compositor", "stage-winapp", "stage-term", "stage-plugin", "stage-clock", "stage-monitor", "stage-editor", "stage-gallery"];
+const USER_CRATES: &[&str] = &["stage-root", "stage-console", "stage-shell", "stage-blk", "stage-fs", "stage-hello", "stage-net", "stage-tcpip", "stage-echod", "stage-httpd", "stage-rng", "stage-entropy", "stage-sshkeys", "stage-cryptobench", "stage-telnetd", "stage-sshd", "stage-bridge", "stage-spew", "stage-primes", "stage-pprimes", "stage-notes", "stage-nc", "stage-burn", "stage-gpu", "stage-input", "stage-compositor", "stage-winapp", "stage-term", "stage-plugin", "stage-clock", "stage-monitor", "stage-editor", "stage-gallery", "stage-amqpd"];
 /// Programs packed into the initial archive.
 const PROGRAMS: &[&str] = &["console", "shell", "blk", "fs", "net", "tcpip", "echod", "httpd", "rng", "entropy", "sshkeys", "cryptobench", "telnetd", "sshd", "bridge", "gpu", "input", "compositor", "winapp", "plugin"];
 /// Programs on the disk image.
-const DISK_PROGRAMS: &[&str] = &["hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "clock", "term", "monitor", "editor", "gallery"];
+const DISK_PROGRAMS: &[&str] = &["hello", "spew", "primes", "pprimes", "notes", "nc", "burn", "clock", "term", "monitor", "editor", "gallery", "amqpd"];
 const README: &[u8] = b"Stage disk image: programs the shell can start with `run <name>`.\n";
 
 /// The layout of `abi::ArchiveHeader` and `abi::ArchiveEntry`, with each
