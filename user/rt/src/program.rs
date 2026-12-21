@@ -213,19 +213,22 @@ pub struct Caps {
     /// `protocols::program::SERVICE_EVENTS`) that came with a service, for
     /// the service's events (`rt::net`'s connections).
     pub events: CapSlot,
+    /// `listen PORT`: the stack, for listening on that port, with the
+    /// program's capability to itself for `#accepted`.
+    pub listen: Option<crate::net::Listener>,
 }
 
 impl Caps {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Caps {
-        Caps { gui: Gui::new(), workers: Workers::new(), data: NO_CAP, dirs: [NO_CAP; protocols::manifest::MAX_DIRS], services: [(0, NO_CAP); protocols::manifest::MAX_SERVICES], events: NO_CAP }
+        Caps { gui: Gui::new(), workers: Workers::new(), data: NO_CAP, dirs: [NO_CAP; protocols::manifest::MAX_DIRS], services: [(0, NO_CAP); protocols::manifest::MAX_SERVICES], events: NO_CAP, listen: None }
     }
 
     /// Keep the capabilities of any `Setup` message; false if `d` is
     /// none.
     pub fn take(&mut self, d: &Delivery) -> bool {
         // A service's events (`rt::net`'s `#data` looks like `#data` here).
-        if d.badge == SERVICE_EVENTS {
+        if d.badge == SERVICE_EVENTS || d.badge == protocols::program::LISTEN_EVENTS {
             return false;
         }
         if self.gui.take(d) || self.workers.take(d) {
@@ -248,9 +251,18 @@ impl Caps {
                     }
                 }
             }
+            Ok(Some(Setup::Listen { port, stack, events })) => {
+                self.listen = Some(crate::net::Listener { port: port as u16, stack: keep(stack), events: keep(events) });
+            }
             _ => return false,
         }
         true
+    }
+
+    /// The stack, for listening on the port of the manifest's `listen
+    /// PORT`.
+    pub fn listener(&self) -> Option<crate::net::Listener> {
+        self.listen.filter(|l| l.stack != NO_CAP && l.events != NO_CAP)
     }
 
     /// Its own read-write directory (manifest `data`).
@@ -268,6 +280,13 @@ impl Caps {
     pub fn service(&self, name: &str) -> Option<CapSlot> {
         let t = crate::abi::tag_of(name);
         self.services.iter().find(|s| s.0 == t && s.1 != NO_CAP).map(|s| s.1)
+    }
+
+    /// The AMQP broker (manifest `service("amqp")`): a session of the
+    /// running `amqpd`, with the program's capability to itself for the
+    /// session's events.
+    pub fn amqp(&self) -> Option<crate::amqp::Amqp> {
+        crate::amqp::of(self.service("amqp")?, self.events)
     }
 
     /// The network (manifest `service("net")`): a client of the TCP/IP
@@ -295,8 +314,9 @@ pub const fn manifest_bytes<const N: usize>(s: &str) -> [u8; N] {
 /// Declare what the program needs; the root actor grants exactly that
 /// before `#start` (see `protocols::manifest`), and [`Caps::take`]
 /// collects it. Each need is a word: `workers`, `timer`, `window`,
-/// `shells`, `observe`, `data`, `dir("PATH")` or `service("NAME")` (the
-/// services are in `protocols::manifest`'s table: `net`). A program with
+/// `shells`, `observe`, `data`, `dir("PATH")`, `service("NAME")` (the
+/// services are in `protocols::manifest`'s table: `net`) or
+/// `listen(PORT)`. A program with
 /// no manifest gets its console and nothing else.
 ///
 /// ```ignore
@@ -314,6 +334,12 @@ macro_rules! manifest {
     };
     (@acc [$($acc:expr),*] dir($p:literal) $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* "dir ", $p, "\n"] $($($rest)*)?);
+    };
+    (@acc [$($acc:expr),*] listen($p:literal) $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* "listen ", $p, "\n"] $($($rest)*)?);
+    };
+    (@acc [$($acc:expr),*] provide($n:literal) $(, $($rest:tt)*)?) => {
+        $crate::manifest!(@acc [$($acc,)* "provide ", $n, "\n"] $($($rest)*)?);
     };
     (@acc [$($acc:expr),*] service($n:literal) $(, $($rest:tt)*)?) => {
         $crate::manifest!(@acc [$($acc,)* "service ", $n, "\n"] $($($rest)*)?);

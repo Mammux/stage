@@ -15,6 +15,9 @@
 //! - `run nc crash HOST PORT` connects, sends `crash` and a newline and
 //!   crashes, without closing: the stack resets the connection when its
 //!   next event finds the program gone.
+//! - `run nc -l` listens on TCP port 7000 (manifest `listen(7000)`),
+//!   takes one connection, sends a greeting, prints what comes back until
+//!   the peer closes, then closes too.
 #![no_std]
 #![no_main]
 
@@ -23,7 +26,7 @@ use core::fmt::Write;
 use rt::abi::{tag, Delivery, Error, Message, NO_CAP};
 use rt::console::Console;
 use rt::exec::{notified, Executor};
-use rt::net::{parse_ip, Inbox, Ip, Net, WINDOW};
+use rt::net::{parse_ip, Conn, Inbox, Ip, Listener, Net, WINDOW};
 use rt::program::{Caps, Started};
 
 /// The notification bit the handler wakes the task with when the
@@ -48,6 +51,14 @@ fn exec() -> &'static mut Executor<1, 512> {
 fn inbox() -> &'static mut Inbox<WINDOW> {
     // SAFETY: as above.
     unsafe { &mut *core::ptr::addr_of_mut!(INBOX) }
+}
+
+/// The connection the listener accepted, until the task takes it.
+static mut ACCEPTED: Option<Conn> = None;
+
+fn accepted() -> &'static mut Option<Conn> {
+    // SAFETY: one actor, one delivery at a time.
+    unsafe { &mut *core::ptr::addr_of_mut!(ACCEPTED) }
 }
 
 fn buf() -> &'static mut [u8; WINDOW] {
@@ -80,6 +91,16 @@ async fn talk(mut console: Console, net: Net, ip: u32, port: u16, text: &str, cr
         let _ = console.flush().await;
         rt::crash();
     }
+    let got = read_all(&mut console).await?;
+    let _ = conn.close();
+    conn.release();
+    let _ = write!(console, "\r\nnc: {} byte(s) received, the peer closed\r\n", got);
+    Ok(got)
+}
+
+/// Print what the inbox's connection sends until the peer closes; how
+/// many bytes that was.
+async fn read_all(console: &mut Console) -> Result<u64, Error> {
     let mut got = 0u64;
     loop {
         let n = inbox().read(buf());
@@ -95,6 +116,26 @@ async fn talk(mut console: Console, net: Net, ip: u32, port: u16, text: &str, cr
         // handler runs only while the task is suspended.
         notified(NEWS).await;
     }
+    Ok(got)
+}
+
+/// `nc -l`: listen, take one connection, greet it, print what it sends.
+async fn listen(mut console: Console, l: Listener, net: Net) -> Result<u64, Error> {
+    l.listen(1).await?;
+    let _ = write!(console, "nc: listening on tcp port {}\r\n", l.port);
+    let _ = console.flush().await;
+    let conn = loop {
+        if let Some(c) = accepted().take() {
+            break c;
+        }
+        notified(NEWS).await;
+    };
+    // Its events to the same place as a connection we open.
+    conn.route(net.events).await?;
+    inbox().attach(conn);
+    let _ = write!(console, "nc: accepted {}:{}\r\n", Ip(conn.ip), conn.port);
+    conn.write(b"hello from the listener\n").await?;
+    let got = read_all(&mut console).await?;
     let _ = conn.close();
     conn.release();
     let _ = write!(console, "\r\nnc: {} byte(s) received, the peer closed\r\n", got);
@@ -109,6 +150,13 @@ async fn check(mut console: Console, net: Net) {
     let l = refused(rt::exec::call(net.stack, &listen).await);
     let lossy = refused(rt::exec::call(net.stack, &Message::with(tag!("lossy"), [2])).await);
     let _ = write!(console, "nc: the stack refused #listen: {}, #lossy: {}\r\n", l, lossy);
+    // The listen capability may listen on its own port only.
+    if let Some(lc) = caps().listener() {
+        let mut other = Message::with(tag!("listen"), [lc.port as u64 + 1, 0]);
+        other.caps[0] = lc.events;
+        let o = refused(rt::exec::call(lc.stack, &other).await);
+        let _ = write!(console, "nc: the stack refused #listen on port {}: {}\r\n", lc.port + 1, o);
+    }
 }
 
 async fn main(start: Started) -> u64 {
@@ -123,6 +171,19 @@ async fn main(start: Started) -> u64 {
         (Some("check"), None) => {
             check(console, net).await;
             0
+        }
+        (Some("-l"), None) => {
+            let Some(l) = caps().listener() else {
+                let _ = write!(console, "nc: no listener (the manifest asks for one)\r\n");
+                return 2;
+            };
+            match listen(console, l, net).await {
+                Ok(_) => 0,
+                Err(e) => {
+                    let _ = write!(console, "nc: listen: {:?}\r\n", e);
+                    1
+                }
+            }
         }
         (Some(first), Some(second)) => {
             let crash = first == "crash";
@@ -142,7 +203,7 @@ async fn main(start: Started) -> u64 {
             }
         }
         _ => {
-            let _ = write!(console, "usage: run nc HOST PORT [TEXT] | run nc check | run nc crash HOST PORT\r\n");
+            let _ = write!(console, "usage: run nc HOST PORT [TEXT] | run nc -l | run nc check | run nc crash HOST PORT\r\n");
             2
         }
     }
@@ -151,7 +212,8 @@ async fn main(start: Started) -> u64 {
 /// Drop every capability the program holds (they belong to the domain).
 fn drop_caps() {
     let c = caps();
-    for s in c.services.iter().map(|s| s.1).chain([c.events]) {
+    let l = c.listen.map(|l| [l.stack, l.events]).unwrap_or([NO_CAP; 2]);
+    for s in c.services.iter().map(|s| s.1).chain([c.events]).chain(l) {
         if s != NO_CAP {
             let _ = rt::drop_cap(s);
         }
@@ -163,6 +225,19 @@ fn nc(_state: usize, d: &'static Delivery) {
         return;
     }
     if inbox().take(d) {
+        exec().notify(NEWS);
+        return;
+    }
+    if let Some(c) = rt::net::accepted(d) {
+        match c {
+            Ok(c) if accepted().is_none() => *accepted() = Some(c),
+            // Only one: close any other.
+            Ok(c) => {
+                let _ = c.close();
+                c.release();
+            }
+            Err(_) => {}
+        }
         exec().notify(NEWS);
         return;
     }
@@ -178,6 +253,7 @@ fn nc(_state: usize, d: &'static Delivery) {
     });
 }
 
-// A client of the TCP/IP stack: connections out and pings, nothing else.
-rt::manifest!(service("net"));
+// A client of the TCP/IP stack: connections out and pings, and listening
+// on port 7000.
+rt::manifest!(service("net"), listen(7000));
 rt::entry!(_start, nc);

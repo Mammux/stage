@@ -563,6 +563,13 @@ name = "stage-abi"
 version = "0.1.0"
 
 [[package]]
+name = "stage-amqp"
+version = "0.1.0"
+dependencies = [
+ "loom",
+]
+
+[[package]]
 name = "stage-kernel"
 version = "0.1.0"
 dependencies = [
@@ -818,6 +825,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "stage-abi",
+ "stage-amqp",
  "stage-sshcrypto",
 ]
 

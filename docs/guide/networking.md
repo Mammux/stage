@@ -11,8 +11,10 @@ ports on 127.0.0.1 to the guest:
 | 5557 | 22 | SSH (`cargo xtask run` only) |
 | 5558 | 23 | telnet |
 | 5559 | 4433 | links from other instances (with `link=listen` only) |
+| 5560 | 5672 | the AMQP broker, once `run amqpd &` runs ([guide](amqp.md)) |
+| 5561 | 7000 | `run nc -l` |
 
-`STAGE_NET_PORT` moves the base port (the others follow at +1, +2, +3).
+`STAGE_NET_PORT` moves the base port (the others follow at +1 to +6).
 `cargo run` forwards all but SSH.
 
 ## Try it

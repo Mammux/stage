@@ -12,6 +12,7 @@ pub use abi;
 pub use protocols;
 
 pub mod actor;
+pub mod amqp;
 pub mod bridge;
 pub mod calendar;
 pub mod caretaker;

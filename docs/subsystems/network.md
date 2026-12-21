@@ -60,7 +60,10 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   waits to be sent or acknowledged per connection.
 * **Timers:** one timer wheel (256 slots of 10 ms, 64 of 2.56 s) driven by
   one `#alarm` bit, holding retransmission, delayed ACK (100 ms) and
-  TIME-WAIT (2 s).
+  TIME-WAIT (2 s). A window update goes out at once, not with the
+  delayed ACK, when `#read` gives back room and less than half the window
+  is left unadvertised: otherwise a peer that fills the window waits up
+  to 100 ms each time (an AMQP publisher did).
 * **Retransmission:** RFC 6298 with Karn's rule (minimum 1 s, doubled per
   timeout, RST after 8), fast retransmit after three duplicate ACKs, and a
   Reno-style congestion window. Go-back-N after a timeout; no SACK, no
@@ -93,7 +96,12 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   (`PROGRAM_BADGE`), which root grants a disk program whose manifest
   lists `service("net")`, may only `#connect` and `#ping`. Each such
   badge may have 16 connections open at once (32 programs at once);
-  past that `#connect` answers `Full`.
+  past that `#connect` answers `Full`. With `LISTEN_BADGE` (bit 59) and
+  a port in bits 32 to 47 as well (manifest `listen(PORT)`), it may also
+  `#listen` and `#credit` on that port. Such a program listener's
+  connections send no events until they are `#route`d (the stack holds
+  them, and takes no window credit for them), so the program can hand
+  each to an actor of its own (`amqpd`).
 * **Dead holders.** When an event for a routed or actively opened
   connection cannot be sent because its holder has died (a program that
   ended without closing it), the stack resets the connection at the end

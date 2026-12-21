@@ -20,6 +20,9 @@ sockring/     shared-memory socket and frame rings between the network stack,
               the driver and httpd; host and loom tests
 sshcrypto/    no_std wrappers over pinned RustCrypto and dalek crates: X25519,
               ML-KEM hybrid, Ed25519, chacha20-poly1305@openssh.com, ChaCha20 RNG
+amqp/         stage-amqp, no_std: the AMQP 0-9-1 codec (wire.rs), topic matching,
+              the shared message store of 2 KiB chunks (store.rs, loom-checked
+              free list) and the broker core (broker.rs); host tests
 kernel/       the S-mode kernel binary
   build.rs        builds ../user: the root actor as a flat image, the other
                   programs as ELF files in the initial archive, target/disk.img
@@ -50,7 +53,8 @@ kernel/       the S-mode kernel binary
   src/demos.rs    the kernel side of every demo= and the RESULT lines tests check
 xtask/        host helper: build, run QEMU, tests, GDB, trace graphs (trace.rs),
               load generators (load.rs, raw.rs), font.rs (writes rt's font.rs
-              from Cozette's BDF file)
+              from Cozette's BDF file), a blocking AMQP client for demo=net amqp
+              (amqp.rs)
 www/          files the web server serves (copied onto the disk)
 ```
 
@@ -66,13 +70,15 @@ rt/           the runtime: system calls, entry!, println!, respond, exec.rs
               capsules) and font.rs (generated), utf8.rs, keymap.rs (keyboard
               layouts), calendar.rs (dates from Unix time), and the
               typed clients fs.rs, console.rs, program.rs (Started, Caps, manifest!), domain.rs, gpu.rs,
-              display.rs, and bridge.rs (link proxies, the bridge client)
+              display.rs, net.rs (the stack for programs), amqp.rs (the AMQP
+              broker for programs), and bridge.rs (link proxies, the bridge client)
 protocols/    stage-protocols (depends on abi only): messages! (macros.rs), wire.rs
               (values for actor! protocols), manifest.rs (what a program asks
               the root actor for) and the
               fs, blk, domain, console, program, names, caretaker, proxy,
               grant, gpu, display and input tables, drawlist.rs (the commands of a
-              list window's #draw), bridge.rs, and link.rs (the frames between bridges)
+              list window's #draw), bridge.rs, link.rs (the frames between bridges),
+              and amqp.rs (amqpd's actors and its sessions for programs)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load, also for linked instances), relay.rs (console relay and
               banker for linked instances' programs), keys.rs, and the user-mode demos (main.rs = demo=user,
@@ -110,7 +116,9 @@ hello/        disk program: a greeting
 primes/       disk program: the first N primes
 pprimes/      disk program: the first N primes, found by a supervised team of worker actors on several harts
 notes/        disk program: notes in a directory of its own (the capability manifest example)
-nc/           disk program: a small netcat (the manifest's service("net") and rt::net example)
+nc/           disk program: a small netcat (the manifest's service("net") and listen(7000), rt::net example)
+amqpd/        disk program: the AMQP 0-9-1 broker (main, broker, connection and session actors)
+amqpcat/      disk program: a client of amqpd (the manifest's service("amqp") and rt::amqp example)
 spew/         disk program: 1 MiB of output
 burn/         disk program: uses the CPU until stopped (budget tests)
 prog.ld       link script for programs the loader starts

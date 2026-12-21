@@ -71,6 +71,13 @@ crate::messages! {
         /// capability to the program itself (SEND and GRANT, badge
         /// [`SERVICE_EVENTS`]); `NO_CAP` otherwise.
         Service("service") { word name @ 0, cap service @ 0, cap events @ 1 },
+        /// For a program whose manifest lists `listen PORT`: a client
+        /// capability to the stack that may `#listen` on TCP port `port`
+        /// and give that listener credit (and `#connect` and `#ping`), and
+        /// a capability to the program itself (SEND and GRANT, badge
+        /// [`LISTEN_EVENTS`]) to listen with, so `#accepted` comes with
+        /// that badge.
+        Listen("listen") { word port @ 0, cap stack @ 0, cap events @ 1 },
     }
 }
 
@@ -94,6 +101,14 @@ crate::messages! {
 /// The badge on the capability to itself that a program gets with
 /// [`Setup::Service`]: what the service sends through it carries this.
 pub const SERVICE_EVENTS: u64 = 1 << 63 | 0x5e7;
+
+/// The badge on the capability to itself that a program gets with
+/// [`Setup::Listen`]: the stack's `#accepted` (and the events of a
+/// connection not yet routed elsewhere) carry it.
+pub const LISTEN_EVENTS: u64 = 1 << 63 | 0x5e8;
+/// The badge of the capability root keeps to a program whose manifest
+/// says `provide NAME`, to ask it for sessions (`protocols::amqp::Factory`).
+pub const PROVIDER: u64 = 1 << 63 | 0x5e9;
 
 /// The badges a terminal's capabilities to itself carry for its shell:
 /// its console and tty (`#write`, `#flush`) and its report (`#done`).
@@ -146,6 +161,8 @@ mod tests {
         assert_eq!((m.tag, m.data[0], m.caps[0]), (tag!("dir"), 1, CapSlot(7)));
         let m = Setup::Service { name: abi::tag_of("net"), service: CapSlot(8), events: CapSlot(9) }.encode().message;
         assert_eq!((m.tag, m.data[0], m.caps), (tag!("service"), tag!("net"), [CapSlot(8), CapSlot(9)]));
+        let m = Setup::Listen { port: 5672, stack: CapSlot(3), events: CapSlot(4) }.encode().message;
+        assert_eq!((m.tag, m.data[0], m.caps), (tag!("listen"), 5672, [CapSlot(3), CapSlot(4)]));
         let m = Setup::Shells { shells: CapSlot(10), domain: CapSlot(11) }.encode().message;
         assert_eq!((m.tag, m.caps), (tag!("shells"), [CapSlot(10), CapSlot(11)]));
         let m = Shells::Shell { terminal: CapSlot(12), domain: CapSlot(13) }.encode().message;

@@ -64,6 +64,12 @@ pub mod grant {
     pub const DATA: u32 = 1 << 5;
     /// `service net`.
     pub const NET: u32 = 1 << 6;
+    /// `listen PORT`.
+    pub const LISTEN: u32 = 1 << 7;
+    /// `service amqp`.
+    pub const AMQP: u32 = 1 << 10;
+    /// `provide NAME`.
+    pub const PROVIDE: u32 = 1 << 11;
     /// How many `dir` lines (0 to 3).
     pub const DIRS_SHIFT: u32 = 8;
     pub const DIRS_MASK: u32 = 3 << DIRS_SHIFT;
@@ -71,7 +77,7 @@ pub mod grant {
     /// The names of the bits in `g`, in order (`dir` once per directory),
     /// without `console`, which every program has.
     pub fn each(g: u32, mut f: impl FnMut(&'static str)) {
-        for (bit, name) in [(WORKERS, "workers"), (TIMER, "timer"), (WINDOW, "window"), (SHELLS, "shells"), (OBSERVE, "observe"), (DATA, "data"), (NET, "net")] {
+        for (bit, name) in [(WORKERS, "workers"), (TIMER, "timer"), (WINDOW, "window"), (SHELLS, "shells"), (OBSERVE, "observe"), (DATA, "data"), (NET, "net"), (LISTEN, "listen"), (AMQP, "amqp"), (PROVIDE, "provide")] {
             if g & bit != 0 {
                 f(name);
             }

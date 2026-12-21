@@ -100,7 +100,9 @@ for something unknown is not run.
 | `observe` | the trace service, `#snapshot` only (the monitor app) |
 | `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
 | `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
-| `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two). Root knows one: `net`, the TCP/IP stack for `#connect` and `#ping` only, with a capability to the program itself for its connections' events ([Using the network](#using-the-network)) |
+| `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two), with a capability to the program itself for the service's events. Root knows two: `net`, the TCP/IP stack for `#connect` and `#ping` only ([Using the network](#using-the-network)), and `amqp`, a session of the running AMQP broker ([guide](amqp.md#using-it-from-a-program)); without `amqpd` running, a program that asks for `amqp` is not started |
+| `listen(PORT)` | the TCP/IP stack, for listening on PORT only (`Setup::Listen`): a port from 1024 that no system service uses (not 7, 22, 23, 80 or 4433); any other port means the program is not run ([Using the network](#using-the-network)) |
+| `provide("NAME")` | nothing granted: root asks this program for the sessions of service NAME (only `amqp`, which `amqpd` provides) |
 
 `rt::program::Caps` collects all of it: call `caps.take(d)` in the
 handler before `Started::from`, then `caps.data()` and `caps.dir(0)` give
@@ -166,8 +168,8 @@ timer. Collect both with `rt::program::Workers::take` in the handler.
 
 With `service("net")` in its manifest, a program gets a client of the
 TCP/IP stack that may open connections out and ping, nothing else: it
-cannot listen on a port, bind UDP or change the stack. `caps.net()`
-gives an `rt::net::Net`:
+cannot listen on a port (unless it also has `listen(PORT)`), bind UDP or
+change the stack. `caps.net()` gives an `rt::net::Net`:
 
 * `net.ping(ip).await` is the round trip in microseconds, or `None`
   after a second.
@@ -184,8 +186,17 @@ gives an `rt::net::Net`:
 
 A program may have 16 connections open at once. One it leaves open when
 it ends is reset by the stack. `user/nc` (`run nc HOST PORT [TEXT]`,
-`rt::manifest!(service("net"))`) is the example; from the guest the host
-is 10.0.2.2.
+`rt::manifest!(service("net"), listen(7000))`) is the example; from the
+guest the host is 10.0.2.2.
+
+With `listen(PORT)`, `caps.listener()` gives an `rt::net::Listener`:
+`listener.listen(credit).await` starts listening on that port, each
+connection arrives in the handler as an `#accepted` that
+`rt::net::accepted(d)` turns into a `Conn`, and `listener.credit(n)`
+gives credit for more. `conn.route(cap).await` sends a connection's
+events to another actor of the program (`amqpd` gives each to an actor
+of its own); until then the stack holds them. `run nc -l` takes one
+connection on port 7000.
 
 ## Putting it on the disk
 

@@ -12,6 +12,7 @@
 #[macro_use]
 mod macros;
 
+pub mod amqp;
 pub mod blk;
 pub mod bridge;
 pub mod caretaker;

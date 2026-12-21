@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod amqp;
 mod font;
 mod gui;
 mod load;
@@ -144,18 +145,31 @@ fn telnet_port(port: u16) -> u16 {
     port + 3
 }
 
+/// The host port forwarded to the AMQP broker (guest TCP port 5672,
+/// `amqpd`): the echo port + 5.
+fn amqp_port(port: u16) -> u16 {
+    port + 5
+}
+
+/// The host port forwarded to guest TCP port 7000, where `nc -l`
+/// listens: the echo port + 6.
+fn listen_port(port: u16) -> u16 {
+    port + 6
+}
+
 /// The Unix socket of the network card in raw-frame mode:
 /// `STAGE_RAW_SOCKET`, or `target/net.sock`.
 fn raw_socket() -> PathBuf {
     env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
 }
 
-/// A port no one on the host is listening on, with the three after it
-/// free too (web server, SSH, telnet), for a test run.
+/// A port no one on the host is listening on, with the six after it
+/// free too (web server, SSH, telnet, link, AMQP, `nc -l`), for a test
+/// run.
 fn free_port() -> u16 {
     for _ in 0..20 {
         let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
-        if p < u16::MAX - 3 && (1..=3).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
+        if p < u16::MAX - 6 && (1..=6).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
             return p;
         }
     }
@@ -221,7 +235,7 @@ fn qemu_with(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&Pat
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23{extra}", http_port(port), ssh_port(port), telnet_port(port)),
+            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23,hostfwd=tcp:127.0.0.1:{}-:5672,hostfwd=tcp:127.0.0.1:{}-:7000{extra}", http_port(port), ssh_port(port), telnet_port(port), amqp_port(port), listen_port(port)),
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -1374,7 +1388,7 @@ fn nc_input() -> Vec<u8> {
 /// `run nc check`, then `run nc` to a listener on the host (10.0.2.2 is
 /// the host on QEMU's user network): it must send its line, print the
 /// answer and close once the host has.
-fn nc_check(_port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let r = (|| -> std::io::Result<String> {
         let l = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -1428,11 +1442,451 @@ fn nc_check(_port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => report.push_str("host: nc's connection ended after it crashed\n"),
             other => report.push_str(&format!("host: after nc crashed, the connection gave {other:?}\n")),
         }
+        // `nc -l` (manifest `listen(7000)`): connect to it through the
+        // forwarded port. slirp accepts the host's connect before the
+        // guest listens, and closes it if the guest has nobody there, so
+        // try until the greeting comes.
+        type_(b"run nc -l\r");
+        let t0 = Instant::now();
+        let (s, greeting) = loop {
+            if t0.elapsed() > Duration::from_secs(60) {
+                return Err(std::io::Error::other("nc -l never answered"));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", listen_port(base))) else { continue };
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut line = String::new();
+            if BufReader::new(s.try_clone()?).read_line(&mut line).is_ok_and(|n| n > 0) {
+                break (s, line);
+            }
+        };
+        report.push_str(&format!("host: nc -l said {:?}\n", greeting.trim_end()));
+        let mut w = s.try_clone()?;
+        w.write_all(b"hello, listener\n")?;
+        w.shutdown(std::net::Shutdown::Write)?;
+        let mut rest = Vec::new();
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        let _ = (&s).read_to_end(&mut rest);
+        report.push_str("host: nc -l closed its side\n");
         // Give the shell a moment to print nc's last lines before netstat.
         std::thread::sleep(Duration::from_secs(1));
         Ok(report)
     })();
     r.unwrap_or_else(|e| format!("\nhost: nc failed: {e}\n"))
+}
+
+fn amqp_input() -> Vec<u8> {
+    b"exit\r".to_vec()
+}
+
+/// `demo=net amqp`: start `amqpd`, then talk AMQP 0-9-1 to it from the
+/// host: a work queue, a fanout and a topic exchange.
+fn amqp_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+    // A program that asks for service("amqp") does not start without
+    // the broker.
+    type_(b"run amqpcat get q\r");
+    type_(b"run amqpd &\r");
+    let port = amqp_port(base);
+    let r = (|| -> amqp::Result<String> {
+        let mut report = String::from("\n");
+        let mut c = amqp::Client::connect(port, Duration::from_secs(60))?;
+        report.push_str("host: amqp connection open\n");
+        c.open(1)?;
+        // A passive declare of a queue that does not exist closes the
+        // channel with 404; the connection goes on.
+        let code = c.passive(1, "nothing-here")?;
+        report.push_str(&format!("host: amqp passive declare of a missing queue: {code:?}\n"));
+        c.open(1)?;
+        report.push_str(&amqp_work_queue(port, &mut c)?);
+        report.push_str(&amqp_fanout(&mut c)?);
+        report.push_str(&amqp_topic(&mut c)?);
+        report.push_str(&amqp_basic(&mut c)?);
+        report.push_str(&amqp_connections(port, &mut c)?);
+        report.push_str(&amqp_bodies(port, &mut c)?);
+        report.push_str(&amqp_native(port, &mut c, type_)?);
+        report.push_str(&amqp_numbers(port)?);
+        c.close()?;
+        report.push_str("host: amqp connection closed\n");
+        Ok(report)
+    })();
+    r.unwrap_or_else(|e| format!("\nhost: amqp failed: {e}\n"))
+}
+
+/// A 64 KiB body whose byte `i` is `i % 251` (as `amqpcat pub Q N #SIZE`
+/// makes them).
+fn amqp_pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+/// Stage-native clients (`amqpcat`, `rt::amqp`): messages published
+/// from the host reach a program, a program's reach a host consumer, a
+/// 64 KiB body crosses both ways in 2 KiB events, and a program that
+/// crashes gives its unacknowledged messages back.
+fn amqp_native(port: u16, c: &mut amqp::Client, type_: &mut dyn FnMut(&[u8])) -> amqp::Result<String> {
+    let mut report = String::new();
+    for q in ["native", "nbig", "nget", "tohost", "big2", "crashq"] {
+        c.queue(1, q, false)?;
+    }
+    for i in 0..100 {
+        c.publish(1, "", "native", format!("msg {i}").as_bytes())?;
+    }
+    c.publish(1, "", "nbig", &amqp_pattern(65536))?;
+    c.publish(1, "", "nget", b"one")?;
+    for i in 0..10 {
+        c.publish(1, "", "crashq", format!("crash {i}").as_bytes())?;
+    }
+    // The shell runs them one after the other.
+    type_(b"run amqpcat sub native 100\r");
+    type_(b"run amqpcat sub nbig 1\r");
+    type_(b"run amqpcat get nget\r");
+    type_(b"run amqpcat pub tohost 5 hello stage\r");
+    type_(b"run amqpcat pub big2 1 #65536\r");
+    type_(b"run amqpcat sub crashq 10 crash\r");
+    let mut h = amqp::Client::connect(port, Duration::from_secs(10))?;
+    h.open(1)?;
+    h.consume(1, "tohost", false)?;
+    let mut texts = Vec::new();
+    let t0 = Instant::now();
+    while texts.len() < 5 && t0.elapsed() < Duration::from_secs(60) {
+        match h.delivery() {
+            Ok((ch, m)) => {
+                h.ack(ch, m.tag)?;
+                texts.push(String::from_utf8_lossy(&m.body).into_owned());
+            }
+            Err(e) if e.contains("reading") => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    report.push_str(&format!("host: amqp from a program: {} message(s), all \"hello stage\": {}\n", texts.len(), texts.iter().all(|t| t == "hello stage")));
+    h.consume(1, "big2", false)?;
+    let (ch, m) = h.delivery()?;
+    h.ack(ch, m.tag)?;
+    report.push_str(&format!("host: amqp 64 KiB from a program: {} bytes, intact: {}\n", m.body.len(), m.body == amqp_pattern(65536)));
+    // Wait for amqpcat to take the ten and crash: then nobody consumes
+    // the queue and the ten are back. (It may come and go between two
+    // looks: after 5 s, ten back and no consumer will do.)
+    let t0 = Instant::now();
+    let mut seen = false;
+    loop {
+        let (messages, consumers) = c.counts(1, "crashq")?;
+        seen |= consumers > 0 || messages < 10 || t0.elapsed() > Duration::from_secs(5);
+        if seen && consumers == 0 && messages == 10 {
+            break;
+        }
+        if t0.elapsed() > Duration::from_secs(60) {
+            return Err(format!("crashq: {messages} messages, {consumers} consumers"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    h.consume(1, "crashq", false)?;
+    let mut redelivered = 0;
+    for _ in 0..10 {
+        let (ch, m) = h.delivery()?;
+        h.ack(ch, m.tag)?;
+        redelivered += m.redelivered as usize;
+    }
+    report.push_str(&format!("host: amqp a program crashed with 10 unacknowledged: {redelivered} redelivered to the host\n"));
+    h.close()?;
+    Ok(report)
+}
+
+/// Work queue: two consumers with prefetch 1 share 1,000 messages; none
+/// may be lost or delivered twice.
+fn amqp_work_queue(port: u16, c: &mut amqp::Client) -> amqp::Result<String> {
+    const N: usize = 1000;
+    let q = c.queue(1, "work", false)?;
+    let workers: Vec<_> = (0..2)
+        .map(|_| {
+            let q = q.clone();
+            std::thread::spawn(move || -> amqp::Result<Vec<usize>> {
+                let mut w = amqp::Client::connect(port, Duration::from_secs(10))?;
+                w.open(1)?;
+                w.qos(1, 1)?;
+                w.consume(1, &q, false)?;
+                let mut got = Vec::new();
+                loop {
+                    let (ch, m) = w.delivery()?;
+                    let body = String::from_utf8_lossy(&m.body).into_owned();
+                    w.ack(ch, m.tag)?;
+                    if body == "stop" {
+                        break;
+                    }
+                    got.push(body.trim_start_matches("task ").parse::<usize>().map_err(|e| format!("{body:?}: {e}"))?);
+                }
+                w.close()?;
+                Ok(got)
+            })
+        })
+        .collect();
+    // Let both consumers start before the messages come.
+    std::thread::sleep(Duration::from_millis(1500));
+    let t0 = Instant::now();
+    for i in 0..N {
+        c.publish(1, "", &q, format!("task {i}").as_bytes())?;
+    }
+    for _ in 0..2 {
+        c.publish(1, "", &q, b"stop")?;
+    }
+    let mut counts = Vec::new();
+    let mut all = Vec::new();
+    for w in workers {
+        let got = w.join().map_err(|_| "a consumer panicked")??;
+        counts.push(got.len());
+        all.extend(got);
+    }
+    let ms = t0.elapsed().as_millis();
+    all.sort();
+    let doubled = all.windows(2).filter(|w| w[0] == w[1]).count();
+    all.dedup();
+    let lost = N - all.len();
+    Ok(format!("host: amqp work queue: {N} messages, consumers got {} and {}, {lost} lost, {doubled} doubled ({ms} ms)\n", counts[0], counts[1]))
+}
+
+/// Fanout: every bound queue gets every message.
+fn amqp_fanout(c: &mut amqp::Client) -> amqp::Result<String> {
+    c.exchange(1, "logs", "fanout")?;
+    let qs = [c.queue(1, "", true)?, c.queue(1, "", true)?];
+    for q in &qs {
+        c.bind(1, q, "logs", "")?;
+        c.consume(1, q, true)?;
+    }
+    for i in 0..10 {
+        c.publish(1, "logs", "", format!("log {i}").as_bytes())?;
+    }
+    let mut n = 0;
+    for _ in 0..20 {
+        c.delivery()?;
+        n += 1;
+    }
+    Ok(format!("host: amqp fanout: 10 messages to 2 queues, {n} delivered\n"))
+}
+
+/// Topic exchange, with the RabbitMQ tutorial's bindings.
+fn amqp_topic(c: &mut amqp::Client) -> amqp::Result<String> {
+    c.open(2)?;
+    c.exchange(2, "topics", "topic")?;
+    let a = c.queue(2, "", true)?;
+    let b = c.queue(2, "", true)?;
+    c.bind(2, &a, "topics", "*.orange.*")?;
+    c.bind(2, &b, "topics", "*.*.rabbit")?;
+    c.bind(2, &b, "topics", "lazy.#")?;
+    let keys = ["quick.orange.rabbit", "lazy.orange.elephant", "quick.orange.fox", "lazy.brown.fox", "lazy.pink.rabbit", "quick.brown.fox"];
+    for k in keys {
+        c.publish(2, "topics", k, k.as_bytes())?;
+    }
+    // Consume after publishing (the queues hold them), each queue on a
+    // channel of its own so the channel says which queue it came from.
+    c.open(3)?;
+    c.consume(2, &a, true)?;
+    c.consume(3, &b, true)?;
+    let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
+    // 3 for a, 4 for b.
+    for _ in 0..7 {
+        let (ch, m) = c.delivery()?;
+        let k = String::from_utf8_lossy(&m.key).into_owned();
+        if ch == 2 {
+            got_a.push(k);
+        } else {
+            got_b.push(k);
+        }
+    }
+    got_a.sort();
+    got_b.sort();
+    Ok(format!("host: amqp topic: *.orange.* got {}; *.*.rabbit and lazy.# got {}\n", got_a.join(" "), got_b.join(" ")))
+}
+
+/// `basic.get`, reject, nack, recover, mandatory returns and confirms.
+fn amqp_basic(c: &mut amqp::Client) -> amqp::Result<String> {
+    let mut out = String::new();
+    c.open(4)?;
+    let q = c.queue(4, "getq", false)?;
+    for i in 0..3 {
+        c.publish(4, "", &q, format!("get {i}").as_bytes())?;
+    }
+    let mut got = Vec::new();
+    while let Some(m) = c.get(4, &q, false)? {
+        c.ack(4, m.tag)?;
+        got.push(String::from_utf8_lossy(&m.body).into_owned());
+    }
+    out.push_str(&format!("host: amqp get: {}, then get-empty\n", got.join(", ")));
+    // Reject with requeue comes back redelivered; nack without requeue
+    // drops it; recover gives back what is unacknowledged.
+    c.qos(4, 1)?;
+    let tag = c.consume(4, &q, false)?;
+    c.publish(4, "", &q, b"again")?;
+    let (_, m) = c.delivery()?;
+    c.reject(4, m.tag, true)?;
+    let (_, m2) = c.delivery()?;
+    c.recover(4)?;
+    let (_, m3) = c.delivery()?;
+    c.nack(4, m3.tag, false, false)?;
+    c.cancel(4, &tag)?;
+    let left = c.get(4, &q, true)?.is_some();
+    out.push_str(&format!("host: amqp reject: redelivered {} then {}; after recover {}; after nack the queue is empty: {}\n", m.redelivered, m2.redelivered, m3.redelivered, !left));
+    // Mandatory to nowhere comes back; confirms number every publish.
+    c.confirm(4)?;
+    c.publish_with(4, "amq.direct", "nowhere", b"lost?", true)?;
+    let (code, r) = c.returned()?;
+    let p = c.expect(4, |m| matches!(m, amqp::Method::BasicAck { .. }))?;
+    let Ok(amqp::Method::BasicAck { delivery_tag: first, .. }) = amqp::Method::decode(&p) else { unreachable!() };
+    for i in 0..99 {
+        c.publish(4, "", &q, format!("confirmed {i}").as_bytes())?;
+    }
+    let mut last = 0;
+    for _ in 0..99 {
+        let p = c.expect(4, |m| matches!(m, amqp::Method::BasicAck { .. }))?;
+        if let Ok(amqp::Method::BasicAck { delivery_tag, .. }) = amqp::Method::decode(&p) {
+            last = delivery_tag;
+        }
+    }
+    out.push_str(&format!("host: amqp mandatory to nowhere: returned {code} {:?}, confirmed {first}; 99 more confirmed up to {last}\n", String::from_utf8_lossy(&r.body)));
+    // Unknown exchange: the channel closes with 404.
+    c.publish(4, "no-such-exchange", "", b"x")?;
+    out.push_str(&format!("host: amqp publish to a missing exchange: channel closed with {}\n", c.channel_closed(4)?));
+    Ok(out)
+}
+
+/// Login, exclusive and auto-delete queues, requeue when a consumer's
+/// connection goes, heartbeats.
+fn amqp_connections(port: u16, c: &mut amqp::Client) -> amqp::Result<String> {
+    let mut out = String::new();
+    let wrong = amqp::Client::connect_as(port, Duration::ZERO, "guest", "wrong", 0).err().unwrap_or_default();
+    out.push_str(&format!("host: amqp wrong password: {wrong}\n"));
+    c.open(5)?;
+    let mine = c.queue_with(5, "mine", true, false)?;
+    let mut other = amqp::Client::connect(port, Duration::from_secs(10))?;
+    other.open(1)?;
+    other.send(1, &amqp::Method::QueueDeclare { queue: mine.as_bytes(), passive: false, durable: false, exclusive: false, auto_delete: false, no_wait: false, arguments: amqp::Table::EMPTY })?;
+    out.push_str(&format!("host: amqp another connection's exclusive queue: {}\n", other.channel_closed(1)?));
+    // A consumer holds 10 messages unacknowledged and its connection
+    // drops: they go to the next consumer, redelivered.
+    other.open(1)?;
+    let q = other.queue(1, "fragile", false)?;
+    other.qos(1, 10)?;
+    other.consume(1, &q, false)?;
+    for i in 0..10 {
+        c.publish(5, "", &q, format!("fragile {i}").as_bytes())?;
+    }
+    for _ in 0..10 {
+        other.delivery()?;
+    }
+    drop(other);
+    let tag = c.consume(5, &q, false)?;
+    let mut redelivered = 0;
+    for _ in 0..10 {
+        let (ch, m) = c.delivery()?;
+        redelivered += m.redelivered as u32;
+        c.ack(ch, m.tag)?;
+    }
+    c.cancel(5, &tag)?;
+    out.push_str(&format!("host: amqp a consumer's connection dropped with 10 unacknowledged: {redelivered} redelivered to the next\n"));
+    // Auto-delete goes with its last consumer.
+    let auto = c.queue_with(5, "auto", false, true)?;
+    let tag = c.consume(5, &auto, true)?;
+    c.cancel(5, &tag)?;
+    let gone = c.passive(5, &auto)?;
+    out.push_str(&format!("host: amqp auto-delete queue after its consumer: {gone:?}\n"));
+    // Heartbeats every second: the broker sends them, and closes a
+    // client that sends nothing for two intervals.
+    let mut quiet = amqp::Client::connect_as(port, Duration::from_secs(10), "guest", "guest", 1)?;
+    let closed = quiet.until_closed(Duration::from_secs(8));
+    out.push_str(&format!("host: amqp heartbeats: {} received; a silent client closed: {closed}\n", if quiet.heartbeats > 0 { "some" } else { "none" }));
+    Ok(out)
+}
+
+/// 64 KiB bodies cross, 65 KiB ones are refused, and a full store holds
+/// the publisher back until a consumer makes room.
+fn amqp_bodies(port: u16, c: &mut amqp::Client) -> amqp::Result<String> {
+    let mut out = String::new();
+    c.open(6)?;
+    let q = c.queue(6, "big", false)?;
+    let body: Vec<u8> = (0..65536u32).map(|i| (i * 7 % 251) as u8).collect();
+    c.publish(6, "", &q, &body)?;
+    let m = c.get(6, &q, true)?.ok_or("the 64 KiB message is missing")?;
+    out.push_str(&format!("host: amqp 64 KiB body came back intact: {}\n", m.body == body));
+    let mut more = body.clone();
+    more.extend_from_slice(&[0; 1024]);
+    c.publish(6, "", &q, &more)?;
+    out.push_str(&format!("host: amqp 65 KiB body: channel closed with {}\n", c.channel_closed(6)?));
+    // 100 messages of 60,000 bytes are 6 MB, more than the 4 MiB store.
+    const N: usize = 100;
+    let publisher = std::thread::spawn(move || -> amqp::Result<Duration> {
+        let mut p = amqp::Client::connect(port, Duration::from_secs(10))?;
+        p.open(1)?;
+        p.confirm(1)?;
+        let t0 = Instant::now();
+        for i in 0..N {
+            let mut b = vec![(i % 256) as u8; 60_000];
+            b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            p.publish(1, "", "big", &b)?;
+        }
+        for _ in 0..N {
+            p.expect(1, |m| matches!(m, amqp::Method::BasicAck { .. }))?;
+        }
+        let t = t0.elapsed();
+        p.close()?;
+        Ok(t)
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    let stalled = !publisher.is_finished();
+    c.open(6)?;
+    c.qos(6, 4)?;
+    c.consume(6, &q, false)?;
+    let mut in_order = true;
+    for i in 0..N {
+        let (ch, m) = c.delivery()?;
+        in_order &= m.body.len() == 60_000 && m.body[..8] == (i as u64).to_le_bytes();
+        c.ack(ch, m.tag)?;
+    }
+    let t = publisher.join().map_err(|_| "the publisher panicked")??;
+    out.push_str(&format!("host: amqp store full: the publisher waited for the consumer: {stalled}; {N} messages of 60,000 bytes arrived in order: {in_order} ({} ms)\n", t.as_millis()));
+    Ok(out)
+}
+
+/// Numbers, not checks: publish-to-deliver latency of 64-byte messages
+/// and messages a second with 1 and 4 publishers.
+fn amqp_numbers(port: u16) -> amqp::Result<String> {
+    let mut c = amqp::Client::connect(port, Duration::from_secs(10))?;
+    c.open(1)?;
+    let q = c.queue(1, "", true)?;
+    c.consume(1, &q, true)?;
+    let mut rtt = Vec::new();
+    for _ in 0..200 {
+        let t0 = Instant::now();
+        c.publish(1, "", &q, &[b'x'; 64])?;
+        c.delivery()?;
+        rtt.push(t0.elapsed().as_micros() as u64);
+    }
+    rtt.sort();
+    let mut out = format!("host: amqp numbers: 64-byte publish to delivery median {} us, 90th percentile {} us\n", rtt[100], rtt[180]);
+    for publishers in [1usize, 4] {
+        const EACH: usize = 2000;
+        let total = publishers * EACH;
+        let t0 = Instant::now();
+        let threads: Vec<_> = (0..publishers)
+            .map(|_| {
+                let q = q.clone();
+                std::thread::spawn(move || -> amqp::Result<()> {
+                    let mut p = amqp::Client::connect(port, Duration::from_secs(10))?;
+                    p.open(1)?;
+                    for _ in 0..EACH {
+                        p.publish(1, "", &q, &[b'y'; 64])?;
+                    }
+                    p.close()
+                })
+            })
+            .collect();
+        for _ in 0..total {
+            c.delivery()?;
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        for t in threads {
+            t.join().map_err(|_| "a publisher panicked")??;
+        }
+        out.push_str(&format!("host: amqp numbers: {publishers} publisher(s), {total} messages of 64 bytes: {:.0} messages/s\n", total as f64 / secs));
+    }
+    c.close()?;
+    Ok(out)
 }
 
 const TESTS: &[Test] = &[
@@ -1554,12 +2008,23 @@ const TESTS: &[Test] = &[
     // anything but #connect and #ping.
     Test {
         args: "demo=net nc",
-        secs: 90,
+        secs: 150,
         input: nc_input,
-        expect: "root: run nc: grants console service net|nc: the stack refused #listen: true, #lossy: true|nc: ping 10.0.2.2: |nc: connected to 10.0.2.2:|hello from the host|nc: 24 byte(s) received, the peer closed|run: nc exited with code 0|host: nc sent \"hello from stage\"|host: nc closed its side|nc: crashing with the connection open|host: nc's connection ended after it crashed|2 connection(s) routed to a holder of their own, 0 route(s) in use, 1 reset because their holder died",
+        expect: "nc: the stack refused #listen: true, #lossy: true|nc: ping 10.0.2.2: |nc: connected to 10.0.2.2:|hello from the host|nc: 24 byte(s) received, the peer closed|run: nc exited with code 0|host: nc sent \"hello from stage\"|host: nc closed its side|nc: crashing with the connection open|host: nc's connection ended after it crashed|nc: the stack refused #listen on port 7001: true|root: run nc: grants console service net listen 7000|nc: listening on tcp port 7000|nc: accepted 10.0.2.2:|host: nc -l said \"hello from the listener\"|hello, listener|nc: 16 byte(s) received, the peer closed|host: nc -l closed its side|3 connection(s) routed to a holder of their own, 0 route(s) in use, 1 reset because their holder died",
         ready: "stage> ",
         check: None,
         net: Some(("", "stage> ", nc_check)),
+    },
+    // AMQP: `amqpd` (manifest `listen(5672)`) speaks AMQP 0-9-1 with
+    // clients on the host.
+    Test {
+        args: "demo=net amqp",
+        secs: 150,
+        input: amqp_input,
+        expect: "root: run amqpcat: service amqp not running|root: run amqpd: grants console workers timer data listen 5672 provide amqp|amqpd: listening on tcp port 5672|host: amqp connection open|host: amqp passive declare of a missing queue: Some(404)|host: amqp work queue: 1000 messages, consumers got|, 0 lost, 0 doubled|host: amqp fanout: 10 messages to 2 queues, 20 delivered|host: amqp topic: *.orange.* got lazy.orange.elephant quick.orange.fox quick.orange.rabbit; *.*.rabbit and lazy.# got lazy.brown.fox lazy.orange.elephant lazy.pink.rabbit quick.orange.rabbit|host: amqp get: get 0, get 1, get 2, then get-empty|host: amqp reject: redelivered false then true; after recover true; after nack the queue is empty: true|host: amqp mandatory to nowhere: returned 312 \"lost?\", confirmed 1; 99 more confirmed up to 100|host: amqp publish to a missing exchange: channel closed with 404|host: amqp wrong password: could not open an AMQP connection: refused with 403|host: amqp another connection's exclusive queue: 405|host: amqp a consumer's connection dropped with 10 unacknowledged: 10 redelivered to the next|host: amqp auto-delete queue after its consumer: Some(404)|host: amqp heartbeats: some received; a silent client closed: true|host: amqp 64 KiB body came back intact: true|host: amqp 65 KiB body: channel closed with 311|host: amqp store full: the publisher waited for the consumer: true; 100 messages of 60,000 bytes arrived in order: true|amqpcat: 100 message(s), 590 bytes, sum 45920, 0 redelivered|amqpcat: 1 message(s), 65536 bytes, sum 8189175, 0 redelivered|amqpcat: 3 bytes, 0 left: one|amqpcat: published 5 message(s) of 11 bytes to tohost|host: amqp from a program: 5 message(s), all \"hello stage\": true|host: amqp 64 KiB from a program: 65536 bytes, intact: true|amqpcat: 10 message(s) unacknowledged, crashing|host: amqp a program crashed with 10 unacknowledged: 10 redelivered to the host|host: amqp numbers: 4 publisher(s)|host: amqp connection closed",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", amqp_check)),
     },
     // SSH design, step 1: two session shells with the user profile beside
     // the console shell, ended by exit and by killing their domains.
