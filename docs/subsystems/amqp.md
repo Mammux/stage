@@ -73,6 +73,12 @@ requeue, purge, delete). A publisher whose message does not fit says
 largest message fits again, so a full store holds publishers back
 instead of dropping. The largest body is 64 KiB.
 
+If the broker actor dies, the main actor stops the connection and session
+actors; when the broker comes back, its `#init` calls `Broker::clear`
+(which frees every message still in a queue or unacknowledged) and the
+`#wire` messages reset the restarted connection and session actors, so
+the store's chunks come back without restarting `amqpd`.
+
 Large statics must be all zero bytes, or they land in `.data` and in the
 program file: `Broker::new` and the connection and session tables are
 `MaybeUninit::zeroed` and set up in place.

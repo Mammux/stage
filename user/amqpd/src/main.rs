@@ -432,7 +432,14 @@ fn main_handle(d: &'static Delivery) {
     }
     match team().handle(d) {
         Event::None => {}
-        Event::Up(0) => broker_up(),
+        Event::Up(0) => {
+            broker_up();
+            for i in 1..MEMBERS {
+                if team().is_up(i) {
+                    wire(i);
+                }
+            }
+        }
         Event::Up(i) => wire(i),
         Event::Down { member: 0, .. } => {
             // Everything the broker knew is gone: so are the connections
