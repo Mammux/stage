@@ -10,14 +10,13 @@ memory actor's messages are listed in
 * `boot.S` builds `BOOT_PT` before any Rust runs: an identity map of
   0x8000_0000 (for the jump), a direct map of physical 0..4 GiB at
   `0xFFFF_FFC0_0000_0000`, and the kernel image at
-  `0xFFFF_FFFF_8000_0000`, all as 1 GiB pages. It turns on Sv39 and jumps
-  to the high half; secondary harts do the same from their physical entry
-  point.
+  `0xFFFF_FFFF_8000_0000`, as 1 GiB or 2 MiB pages; the 2 MiB region
+  holding the per-hart kernel stacks uses 4 KiB pages so the guard page
+  below each stack is unmapped. It turns on Sv39 and jumps to the high
+  half; secondary harts do the same from their physical entry point.
 * Each domain's root table copies the upper half of `BOOT_PT`, so the
   kernel is mapped everywhere and the identity entry never is. User pages
   are 4 KiB. The user address layout is in `abi::layout`.
-* Because the kernel and direct map use 1 GiB pages, the per-hart kernel
-  stacks have no guard pages.
 * The kernel reads user memory only through the domain's page table,
   never by dereferencing a user pointer. A pointer outside the domain
   gives `BadAddr`.
