@@ -68,7 +68,7 @@ when a change leaves something out or an idea for later comes up.
 
 * One damage rectangle per present, one display (scanout 0), no window
   resizing, and no alpha between windows.
-* No keyboard layouts besides US ASCII.
+* Only the US and Norwegian keyboard layouts (with AltGr and dead keys).
 * An app without event credit loses key events (they are counted).
 * The terminal knows no escape sequences (they are skipped) and has no
   scrollback.
