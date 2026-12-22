@@ -29,10 +29,12 @@ mod user;
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-pub const KSTACK_SHIFT: usize = 14;
-pub const KSTACK_SIZE: usize = 1 << KSTACK_SHIFT; // 16 KiB
+pub const KSTACK_SIZE: usize = 16 * 1024;
+pub const KSTACK_GUARD: usize = 4096;
+pub const KSTACK_STRIDE: usize = KSTACK_SIZE + KSTACK_GUARD;
+const MAX_HARTS: usize = sched::MAX_HARTS;
 
-global_asm!(include_str!("boot.S"), KSTACK_SHIFT = const KSTACK_SHIFT);
+global_asm!(include_str!("boot.S"), KSTACK_STRIDE = const KSTACK_STRIDE, MAX_HARTS = const MAX_HARTS);
 global_asm!(include_str!("trap.S"));
 global_asm!(include_str!("user.S"));
 
@@ -88,12 +90,14 @@ fn find_virtio_nth(info: &dtb::BootInfo, id: u32, n: usize) -> Option<(dtb::Regi
 
 pub static SERVICES: spin::Once<Services> = spin::Once::new();
 
-#[repr(C, align(16))]
-pub struct Stacks([[u8; KSTACK_SIZE]; sched::MAX_HARTS]);
+#[repr(C, align(4096))]
+pub struct Stacks([[u8; KSTACK_STRIDE]; sched::MAX_HARTS]);
 
-/// Per-hart kernel stacks. Guard pages come with Sv39 in milestone 5.
+/// Per-hart kernel stacks: each has an unmapped guard page below it. The
+/// guard is the first page of its stride; the stack is the pages above.
 #[no_mangle]
-pub static mut KSTACKS: Stacks = Stacks([[0; KSTACK_SIZE]; sched::MAX_HARTS]);
+#[link_section = ".bss.stacks"]
+pub static mut KSTACKS: Stacks = Stacks([[0; KSTACK_STRIDE]; sched::MAX_HARTS]);
 
 static BOOT_INFO: spin::Once<dtb::BootInfo> = spin::Once::new();
 static ONLINE: AtomicUsize = AtomicUsize::new(0);
@@ -245,7 +249,7 @@ extern "C" fn kmain(hartid: usize, dtb_addr: usize) -> ! {
     // Start the other harts; they go straight into their scheduler loops.
     ONLINE.store(1, Ordering::SeqCst);
     for h in sched::harts().iter().filter(|h| h.id != hartid) {
-        let top = core::ptr::addr_of!(KSTACKS) as usize + (h.id + 1) * KSTACK_SIZE;
+        let top = core::ptr::addr_of!(KSTACKS) as usize + (h.id + 1) * KSTACK_STRIDE;
         // Secondaries start with the MMU off, so they need the physical entry.
         let entry = mem::virt_to_phys(_secondary_start as *const () as usize);
         if let Err(e) = sbi::hart_start(h.id, entry, top) {

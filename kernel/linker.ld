@@ -33,8 +33,12 @@ SECTIONS
     .bss (NOLOAD) : AT(ADDR(.bss) - KERNEL_OFFSET) {
         __bss_start = .;
         *(.sbss .sbss.*)
+        . = ALIGN(0x200000);
+        __kstacks_start = .;
+        *(.bss.stacks)
+        . = ALIGN(4096);
+        __kstacks_end = .;
         *(.bss .bss.*)
-        . = ALIGN(8);
         __bss_end = .;
     }
 
