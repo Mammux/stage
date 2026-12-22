@@ -158,7 +158,7 @@ impl Stack {
             s.rx_free[c as usize] = (RX_CHUNKS - 1 - c) as u16;
         }
         s.rx_nfree = RX_CHUNKS;
-        self.tcp.listeners[l] = Listener { port, cap: s.worker, credit: i64::MAX, ring: r as u8, owner: 0 };
+        self.tcp.listeners[l] = Listener { port, cap: s.worker, credit: i64::MAX, ring: r as u8, owner: 0, watch: 0 };
         // Take whatever was submitted before we were ready.
         self.ring_poll(r);
         Ok(wake)
@@ -207,7 +207,7 @@ impl Stack {
         }
         let _ = rt::drop_cap(buf);
         let _ = rt::drop_cap(worker);
-        self.tcp.listeners[l as usize] = Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0 };
+        self.tcp.listeners[l as usize] = Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0, watch: 0 };
         rt::println!("tcpip: the server on port {} went away: {} connection(s) reset", port, reset);
     }
 

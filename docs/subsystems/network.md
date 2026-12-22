@@ -102,10 +102,13 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   connections send no events until they are `#route`d (the stack holds
   them, and takes no window credit for them), so the program can hand
   each to an actor of its own (`amqpd`).
-* **Dead holders.** When an event for a routed or actively opened
-  connection cannot be sent because its holder has died (a program that
-  ended without closing it), the stack resets the connection at the end
-  of that handler run. `#routestats` counts these as its third word.
+* **Dead holders.** The stack watches a program's actor (through the
+  spawn actor) when it opens connections or listens, and watches the
+  holder of an active open; when a `#down` arrives it resets the
+  connection at once. A holder it could not watch, or a routed holder,
+  is still caught if an event to it fails with `Dead`: the connection is
+  reset at the end of that handler run. `#routestats` counts these as its
+  third word.
 
 * **Active open.** `#connect(ip, port)` to shard 0, with a holder
   capability and a continuation, opens a connection from an ephemeral

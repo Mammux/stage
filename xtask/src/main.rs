@@ -1416,7 +1416,7 @@ fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
         r.read_to_end(&mut rest).map_err(|e| std::io::Error::other(format!("waiting for nc to close: {e}")))?;
         let mut report = format!("\nhost: nc sent {:?}\nhost: nc closed its side ({} more byte(s))\n", line.trim_end(), rest.len());
         // `nc crash`: it dies with the connection open; the stack must
-        // reset the connection when the host's next bytes find it gone.
+        // reset the connection at once, without waiting for the host.
         type_(format!("run nc crash 10.0.2.2 {port}\r").as_bytes());
         let t0 = Instant::now();
         let s = loop {
@@ -1431,10 +1431,8 @@ fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
         let mut r = BufReader::new(s.try_clone()?);
         let mut line = String::new();
         r.read_line(&mut line)?;
-        // Let it crash before the answer arrives.
-        std::thread::sleep(Duration::from_secs(1));
-        let mut w = s.try_clone()?;
-        w.write_all(b"are you there?\n")?;
+        // It dies with the connection open: the stack must reset it
+        // without anything more from the host.
         let mut rest = Vec::new();
         match r.read_to_end(&mut rest) {
             // QEMU's user network turns the guest's RST into a close.
