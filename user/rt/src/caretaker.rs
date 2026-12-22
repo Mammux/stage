@@ -33,8 +33,12 @@
 //! service behind it (direction 11), so clients keep a working forward
 //! capability across restarts.
 //!
-//! Not transitive: capabilities passed back through a caretaker are not
-//! wrapped in caretakers of their own (a membrane can come later).
+//! File-system `#dir` capabilities are the exception: a `#dir` request
+//! through a caretaker is answered with a capability to the caretaker
+//! itself (a new forward badge and a target slot), so revoking the
+//! caretaker takes the directory capabilities with it. Other capabilities
+//! passed back through a caretaker are not wrapped (a membrane can come
+//! later).
 //!
 //! The three capabilities to one caretaker actor are told apart by badge:
 //! [`FORWARD`] (SEND only, for clients), [`REVOKE`] (SEND and GRANT, so
@@ -56,19 +60,37 @@
 //! [`caretaker`] does both as one `async` step on an [`exec`](crate::exec)
 //! executor. [`revoke`] sends `#revoke` through the revoke capability.
 
-use abi::{kind, rights, CapSlot, Delivery, Error, NO_CAP};
+use abi::{kind, rights, tag, CapSlot, Delivery, Error, NO_CAP, REPLY_NEW};
 use protocols::caretaker::{Request, Response};
 use protocols::domain::SpawnRequest;
+use protocols::fs::Response as FsResponse;
 use protocols::Code;
 
 use crate::{drop_cap, mint, send};
 
 pub use abi::caretaker::{FORWARD, REVOKE};
 
+/// Directory targets behind a caretaker: forward capabilities badged
+/// [`DIR_FORWARD`] + the index in `dirs`.
+const MAX_DIRS: usize = 8;
+const DIR_FORWARD: u64 = 1 << 63 | 0xca7e_d000;
+const DIR_INDEX_MASK: u64 = 0xff;
+/// Pending `#dir` requests: the reply badge from the target and the
+/// client's continuation.
+const MAX_PENDING: usize = 8;
+
 /// A caretaker's state: the actor's state pointer points at one of these.
 pub struct Caretaker {
     /// The real capability (`NO_CAP` once revoked).
     target: CapSlot,
+    /// Directory capabilities obtained through `#dir`, each behind a
+    /// forward badge of this caretaker.
+    dirs: [CapSlot; MAX_DIRS],
+    /// A capability to this caretaker with GRANT, for minting directory
+    /// forward capabilities.
+    self_cap: CapSlot,
+    /// `#dir` requests whose answer from the target is on its way.
+    pending: [(u64, CapSlot); MAX_PENDING],
     /// The caretaker's own capability with KILL and without GRANT: it is
     /// moved to the spawn actor with `#stop`.
     me: CapSlot,
@@ -82,7 +104,17 @@ pub struct Caretaker {
 impl Caretaker {
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
-        Caretaker { target: NO_CAP, me: NO_CAP, spawn: NO_CAP, set_up: false, revoked: false, forwarded: 0 }
+        Caretaker {
+            target: NO_CAP,
+            dirs: [NO_CAP; MAX_DIRS],
+            self_cap: NO_CAP,
+            pending: [(0, NO_CAP); MAX_PENDING],
+            me: NO_CAP,
+            spawn: NO_CAP,
+            set_up: false,
+            revoked: false,
+            forwarded: 0,
+        }
     }
 
     /// True once `#revoke` has been handled.
@@ -93,10 +125,15 @@ impl Caretaker {
     /// Handle one delivery: the caretaker's whole behaviour.
     pub fn handle(&mut self, d: &Delivery) {
         if d.kind != kind::REQUEST {
+            self.reply(d);
             return;
         }
-        if d.badge == FORWARD {
-            return self.forward(d);
+        let is_dir_forward = (d.badge & !DIR_INDEX_MASK) == DIR_FORWARD;
+        if d.badge == FORWARD || is_dir_forward {
+            return match self.target_for(d.badge) {
+                Some(t) => self.forward_to(t, d),
+                None => refuse(d, Error::Dead),
+            };
         }
         let Ok(Some(r)) = Request::decode(d, &[]) else { return };
         match (d.badge, r) {
@@ -104,6 +141,11 @@ impl Caretaker {
                 self.target = CapSlot(target as u32);
                 self.me = CapSlot(me as u32);
                 self.spawn = CapSlot(spawn as u32);
+                if d.caps[0] != NO_CAP {
+                    if let Ok(s) = crate::keep(d.caps[0]) {
+                        self.self_cap = s;
+                    }
+                }
                 self.set_up = true;
             }
             (REVOKE, Request::Retarget { target }) => {
@@ -115,6 +157,7 @@ impl Caretaker {
                 let Ok(new) = crate::keep(target) else {
                     return refuse(d, Error::BadCap);
                 };
+                self.drop_dirs();
                 let _ = drop_cap(core::mem::replace(&mut self.target, new));
                 let _ = crate::respond(d.reply, Response::Ok);
             }
@@ -123,7 +166,17 @@ impl Caretaker {
                     return refuse(d, Error::Dead);
                 }
                 self.revoked = true;
+                self.drop_dirs();
                 let _ = drop_cap(core::mem::replace(&mut self.target, NO_CAP));
+                if self.self_cap != NO_CAP {
+                    let _ = drop_cap(core::mem::replace(&mut self.self_cap, NO_CAP));
+                }
+                for p in self.pending.iter_mut() {
+                    if p.1 != NO_CAP {
+                        fail_reply(core::mem::replace(&mut p.1, NO_CAP), Error::Dead);
+                    }
+                    p.0 = 0;
+                }
                 // The spawn actor stops us and answers the revoker's
                 // continuation with #ok once we are dead.
                 let me = core::mem::replace(&mut self.me, NO_CAP);
@@ -135,18 +188,113 @@ impl Caretaker {
         }
     }
 
+    /// The real target behind a forward badge, if it is still valid.
+    fn target_for(&self, b: u64) -> Option<CapSlot> {
+        if self.revoked {
+            return None;
+        }
+        if b == FORWARD {
+            return (self.target != NO_CAP).then_some(self.target);
+        }
+        let i = (b & DIR_INDEX_MASK) as usize;
+        (i < MAX_DIRS && self.dirs[i] != NO_CAP).then_some(self.dirs[i])
+    }
+
+    /// Drop every directory capability obtained through this caretaker;
+    /// their forward badges stay dead.
+    fn drop_dirs(&mut self) {
+        for t in self.dirs.iter_mut() {
+            if *t != NO_CAP {
+                let _ = drop_cap(core::mem::replace(t, NO_CAP));
+            }
+        }
+        for p in self.pending.iter_mut() {
+            if p.1 != NO_CAP {
+                fail_reply(core::mem::replace(&mut p.1, NO_CAP), Error::Dead);
+            }
+            p.0 = 0;
+        }
+    }
+
     /// Pass a message from a client on to the target, unchanged.
-    fn forward(&mut self, d: &Delivery) {
-        if self.revoked || self.target == NO_CAP {
+    fn forward_to(&mut self, target: CapSlot, d: &Delivery) {
+        if self.revoked || target == NO_CAP {
             return refuse(d, Error::Dead);
+        }
+        if d.tag == tag!("dir") && d.reply != NO_CAP {
+            return self.intercept_dir(target, d);
         }
         self.forwarded += 1;
         // SAFETY: the payload belongs to this delivery.
-        let e = crate::send_buf_done(self.target, d.reply, &crate::proxy::message(d), unsafe { d.payload() });
+        let e = crate::send_buf_done(target, d.reply, &crate::proxy::message(d), unsafe { d.payload() });
         // Only a failed send returns: the target is gone or full.
         self.forwarded -= 1;
         refuse(d, e);
     }
+
+    /// Forward a `#dir` request with our own continuation, so the
+    /// directory capability it brings back can be put behind us.
+    fn intercept_dir(&mut self, target: CapSlot, d: &Delivery) {
+        let Some(p) = self.pending.iter().position(|p| p.0 == 0) else {
+            return refuse(d, Error::Full);
+        };
+        let Ok(client_reply) = crate::keep(d.reply) else {
+            return refuse(d, Error::Dead);
+        };
+        // SAFETY: the payload belongs to this delivery.
+        match crate::send_buf(target, REPLY_NEW, &crate::proxy::message(d), unsafe { d.payload() }) {
+            Ok(badge) => {
+                self.pending[p] = (badge, client_reply);
+                self.forwarded += 1;
+            }
+            Err(e) => fail_reply(client_reply, e),
+        }
+    }
+
+    /// A reply to one of our own `#dir` requests.
+    fn reply(&mut self, d: &Delivery) {
+        let Some(p) = self.pending.iter().position(|p| p.0 != 0 && p.0 == d.badge) else { return };
+        let (_, client_reply) = core::mem::replace(&mut self.pending[p], (0, NO_CAP));
+        if self.forwarded > 0 {
+            self.forwarded -= 1;
+        }
+        if d.kind == kind::BROKEN {
+            return fail_reply(client_reply, Error::Dead);
+        }
+        if d.tag == tag!("directory") && d.caps[0] != NO_CAP {
+            let Ok(target) = crate::keep(d.caps[0]) else {
+                return fail_reply(client_reply, Error::Full);
+            };
+            let Some(i) = self.dirs.iter().position(|&c| c == NO_CAP) else {
+                let _ = drop_cap(target);
+                return fail_reply(client_reply, Error::Full);
+            };
+            let Ok(forward) = crate::mint(self.self_cap, DIR_FORWARD | i as u64, rights::SEND) else {
+                let _ = drop_cap(target);
+                return fail_reply(client_reply, Error::Full);
+            };
+            self.dirs[i] = target;
+            let m = FsResponse::Directory { dir: forward }.encode().message;
+            let _ = crate::send(client_reply, NO_CAP, &m);
+            let _ = drop_cap(client_reply);
+            let _ = drop_cap(forward);
+            return;
+        }
+        // An error or anything else: pass it on unchanged.
+        // SAFETY: the payload belongs to this delivery.
+        let e = crate::send_buf(client_reply, NO_CAP, &crate::proxy::message(d), unsafe { d.payload() });
+        let _ = drop_cap(client_reply);
+        if e.is_ok() {
+            return;
+        }
+    }
+}
+
+/// Answer a kept client continuation with `#error(e)` and drop it.
+fn fail_reply(reply: CapSlot, e: Error) {
+    let m = FsResponse::Error { code: Code::from_error(e) }.encode().message;
+    let _ = crate::send(reply, NO_CAP, &m);
+    let _ = drop_cap(reply);
 }
 
 /// Answer `d`'s continuation, if any, with `#error(e)`.
@@ -194,11 +342,16 @@ pub fn take(actor: CapSlot, target: CapSlot, spawn: CapSlot) -> Result<Revocable
 /// copies are minted from the forward capability, not the revoke one).
 pub fn take_giving(actor: CapSlot, target: CapSlot, spawn: CapSlot, forward_rights: u8) -> Result<Revocable, Error> {
     let me = mint(actor, 0, rights::SEND | rights::KILL)?;
+    let self_cap = mint(actor, 0, rights::SEND | rights::GRANT)?;
     let forward = mint(actor, FORWARD, forward_rights)?;
     let revoke = mint(actor, REVOKE, rights::SEND | rights::GRANT)?;
     // Queued before anyone else can have a capability to the caretaker,
     // so it is the first message it handles.
-    send(actor, NO_CAP, &Request::Take { target: target.0 as u64, me: me.0 as u64, spawn: spawn.0 as u64 }.encode().message)?;
+    let mut m = Request::Take { target: target.0 as u64, me: me.0 as u64, spawn: spawn.0 as u64 }.encode().message;
+    m.caps[0] = self_cap;
+    let sent = send(actor, NO_CAP, &m);
+    let _ = drop_cap(self_cap);
+    sent?;
     drop_cap(actor)?;
     Ok(Revocable { forward, revoke })
 }

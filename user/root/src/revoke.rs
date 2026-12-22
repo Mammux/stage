@@ -35,10 +35,24 @@ rt::caretaker_entry!(revoke_caretaker_main);
 
 /// `#add` requests the server has answered.
 static ADDS: AtomicU64 = AtomicU64::new(0);
+/// The server's own capability, for answering `#dir` with a target.
+static mut SELF: CapSlot = NO_CAP;
 
-/// Answers `#add(a, b)` with `#sum(a + b)`; counts them.
+/// Answers `#add(a, b)` with `#sum(a + b)`; counts them; `#dir` answers
+/// `#directory` with a capability to the server, to test wrapped `#dir`.
 fn server(_state: usize, d: &Delivery) {
-    if d.tag == tag!("add") {
+    if d.tag == tag!("self") {
+        let c = rt::keep(d.caps[0]).unwrap_or(NO_CAP);
+        unsafe { *core::ptr::addr_of_mut!(SELF) = c };
+    } else if d.tag == tag!("dir") {
+        let self_cap = unsafe { *core::ptr::addr_of!(SELF) };
+        if let Ok(cap) = rt::mint(self_cap, 0, rights::SEND) {
+            let mut m = Message::new(tag!("directory"));
+            m.caps[0] = cap;
+            let _ = rt::send(d.reply, NO_CAP, &m);
+            let _ = rt::drop_cap(cap);
+        }
+    } else if d.tag == tag!("add") {
         ADDS.fetch_add(1, SeqCst);
         let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("sum"), [d.data[0] + d.data[1]]));
     }
@@ -99,9 +113,26 @@ async fn run() {
     let (Some(a), Some(b), Some(c)) = (caretaker(0, server).await, caretaker(1, server).await, caretaker(2, holder).await) else {
         return check(false, "three caretakers created");
     };
+    if let Ok(copy) = rt::mint(server, 0, rights::SEND | rights::GRANT) {
+        let mut m = Message::new(tag!("self"));
+        m.caps[0] = copy;
+        let _ = rt::send(server, NO_CAP, &m);
+        let _ = rt::drop_cap(copy);
+    }
 
     // 1. Forwarding.
     check(add(a.forward, 2, 3).await == Some(5) && add(b.forward, 4, 5).await == Some(9), "requests through two caretakers are answered by the server");
+
+    // 1b. A capability from `#dir` goes through the same caretaker and is
+    // revoked with it.
+    let dir_cap = match ask(a.forward, &Message::new(tag!("dir"))) {
+        Ok(r) => {
+            let d = r.await;
+            if d.tag == tag!("directory") { rt::keep(d.caps[0]).unwrap_or(NO_CAP) } else { NO_CAP }
+        }
+        Err(_) => NO_CAP,
+    };
+    check(dir_cap != NO_CAP && add(dir_cap, 2, 3).await == Some(5), "a #dir capability is behind the caretaker and reaches the server");
 
     // 2. Clients cannot revoke.
     let d = ask(b.forward, &Message::new(tag!("revoke"))).ok();
@@ -146,6 +177,7 @@ async fn run() {
     check(dn.tag == tag!("down") && dn.data[0] == rt::abi::down::STOPPED, "a monitor of the caretaker gets #down(stopped)");
     check(refused, "a request sent right behind #revoke is refused, not forwarded");
     check(ADDS.load(SeqCst) == adds, "the server saw nothing after the revocation");
+    check(dir_cap != NO_CAP && rt::send(dir_cap, NO_CAP, &Message::with(tag!("add"), [1, 2])) == Err(Error::Dead), "revoking the caretaker revokes the #dir capability it handed out");
 
     // 4. Afterwards everything through a is Dead.
     let sent = rt::send(a.forward, rt::abi::REPLY_NEW, &Message::with(tag!("add"), [1, 2]));
