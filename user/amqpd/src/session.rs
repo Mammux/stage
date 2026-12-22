@@ -183,10 +183,22 @@ fn reset(s: &mut Sess) {
             let _ = rt::drop_cap(c);
         }
     }
+    (s.events, s.open, s.client) = (NO_CAP, NO_CAP, NO_CAP);
+    forget(s);
+}
+
+/// Give back the session's chunks and clear its protocol state, without
+/// touching capability slots (for a restart where a broken `#open` gone).
+fn forget(s: &mut Sess) {
     // An unfinished message gives its chunks back.
     s.writer = None;
-    (s.events, s.open, s.client) = (NO_CAP, NO_CAP, NO_CAP);
-    (s.wait, s.held, s.sending) = (None, None, None);
+    if let Some((_, _, _, Asked::Publish { handle, .. })) = s.held.take() {
+        STORE.free(handle);
+    }
+    if let Some((_, Asked::Publish { handle, .. })) = s.wait.take() {
+        STORE.free(handle);
+    }
+    s.sending = None;
     (s.phase, s.badge, s.broker_full, s.events_full, s.mandatory, s.skip) = (Phase::Idle, 0, false, false, false, 0);
     (s.refusal, s.opening) = (0, 0);
     s.consumers = [(NONE, false); CONSUMERS];
@@ -233,6 +245,18 @@ pub fn handle(k: usize, d: &'static Delivery) {
 fn from_main(s: &mut Sess, d: &Delivery) {
     match d.tag {
         t if t == tag!("wire") => {
+            if s.phase != Phase::Idle {
+                // The actor was restarted after the broker died: drop the
+                // program's caps and forget the session (its `#open` reply
+                // was broken by the kernel when the actor died).
+                for c in [s.events, s.client] {
+                    if c != NO_CAP {
+                        let _ = rt::drop_cap(c);
+                    }
+                }
+                (s.events, s.open, s.client) = (NO_CAP, NO_CAP, NO_CAP);
+                forget(s);
+            }
             if s.broker != NO_CAP {
                 let _ = rt::drop_cap(s.broker);
             }

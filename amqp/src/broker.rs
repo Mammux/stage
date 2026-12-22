@@ -281,6 +281,31 @@ impl<const M: usize> Broker<M> {
         unsafe { core::mem::MaybeUninit::zeroed().assume_init() }
     }
 
+    /// Forget everything, giving back every message the broker still
+    /// holds: the queues, the unacknowledged deliveries, and then the
+    /// tables. For a broker restart.
+    pub fn clear(&mut self, out: &mut impl Out) {
+        for q in 0..MAX_QUEUES {
+            let mut e = self.queues[q].head;
+            while e != NIL {
+                let en = self.entries[e as usize];
+                self.unref(en.handle, out);
+                e = en.next;
+            }
+        }
+        for o in 0..MAX_OWNERS {
+            for c in 0..MAX_CHANNELS {
+                let mut u = self.chans[o][c].head;
+                while u != NIL {
+                    let un = self.unacked[u as usize];
+                    self.unref(un.handle, out);
+                    u = un.next;
+                }
+            }
+        }
+        self.init();
+    }
+
     /// Make the free lists and the built-in exchanges (and forget
     /// everything else: also for a restart). Element by element, so
     /// nothing the size of a table is built on the stack.
@@ -1040,6 +1065,29 @@ mod tests {
 
     fn h(i: u32) -> Handle {
         Handle(i)
+    }
+
+    #[test]
+    fn clear_frees_every_message() {
+        let mut b = broker();
+        let mut out = Rec::default();
+        b.declare_queue(0, b"q", false, false, false).unwrap();
+        b.open_channel(1, 1).unwrap();
+        b.qos(1, 1, 1).unwrap();
+        b.consume(1, 1, b"q", b"c", false).unwrap();
+        for i in 10..13 {
+            b.publish(b"", b"q", h(i)).unwrap();
+        }
+        b.pump(64, &mut out);
+        assert_eq!(out.delivered.len(), 1);
+        out.freed.clear();
+        b.clear(&mut out);
+        assert_eq!(out.freed.iter().copied().collect::<BTreeSet<_>>(), [h(10), h(11), h(12)].into());
+        assert_eq!(out.freed.len(), 3);
+        assert_eq!(b.counts(), (0, 0));
+        assert_eq!(b.messages(), 0);
+        assert_eq!(b.queue_count(), 0);
+        assert_eq!(b.consumer_count(), 0);
     }
 
     #[test]

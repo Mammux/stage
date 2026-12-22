@@ -99,9 +99,7 @@ fn st() -> &'static mut State {
 pub fn handle(d: &'static Delivery) {
     let s = st();
     if !s.ready {
-        // A new (or restarted) broker starts empty. Messages a dead
-        // broker held are lost with it; their chunks are not reused
-        // until amqpd restarts (the store does not know who holds them).
+        // A new broker starts empty.
         s.broker.init();
         s.ready = true;
     }
@@ -132,6 +130,19 @@ fn from_main(s: &mut State, d: &Delivery) {
     let keep = |c: CapSlot| if c == NO_CAP { NO_CAP } else { rt::keep(c).unwrap_or(NO_CAP) };
     match d.tag {
         t if t == tag!("init") => {
+            // A (re)started broker starts empty. Give every message the
+            // old one held back to the store, and let the main actor wire
+            // the current connection and session actors again.
+            for o in 0..MAX_OWNERS {
+                if s.outs.owners[o] != NO_CAP {
+                    let _ = rt::drop_cap(s.outs.owners[o]);
+                }
+                s.outs.owners[o] = NO_CAP;
+                s.outs.out[o] = 0;
+            }
+            s.stalled = 0;
+            s.more = false;
+            s.broker.clear(&mut s.outs);
             if s.me != NO_CAP {
                 let _ = rt::drop_cap(s.me);
             }
