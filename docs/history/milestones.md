@@ -82,6 +82,10 @@ build log next to this file if the work had steps worth recording).
 | Trace | Per-actor trace filters (`#filter` and shell `trace filter dD.aI|-dD.aI|clear`) and chunked per-hart logs that keep events when a ring fills instead of overwriting the oldest | | |
 | Services | Supervision of the console driver, shell, network stack shards, echo service and link listener: caretakers connect console and shell across restarts, each stack shard has a badge-preserving proxy that root retargets, and a shard restart reattaches its ring and restarts the built-in services that listen on it; `crash console`, `crash shell`, `crash tcpip`, `crash tcpip1..3` and `crash echod` | | |
 | Link | Per-peer policy in `peers` (`run`/`no-run`, `cpu_ms=`, `pages=`, `kmem=`), enforced by root's runner and relay with the actual limit in budget errors; separate control/data bridge transmit queues with exact frame-size admission, so `Credit`/answers are never blocked by `Deliver` data, and `demo=link` bursts 5,000 one-way sends in windows of 500 without loss | | |
+| Net | Dead network holders are watched eagerly: the stack monitors a program's actor for `#connect` and `#listen` and the holder of a system active open, and resets the connection on `#down`; `nc crash`'s connection ends as soon as `nc` dies, without waiting for the host | | |
+| AMQP | Broker restart frees the store chunks the old broker held (`Broker::clear`), resets connection and session actors on `#wire`, and frees in-flight publishes on the broken teardown path; host test `clear_frees_every_message` | | |
+| Storage | `#dir` through a caretaker returns another forward badge of the same caretaker, so revoking the caretaker revokes the directory capability with it; `demo=revoke` checks it | | |
+| Kernel | Per-hart kernel stack guard pages: `KSTACKS` is placed in its own 2 MiB-aligned `.bss.stacks` section, the boot table splits the kernel image at 2 MiB (4 KiB pages around the stacks), and the guard page below each hart's stack is unmapped | | |
 
 ## Decisions worth remembering
 
