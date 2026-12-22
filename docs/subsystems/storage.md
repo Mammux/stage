@@ -90,9 +90,11 @@ up again with `wait` and sends it to the new driver.
   badge has `abi::fs::WRITE` may `#create`, `#remove`, `#rename` or `#mkdir`. Root gives one to
   the console shell (through its caretaker, so `revoke` takes writing away
   too) and to the SSH admin profile. Everyone else, including the web
-  server, gets a read-only capability. A handle or directory capability
-  already handed out is not behind the caretaker: revoking does not stop
-  a write in progress, or take back a directory capability.
+  server, gets a read-only capability. A directory capability from `#dir`
+  obtained through a caretaker is another forward badge of that caretaker,
+  so revoking it takes the directory capability away too. A writer handle
+  already handed out is still not behind the caretaker: revoking does not
+  stop a write in progress.
 
 ## Not done
 

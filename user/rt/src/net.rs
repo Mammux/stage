@@ -24,8 +24,8 @@
 //! [`Inbox::take`] gives back for each event it keeps. So the program's
 //! mailbox never fills and no byte is dropped.
 //!
-//! A connection the program does not close is reset when the program
-//! dies: the stack's next event to it fails, and the stack sends RST.
+//! A connection the program does not close is reset as soon as the
+//! program dies: the stack watches the program's actor and sends RST.
 //!
 //! A program whose manifest lists `listen(PORT)` gets a [`Listener`]
 //! (`Caps::listener`): [`Listener::listen`] starts listening on that port

@@ -10,8 +10,9 @@
 //!
 //! Setup from the root actor: `#fring_attach` with the frame ring shared
 //! with the driver, `#start(timebase_hz, mac, shard)` with caps
-//! [driver, timer], then `#grant` with caps [a capability to this actor],
-//! from which connection capabilities are minted.
+//! [driver, timer], then `#grant` with caps [a capability to this actor,
+//! the spawn actor to watch holders], from which connection capabilities
+//! are minted.
 //!
 //! The stack runs as one shard per hart (web server design, step 4), each
 //! this program in a domain of its own with its own tables. The driver
@@ -49,7 +50,8 @@
 //!   route credit. The continuation gets `#ok(conn, ip, port, badge)`
 //!   with the connection capability once the handshake is done, or
 //!   `#error(Dead)` after a reset or five unanswered SYNs (31 s), or
-//!   `#error(Full)` at once when 8 opens already wait.
+//!   `#error(Full)` at once when 8 opens already wait. The holder is
+//!   watched, so when its actor dies the connection is reset at once.
 //! - `#bind(port)` with caps [listener]: UDP datagrams to `port` arrive as
 //!   `#datagram(ip, src_port, dst_port)` with the data as payload.
 //!   `#sendto(ip, dst_port, src_port)` with a payload sends one.
@@ -78,8 +80,9 @@
 //!   actor grants a program whose manifest lists `service("net")`) may
 //!   only `#connect` and `#ping`, and have `tcp::OWNER_CONNS` connections
 //!   open at once (`Full` past that; up to `tcp::MAX_OWNERS` such
-//!   clients). A connection whose holder has died (an event to it fails
-//!   with `Dead`: the program ended without closing it) is reset. With
+//!   clients). A connection whose holder has died is reset at once (the
+//!   stack watches the program's actor; an event that fails with `Dead`
+//!   still catches a holder it could not watch). With
 //!   `LISTEN_BADGE` too (manifest `listen PORT`), it may also `#listen`
 //!   and give `#credit` on the port in badge bits 32 to 47; the
 //!   connections it accepts count against the same limit, and a dead
@@ -727,6 +730,9 @@ fn handle(_state: usize, d: &Delivery) {
         }
         t if t == tag!("grant") => {
             s.me = rt::keep(d.caps[0]).expect("own cap");
+            if d.caps[1] != NO_CAP {
+                s.tcp.set_spawn(rt::keep(d.caps[1]).expect("spawn cap"));
+            }
             let mac = s.mac.iter().fold(0u64, |a, &b| a << 8 | b as u64);
             if s.shard == 0 {
                 println!("tcpip: {} up, gateway {}, mac {:012x}, room for {} connections per shard", Ip(MY_IP), Ip(GATEWAY), mac, tcp::MAX_CONNS);
@@ -801,6 +807,7 @@ fn handle(_state: usize, d: &Delivery) {
             let (n, bytes, copied) = s.ref_stats();
             let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("refstats"), [n, bytes, copied]));
         }
+        t if t == tag!("down") => s.holder_down(d.badge),
         _ => {}
     }
 }

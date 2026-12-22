@@ -899,9 +899,11 @@ async fn start_net() -> Result<(), Error> {
         m.caps = [client(netsup().actor(NET), 8), only(TIMER, rights::SEND)];
         rt::send(s, NO_CAP, &m)?;
         // The shard's own capability, unbadged, to mint connection
-        // capabilities from; without KILL.
+        // capabilities from; without KILL. And the spawn actor, so it can
+        // watch connection holders and reset their connections when they die.
         let mut m = Message::new(tag!("grant"));
         m.caps[0] = only(s, rights::SEND | rights::GRANT);
+        m.caps[1] = only(SPAWN, rights::SEND);
         call(s, &m).await?;
     }
     let mut m = Message::new(tag!("start"));

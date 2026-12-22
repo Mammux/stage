@@ -21,8 +21,6 @@ when a change leaves something out or an idea for later comes up.
   them directly.
 * The kernel console and IRQ line actors use device registers directly
   from S-mode.
-* The kernel and direct map use 1 GiB pages from the boot table, so the
-  per-hart kernel stacks have no guard pages.
 * No resumable preemption: a handler that overruns its slice is killed,
   not suspended. The banker cannot `#suspend` a domain.
 * Reference counting does not collect cycles: actors that hold
@@ -60,8 +58,6 @@ when a change leaves something out or an idea for later comes up.
 * No appending in place.
 * At most 511 files and directories on a disk in all.
 * One disk only.
-* A capability from `#dir` is not behind a caretaker, so `revoke` does
-  not reach it.
 
 ## GUI
 
@@ -89,8 +85,6 @@ when a change leaves something out or an idea for later comes up.
   `listen(PORT)` in the manifest, one port, from 1024, not a system
   service's; any program may ask for any such port (first come, first
   served).
-* A dead program's idle connection lasts until the peer next sends: the
-  stack notices the holder is gone only when an event to it fails.
 * Active open (`#connect`) only on shard 0.
 * No IP fragments or options, and no DHCP.
 * No answering pings from the host (QEMU's user network does not pass
@@ -103,8 +97,7 @@ when a change leaves something out or an idea for later comes up.
 ## AMQP
 
 * In memory only: no durable queues or persistent messages, so a
-  restart of `amqpd` loses everything. If only the broker actor dies,
-  the chunks its messages held stay taken until `amqpd` restarts.
+  restart of `amqpd` loses everything.
 * No virtual hosts besides `/`, no transactions (`tx.*`), no `headers`
   exchange, no exchange-to-exchange bindings, no TLS, and PLAIN login
   only, with passwords in clear in `data/amqpd/users`.

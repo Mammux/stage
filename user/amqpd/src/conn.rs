@@ -323,6 +323,15 @@ pub fn handle(k: usize, d: &'static Delivery) {
 fn from_main(k: usize, c: &mut Conn, d: &Delivery) {
     match d.tag {
         t if t == tag!("wire") => {
+            if c.phase != Phase::Idle {
+                // The actor was restarted after the broker died: forget
+                // the old connection and give its chunks back.
+                if c.conn != NO_CAP {
+                    let _ = rt::send(c.conn, NO_CAP, &Message::new(tag!("close")));
+                    let _ = rt::drop_cap(c.conn);
+                }
+                reset(c);
+            }
             if c.broker != NO_CAP {
                 let _ = rt::drop_cap(c.broker);
             }
@@ -533,6 +542,9 @@ fn abandon(c: &mut Conn) {
 /// No connection (field by field: the whole is too big for the stack).
 fn reset(c: &mut Conn) {
     if let Some(Asked::Publish { handle, .. }) = c.retry {
+        STORE.free(handle);
+    }
+    if let Some((_, Asked::Publish { handle, .. })) = c.wait {
         STORE.free(handle);
     }
     c.phase = Phase::Idle;
@@ -1178,6 +1190,9 @@ fn answered(c: &mut Conn, asked: Asked, d: &Delivery) {
     }
     if d.kind == kind::BROKEN {
         // The broker died; the main actor ends this connection too.
+        if let Asked::Publish { handle, .. } = asked {
+            STORE.free(handle);
+        }
         return connection_error(c, code::INTERNAL_ERROR, 0, 0);
     }
     // SAFETY: the payload belongs to this delivery; it is used before the

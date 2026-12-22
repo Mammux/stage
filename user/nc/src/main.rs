@@ -13,8 +13,8 @@
 //! - `run nc check` shows that its capability may not `#listen` or
 //!   `#lossy` (the stack refuses with `BadCap`).
 //! - `run nc crash HOST PORT` connects, sends `crash` and a newline and
-//!   crashes, without closing: the stack resets the connection when its
-//!   next event finds the program gone.
+//!   crashes, without closing: the stack resets the connection as soon as
+//!   the program is gone.
 //! - `run nc -l` listens on TCP port 7000 (manifest `listen(7000)`),
 //!   takes one connection, sends a greeting, prints what comes back until
 //!   the peer closes, then closes too.
