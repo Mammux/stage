@@ -569,7 +569,8 @@ fn sys_keep(u: &mut UserCtx, dom: &Domain, s: CapSlot) -> Result<CapSlot, Error>
     if let Cap::Reply(r) = &mut cap {
         r.set_holder(u.me);
     }
-    let res = dom.caps.lock().insert(cap);
+    let me = u.domain_arc();
+    let res = me.caps.lock().insert(cap, &me);
     res.map_err(|cap| {
         u.restore(dom, s, cap);
         Error::Full
@@ -596,10 +597,12 @@ fn sys_mint(u: &mut UserCtx, dom: &Domain, s: CapSlot, badge: u64, want: u8) -> 
         })
         .ok_or(Error::BadCap)??;
     let mut new = new;
+    let me = u.domain_arc();
     if let Cap::Buf(b) = &mut new {
-        b.enter(&u.domain_arc());
+        b.enter(&me);
     }
-    dom.caps.lock().insert(new).map_err(|_| Error::Full)
+    let res = me.caps.lock().insert(new, &me).map_err(|_| Error::Full);
+    res
 }
 
 /// `debug(ptr, len)`: print user bytes on the kernel console.

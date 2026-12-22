@@ -43,7 +43,7 @@ pub struct Domain {
     /// Pages the memory actor may still map (`i64::MAX`: unlimited).
     pub pages_left: AtomicI64,
     /// Kernel memory the domain may still hold in flight, in bytes
-    /// (`i64::MAX`: unlimited): envelopes, payloads, reservations.
+    /// (`i64::MAX`: unlimited): envelopes, payloads, reservations, cap tables.
     pub kmem_left: AtomicI64,
     /// The quota `kmem_left` started from, for the system monitor
     /// (`i64::MAX`: unlimited).
