@@ -47,8 +47,11 @@ Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,
 * A send pays for its envelope node and payload, and `REPLY_NEW` for the
   node it reserves. Every envelope records its payer and gives the bytes
   back when it is dropped, whoever drops it.
-* Over quota, `send` fails with `Full` and the banker gets one
-  `#exhausted(KMEM)` until memory comes back.
+* Growing a domain's cap table pays for the new slot storage from its
+  quota. A reused slot costs nothing, and the storage stays charged until
+  the domain goes.
+* Over quota, `send`, `keep` and `mint` fail with `Full` and the banker
+  gets one `#exhausted(KMEM)` until memory comes back.
 * Replies never fail: their payload is taken even past the quota, as is a
   `#writable` waiter, of which the kernel keeps one per sender and
   target. A second `#monitor` of the same actor by the same watcher is

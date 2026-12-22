@@ -23,7 +23,6 @@ when a change leaves something out or an idea for later comes up.
   from S-mode.
 * No resumable preemption: a handler that overruns its slice is killed,
   not suspended. The banker cannot `#suspend` a domain.
-* Cap-table growth is not charged to a domain.
 * Reference counting does not collect cycles: actors that hold
   capabilities to each other live until stopped.
 * Home harts are per domain, so a program cannot pin its own workers to
@@ -64,7 +63,7 @@ when a change leaves something out or an idea for later comes up.
 
 * One damage rectangle per present, one display (scanout 0), no window
   resizing, and no alpha between windows.
-* No keyboard layouts besides US ASCII.
+* Only the US and Norwegian keyboard layouts (with AltGr and dead keys).
 * An app without event credit loses key events (they are counted).
 * The terminal knows no escape sequences (they are skipped) and has no
   scrollback.

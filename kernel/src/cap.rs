@@ -297,13 +297,84 @@ impl CapTable {
         CapTable { slots: Vec::new(), free: Vec::new() }
     }
 
-    pub fn insert(&mut self, cap: Cap) -> Result<CapSlot, Cap> {
+    /// Bytes of kernel heap the table's two vectors hold now.
+    fn allocated_bytes(&self) -> u64 {
+        (self.slots.capacity() * core::mem::size_of::<Option<Cap>>()
+            + self.free.capacity() * core::mem::size_of::<u32>()) as u64
+    }
+
+    /// Capacity the next slot growth goes to: powers of two from 4.
+    fn grown_capacity(old: usize) -> usize {
+        if old == 0 {
+            4.min(MAX_SLOTS)
+        } else {
+            (old * 2).min(MAX_SLOTS)
+        }
+    }
+
+    /// Bytes the next new slot would add to the table's allocations. The
+    /// free list is kept at the same capacity as the slots, so taking a
+    /// capability never allocates.
+    fn growth_bytes(&self) -> u64 {
+        if self.slots.len() >= MAX_SLOTS {
+            return 0;
+        }
+        let slots_cap = if self.slots.len() == self.slots.capacity() {
+            Self::grown_capacity(self.slots.capacity())
+        } else {
+            self.slots.capacity()
+        };
+        let free_cap = self.free.capacity().max(slots_cap);
+        let slots_add = slots_cap.saturating_sub(self.slots.capacity()) * core::mem::size_of::<Option<Cap>>();
+        let free_add = free_cap.saturating_sub(self.free.capacity()) * core::mem::size_of::<u32>();
+        (slots_add + free_add) as u64
+    }
+
+    /// Reserve the capacity planned by `growth_bytes`; false if the kernel
+    /// heap is exhausted.
+    fn grow(&mut self) -> bool {
+        let slots_cap = if self.slots.len() == self.slots.capacity() && self.slots.len() < MAX_SLOTS {
+            Self::grown_capacity(self.slots.capacity())
+        } else {
+            self.slots.capacity()
+        };
+        if slots_cap > self.slots.capacity() {
+            let add = slots_cap - self.slots.len();
+            if self.slots.try_reserve_exact(add).is_err() {
+                return false;
+            }
+        }
+        let free_cap = self.free.capacity().max(slots_cap);
+        if free_cap > self.free.capacity() {
+            let add = free_cap - self.free.len();
+            if self.free.try_reserve_exact(add).is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Insert a capability. A new slot charges its backing storage to
+    /// `payer`'s kernel-memory quota; a reused slot is already paid for.
+    pub fn insert(&mut self, cap: Cap, payer: &Arc<Domain>) -> Result<CapSlot, Cap> {
         if let Some(i) = self.free.pop() {
             self.slots[i as usize] = Some(cap);
             return Ok(CapSlot(i));
         }
         if self.slots.len() >= MAX_SLOTS {
             return Err(cap);
+        }
+        let cost = self.growth_bytes();
+        if cost > 0 {
+            if !payer.charge_kmem(cost) {
+                return Err(cap);
+            }
+            let before = self.allocated_bytes();
+            if !self.grow() {
+                let spent = self.allocated_bytes() - before;
+                payer.credit_kmem(cost - spent);
+                return Err(cap);
+            }
         }
         self.slots.push(Some(cap));
         Ok(CapSlot(self.slots.len() as u32 - 1))

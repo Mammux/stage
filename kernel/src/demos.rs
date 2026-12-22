@@ -558,30 +558,30 @@ fn shell_demo(cx: &mut Ctx, done: ActorId, tb: u64, test: u64) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.timer, reporter, svc.spawn, svc.memory, line] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &dom);
         }
-        let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) });
+        let _ = t.insert(Cap::Mmio { base: uart.base, len: uart.size.max(PAGE_SIZE) }, &dom);
         // Milestone 7: the root actor itself and its domain, then, with a
         // disk, the DMA right and the block device's registers and line.
-        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(root, abi::rights::ALL, 0)));
-        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(root, abi::rights::ALL, 0)), &dom);
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL), &dom);
         // Milestone 8: the trace service.
-        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.trace.expect("trace service"), abi::rights::ALL, 0)));
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.trace.expect("trace service"), abi::rights::ALL, 0)), &dom);
         // A network card adds its registers and line after the disk's, and
         // gets the same DMA right.
         // GUI design, steps 1 and 3: then the GPU's and the input devices'.
         let [kbd, tablet] = svc.input;
         if [svc.blk, svc.net, svc.rng, svc.gpu, kbd, tablet].iter().any(Option::is_some) {
-            let _ = t.insert(Cap::Dma(abi::rights::GRANT));
+            let _ = t.insert(Cap::Dma(abi::rights::GRANT), &dom);
         }
         for (regs, line) in [svc.blk, svc.net, svc.rng, svc.gpu, kbd, tablet].into_iter().flatten() {
-            let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) });
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Mmio { base: regs.base, len: regs.size.max(PAGE_SIZE) }, &dom);
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(line, abi::rights::ALL, 0)), &dom);
         }
         // The clock app: the real-time clock's registers, after the input
         // devices', for the root actor to read the wall-clock time.
         if let Some(rtc) = svc.rtc {
-            let _ = t.insert(Cap::Mmio { base: rtc.base, len: rtc.size.max(PAGE_SIZE) });
+            let _ = t.insert(Cap::Mmio { base: rtc.base, len: rtc.size.max(PAGE_SIZE) }, &dom);
         }
     }
     let devices = svc.blk.is_some() as u64
@@ -621,9 +621,9 @@ fn proxy_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &dom);
         }
-        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL), &dom);
     }
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
@@ -653,9 +653,9 @@ fn revoke_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &dom);
         }
-        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL), &dom);
     }
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
@@ -687,10 +687,10 @@ fn supervise_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &dom);
         }
-        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
-        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.timer, abi::rights::SEND, 0)));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL), &dom);
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(svc.timer, abi::rights::SEND, 0)), &dom);
     }
     cx.send(demo, None, Message::with(tag!("start"), [tb])).unwrap();
 }
@@ -766,16 +766,16 @@ fn unref_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = dom.caps.lock();
         for id in [svc.spawn, reporter, demo] {
-            let _ = t.insert(Cap::Actor(ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(ActorCap::new(id, abi::rights::ALL, 0)), &dom);
         }
-        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL));
-        let _ = t.insert(Cap::Domain(other, abi::rights::DOMAIN_ALL));
+        let _ = t.insert(Cap::Domain(dom.clone(), abi::rights::DOMAIN_ALL), &dom);
+        let _ = t.insert(Cap::Domain(other, abi::rights::DOMAIN_ALL), &dom);
     }
     actor::monitor(demo, ReplyCap::new(reporter, 0));
     cx.send(demo, None, Message::new(tag!("start"))).unwrap();
 }
 
-/// Milestone 6: the banker, overrun and `#writable`, in three parts, each
+/// Milestone 6: the banker, overrun and `#writable`, in five parts, each
 /// with user actors from the root image and a user-mode banker.
 ///
 /// 1. Overrun: two spinners loop forever in their handlers, one in a domain
@@ -791,6 +791,12 @@ fn unref_demo(cx: &mut Ctx, done: ActorId) {
 /// 3. Flow control: a producer sends 2000 messages to a slow consumer with
 ///    a mailbox bound of 16, using WANT_WRITABLE. Every Full is followed by
 ///    exactly one `#writable` and no retries; the consumer gets all 2000.
+/// 4. Kernel memory: a flooder with 64 KiB of quota fills a suspended
+///    sink's mailbox, gets `Full` and one `#exhausted(KMEM)`, and the bytes
+///    come back when the sink drains.
+/// 5. Cap-table growth: a domain with a small kernel-memory quota inserts
+///    capabilities until its table cannot grow, gets one `#exhausted(KMEM)`,
+///    and can still reuse a slot it freed without another charge.
 fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     use crate::cap::{Cap, ReplyCap};
     use crate::domain::Domain;
@@ -827,7 +833,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     image(&b);
     budget(&b, 30, 0, 0, 0, &Some(actor_cap(banker)));
     let burner = user::spawn(&b, e(6), 0);
-    let _ = b.caps.lock().insert(actor_cap(burner));
+    let _ = b.caps.lock().insert(actor_cap(burner), &b);
     // Part 3: consumer (bound 16) in C, producer in P.
     let c = new_domain();
     image(&c);
@@ -849,6 +855,12 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let sink = user::spawn(&z, e(2), 0);
     let mut flooded = None;
     let mut kmem_notices = 0u64;
+    // Part 5: cap-table growth comes out of the kernel-memory quota.
+    const CAP_QUOTA: u64 = 512;
+    let capdom = new_domain();
+    budget(&capdom, 0, 0, CAP_QUOTA, 0, &None);
+    let mut cap_res = (0u64, 0u64, false, false, 0u64);
+    let mut cap_notices = 0u64;
 
     let mut phase = 0u32;
     let mut t_spin = 0u64;
@@ -902,7 +914,13 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 phase = 4;
                 return;
             }
-            t if t == tag!("exhausted") && phase == 4 && d[0] == abi::bank::KMEM => kmem_notices += 1,
+            t if t == tag!("exhausted") && d[0] == abi::bank::KMEM => {
+                if phase == 4 {
+                    kmem_notices += 1;
+                } else if phase >= 6 {
+                    cap_notices += 1;
+                }
+            }
             t if t == tag!("flooded") && phase == 4 => {
                 flooded = Some((d[0], d[1]));
                 // Let the sink run: it drains, and every byte goes back.
@@ -914,14 +932,51 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             t if t == tag!("pong") && phase == 5 => {
                 let (sent, fulls) = flooded.unwrap();
                 let left = f.kmem_left.load(core::sync::atomic::Ordering::SeqCst) as u64;
-                let good = sent > 0 && fulls > 0 && sent + fulls == FLOOD && kmem_notices == 1 && left == QUOTA;
+                // The flooder kept its sink capability: one four-slot
+                // cap-table growth stays charged until the domain goes.
+                let table = 4 * (core::mem::size_of::<Option<Cap>>() + core::mem::size_of::<u32>()) as u64;
+                let good = sent > 0 && fulls > 0 && sent + fulls == FLOOD && kmem_notices == 1 && left == QUOTA - table;
                 kprintln!(
-                    "RESULT banker: kernel memory: {sent} sent, {fulls} Full, {kmem_notices} #exhausted(kmem); after the sink drained, {left} of {QUOTA} bytes back: {good}"
+                    "RESULT banker: kernel memory: {sent} sent, {fulls} Full, {kmem_notices} #exhausted(kmem); after the sink drained, {left} of {QUOTA} bytes back ({table} kept by the cap table): {good}"
                 );
                 ok &= good;
-                kprintln!("RESULT banker: all four parts pass: {ok}");
-                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                kprintln!("banker: part 5, cap-table growth charged to a domain with {CAP_QUOTA} bytes of kernel-memory quota");
+                *capdom.banker.lock() = Some(actor::ActorRef::new(me));
+                let mut inserted = 0u64;
+                loop {
+                    if capdom.caps.lock().insert(Cap::Dma(0), &capdom).is_ok() {
+                        inserted += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let left = capdom.kmem_left.load(core::sync::atomic::Ordering::SeqCst) as u64;
+                let freed = capdom.caps.lock().take(abi::CapSlot(0)).is_some();
+                let reused = capdom.caps.lock().insert(Cap::Dma(0), &capdom).is_ok();
+                let left_reused = capdom.kmem_left.load(core::sync::atomic::Ordering::SeqCst) as u64;
+                cap_res = (inserted, left, freed, reused, left_reused);
+                cx.send(me, None, Message::new(tag!("captable"))).unwrap();
                 phase = 6;
+                return;
+            }
+            t if t == tag!("captable") && phase == 6 => {
+                let (inserted, left, freed, reused, left_reused) = cap_res;
+                let good = inserted > 0
+                    && inserted < crate::cap::MAX_SLOTS as u64
+                    && left > 0
+                    && left < CAP_QUOTA
+                    && freed
+                    && reused
+                    && left_reused == left
+                    && cap_notices == 1;
+                kprintln!(
+                    "RESULT banker: cap table: {inserted} slots inserted until Full, {left} of {CAP_QUOTA} bytes left, freed slot reused without a charge: {good}; one #exhausted(kmem): {}",
+                    cap_notices == 1
+                );
+                ok &= good;
+                kprintln!("RESULT banker: all five parts pass: {ok}");
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                phase = 7;
                 return;
             }
             _ => {}
@@ -953,10 +1008,10 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             phase = 3;
         }
     });
-    let _ = k.caps.lock().insert(actor_cap(reporter));
-    let _ = k.caps.lock().insert(actor_cap(svc.spawn));
-    let _ = p.caps.lock().insert(actor_cap(consumer));
-    let _ = p.caps.lock().insert(actor_cap(reporter));
+    let _ = k.caps.lock().insert(actor_cap(reporter), &k);
+    let _ = k.caps.lock().insert(actor_cap(svc.spawn), &k);
+    let _ = p.caps.lock().insert(actor_cap(consumer), &p);
+    let _ = p.caps.lock().insert(actor_cap(reporter), &p);
     cx.send(banker, None, Message::with(tag!("config"), [30, 2])).unwrap();
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
@@ -986,7 +1041,7 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let svc = crate::SERVICES.get().unwrap();
     let take = {
         let mut t = b.caps.lock();
-        let mut slot = |c: Cap| t.insert(c).map(|s| s.0 as u64).unwrap_or(u32::MAX as u64);
+        let mut slot = |c: Cap| t.insert(c, &b).map(|s| s.0 as u64).unwrap_or(u32::MAX as u64);
         let target = slot(Cap::Actor(crate::cap::ActorCap::new(remote, abi::rights::SEND, 0)));
         let me = slot(Cap::Actor(crate::cap::ActorCap::new(care, abi::rights::SEND | abi::rights::KILL, 0)));
         let spawn = slot(Cap::Actor(crate::cap::ActorCap::new(svc.spawn, abi::rights::SEND, 0)));
@@ -1030,9 +1085,9 @@ fn bench_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     {
         let mut t = a.caps.lock();
         for id in [reporter, local, remote] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &a);
         }
-        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(care, abi::rights::SEND, abi::caretaker::FORWARD)));
+        let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(care, abi::rights::SEND, abi::caretaker::FORWARD)), &a);
     }
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
@@ -1122,9 +1177,9 @@ fn reclaim_demo(cx: &mut Ctx, done: ActorId) {
                 user::spawn(&d, h.entries[2] as usize, h.states[2] as usize);
             }
             let k = ReplyCap::try_new(me, 0xD0 + destroyed, None).expect("out of memory");
-            let _ = d.caps.lock().insert(Cap::Reply(k));
+            let _ = d.caps.lock().insert(Cap::Reply(k), &d);
             // The domain holds a capability to itself, as a root would.
-            let _ = d.caps.lock().insert(Cap::Domain(d.clone(), abi::rights::DOMAIN_ALL));
+            let _ = d.caps.lock().insert(Cap::Domain(d.clone(), abi::rights::DOMAIN_ALL), &d);
             d.destroy();
             drop(d);
             destroyed += 1;
@@ -1206,13 +1261,13 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
     {
         let mut t = root_dom.caps.lock();
         for id in [svc.timer, reporter, blackhole, victim, echo, root, holder, svc.memory] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &root_dom);
         }
         // Slot 8: MAP only, so it moves when sent and the root domain does
         // not keep a capability to itself.
-        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP));
+        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP), &root_dom);
         for id in [peer, map_probe] {
-            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)));
+            let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &root_dom);
         }
     }
     kprintln!("user: root domain {} and victim domain {} loaded ({} byte image)", root_dom.id, victim_dom.id, USER_IMAGE.len());

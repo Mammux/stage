@@ -1901,7 +1901,7 @@ const TESTS: &[Test] = &[
     Test { args: "demo=supervise", secs: 60, input: no_input, expect: "RESULT supervise", ready: "", check: None, net: None },
     Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
     Test { args: "demo=unref", secs: 120, input: no_input, expect: "RESULT unref", ready: "", check: None, net: None },
-    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all four parts pass: true", ready: "", check: None, net: None },
+    Test { args: "demo=banker", secs: 120, input: no_input, expect: "all five parts pass: true", ready: "", check: None, net: None },
     Test {
         args: "demo=shell trace=on",
         secs: 60,

@@ -314,7 +314,7 @@ pub mod bank {
     /// `#exhausted` kinds.
     pub const CPU: u64 = 1;
     pub const PAGES: u64 = 2;
-    /// Kernel memory: envelopes, payloads and reservations in flight
+    /// Kernel memory: envelopes, payloads, reservations and cap tables
     /// (design review 2, change G).
     pub const KMEM: u64 = 3;
     /// A new domain's kernel-memory quota in bytes, unless `#domain` names
