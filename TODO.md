@@ -25,7 +25,6 @@ when a change leaves something out or an idea for later comes up.
   per-hart kernel stacks have no guard pages.
 * No resumable preemption: a handler that overruns its slice is killed,
   not suspended. The banker cannot `#suspend` a domain.
-* Cap-table growth is not charged to a domain.
 * Reference counting does not collect cycles: actors that hold
   capabilities to each other live until stopped.
 * Home harts are per domain, so a program cannot pin its own workers to

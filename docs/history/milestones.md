@@ -74,6 +74,7 @@ build log next to this file if the work had steps worth recording).
 | Protocols | The console servers decode `#write` and `#flush` with `rt::console` and answer with `rt::respond` instead of matching tags: the console driver (its `#start` and `#notify` stay raw), the telnetd and sshd session terminals, root's session terminals and relays, and the terminal app | | |
 | AMQP | `amqpd`, an AMQP 0-9-1 broker in memory (`run amqpd &`, port 5672): the `stage-amqp` crate (codec, topic matching, a shared store of 2 KiB chunks with a loom-checked free list, the broker core), a domain of a main actor, a broker actor and 16 connection actors; direct, fanout and topic exchanges, prefetch as credit, acknowledgements, `mandatory`, confirms, heartbeats, PLAIN users from `data/amqpd/users`. Manifest `listen(PORT)` (tcpip `LISTEN_BADGE`, unrouted events held) and `provide NAME`; Stage-native clients through `service("amqp")`: 16 session actors, `rt::amqp`, `amqpcat`; tcpip sends window updates without waiting for the delayed ACK; `demo=net amqp` (seven steps) | | |
 | Docs | TODO and history hygiene: the keyboard layout note now says US and Norwegian, and rows that followed "Decisions worth remembering" are back in the milestone table | | |
+| Kernel | Cap-table growth charged to the domain's kernel-memory quota: growth reserves the slots and free list, a failed charge gives `Full`, and `demo=banker` part 5 checks filling a table under a 512-byte quota, one `#exhausted(kmem)` and reusing a freed slot without another charge | | |
 
 ## Decisions worth remembering
 

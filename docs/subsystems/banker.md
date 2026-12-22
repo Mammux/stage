@@ -48,7 +48,7 @@ as `primes` instead work in rounds of a few milliseconds.
   parked actors, or `#kill`, which destroys the domain.
 * Faults go to the banker as `#fault(kind, actor, addr)`. The banker in
   the demo is a user actor, so policy lives in user space.
-* Not charged yet: cap-table growth, and `#suspend` from the banker.
+* Not done yet: `#suspend` from the banker.
 
 ## `#writable`
 
