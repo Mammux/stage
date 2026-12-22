@@ -191,7 +191,9 @@ as usual. The dead caretaker is reclaimed like any other actor.
 A client cannot revoke: it cannot re-badge its forward capability, and a
 `#revoke` sent through it is forwarded to the target. Not transitive:
 capabilities that come back through a caretaker are not wrapped (see
-[TODO.md](../../TODO.md#user-space)).
+[TODO.md](../../TODO.md#user-space)), except a file-system `#dir`
+capability: it comes back as another forward badge of the same caretaker,
+so revoking the caretaker revokes the directory capability with it.
 
 ```rust
 // In the grantor, on an rt::exec task:

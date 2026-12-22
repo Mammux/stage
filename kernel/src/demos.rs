@@ -642,9 +642,9 @@ fn revoke_demo(cx: &mut Ctx, done: ActorId) {
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let d = env.msg.data;
-            let ok = d[0] == 1 && d[1] == 12;
+            let ok = d[0] == 1 && d[1] == 14;
             kprintln!(
-                "RESULT revoke: {} of 12 checks ran, all passed: {}; the server answered {} request(s), none after its caretaker was revoked",
+                "RESULT revoke: {} of 14 checks ran, all passed: {}; the server answered {} request(s), none after its caretaker was revoked",
                 d[1], d[0] == 1, d[2]
             );
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
