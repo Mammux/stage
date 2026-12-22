@@ -233,6 +233,8 @@ const MAX_DOOMED: usize = 32;
 pub struct Owner {
     pub badge: u64,
     pub conns: u16,
+    /// Badge of the monitor of the program's actor, or 0 if none.
+    watch: u64,
 }
 
 /// A connection's own holder: where its `#data`, `#sent` and `#closed`
@@ -242,6 +244,8 @@ pub struct Owner {
 pub struct Route {
     pub cap: CapSlot,
     pub credit: i64,
+    /// Badge of the monitor of the holder, or 0 if none.
+    watch: u64,
 }
 
 /// An active open whose continuation waits for the handshake.
@@ -265,6 +269,8 @@ pub struct Listener {
     /// badge: its connections count against that program's
     /// `OWNER_CONNS`. 0 for the system's own.
     pub owner: u64,
+    /// Badge of the monitor of the listener's actor, or 0 if none.
+    watch: u64,
 }
 
 /// The big tables are separate zero-initialised statics, so they live in
@@ -351,16 +357,18 @@ pub struct Tcp {
     pub data_segments: u64,
     pub lossy: u64,
     pub peak_open: u32,
+    /// The spawn actor, to watch holders for `#down` (0: none).
+    spawn: CapSlot,
 }
 
 impl Tcp {
     pub const fn new() -> Tcp {
         Tcp {
-            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0 }; MAX_LISTENERS],
-            routes: [Route { cap: NO_CAP, credit: 0 }; MAX_ROUTES],
+            listeners: [Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0, watch: 0 }; MAX_LISTENERS],
+            routes: [Route { cap: NO_CAP, credit: 0, watch: 0 }; MAX_ROUTES],
             routed: 0,
             connects: [Connect { conn: 0, gen: 0, reply: NO_CAP }; MAX_CONNECTS],
-            owners: [Owner { badge: 0, conns: 0 }; MAX_OWNERS],
+            owners: [Owner { badge: 0, conns: 0, watch: 0 }; MAX_OWNERS],
             doomed: [(0, 0); MAX_DOOMED],
             doomed_n: 0,
             orphans: 0,
@@ -392,7 +400,26 @@ impl Tcp {
             data_segments: 0,
             lossy: 0,
             peak_open: 0,
+            spawn: NO_CAP,
         }
+    }
+
+    pub fn set_spawn(&mut self, spawn: CapSlot) {
+        self.spawn = spawn;
+    }
+
+    /// Ask the spawn actor to tell us when `cap`'s actor dies. Returns
+    /// the badge of the `#down` we will get, or 0 if it cannot be watched.
+    fn watch(&self, cap: CapSlot) -> u64 {
+        if self.spawn == NO_CAP {
+            return 0;
+        }
+        let Ok(copy) = rt::mint(cap, 0, rights::SEND) else { return 0 };
+        let mut m = Message::new(tag!("monitor"));
+        m.caps[0] = copy;
+        let watch = rt::send(self.spawn, REPLY_NEW, &m).unwrap_or(0);
+        let _ = rt::drop_cap(copy);
+        watch
     }
 }
 
@@ -1321,12 +1348,63 @@ impl Stack {
             if c.gen != gen || !c.doomed || c.state == State::Free {
                 continue;
             }
-            if c.state != State::TimeWait {
-                let (ip, l, r, nxt) = (c.ip, c.lport, c.rport, c.snd_nxt);
-                self.tcp_segment(ip, l, r, nxt, 0, RST, 0, &[]);
+            self.orphan(i);
+        }
+    }
+
+    /// Reset connection `i` at once, with RST if it was not already in
+    /// TIME-WAIT: nobody is left to read or close it.
+    fn orphan(&mut self, i: usize) {
+        let c = tcb(i);
+        if c.state == State::Free {
+            return;
+        }
+        c.doomed = true;
+        if c.state != State::TimeWait {
+            let (ip, l, r, nxt) = (c.ip, c.lport, c.rport, c.snd_nxt);
+            self.tcp_segment(ip, l, r, nxt, 0, RST, 0, &[]);
+        }
+        self.tcp.orphans += 1;
+        self.free(i, false);
+    }
+
+    /// Reset every live connection matching `pred`.
+    fn orphan_where(&mut self, pred: impl Fn(&Tcb) -> bool) {
+        for i in 0..MAX_CONNS {
+            let hit = {
+                let c = tcb(i);
+                c.state != State::Free && !c.doomed && pred(c)
+            };
+            if hit {
+                self.orphan(i);
             }
-            self.tcp.orphans += 1;
-            self.free(i, false);
+        }
+    }
+
+    /// `#down` from a monitor we registered: reset the connections whose
+    /// holder (or listener) actor has died, without waiting for an event.
+    pub fn holder_down(&mut self, watch: u64) {
+        if watch == 0 {
+            return;
+        }
+        for o in 0..MAX_OWNERS {
+            if self.tcp.owners[o].watch == watch {
+                self.tcp.owners[o].watch = 0;
+                self.orphan_where(|c| c.owner as usize == o + 1);
+            }
+        }
+        for r in 0..MAX_ROUTES {
+            if self.tcp.routes[r].cap != NO_CAP && self.tcp.routes[r].watch == watch {
+                self.tcp.routes[r].watch = 0;
+                self.orphan_where(|c| c.route as usize == r + 1);
+            }
+        }
+        for l in 0..MAX_LISTENERS {
+            if self.tcp.listeners[l].cap != NO_CAP && self.tcp.listeners[l].watch == watch {
+                let port = self.tcp.listeners[l].port;
+                self.unlisten(l);
+                self.orphan_where(|c| c.listener as usize == l && c.lport == port);
+            }
         }
     }
 
@@ -1678,17 +1756,25 @@ impl Stack {
             let _ = rt::drop_cap(reply);
             return Err(Error::Full);
         };
-        self.tcp.routes[route] = Route { cap: holder, credit: ROUTE_CREDIT };
+        let watch = if owner == 0 { self.tcp.watch(holder) } else { 0 };
+        self.tcp.routes[route] = Route { cap: holder, credit: ROUTE_CREDIT, watch };
         self.tcp.routed += 1;
         let iss = mix(self.tcp.secret ^ rt::time() ^ (i as u64) << 40) as u32;
         let c = tcb(i);
         c.state = State::SynSent;
         c.route = route as u8 + 1;
         if owner > 0 {
-            let o = &mut self.tcp.owners[owner - 1];
-            o.badge = badge;
-            o.conns += 1;
-            c.owner = owner as u8;
+            let fresh = self.tcp.owners[owner - 1].badge != badge;
+            if fresh {
+                self.tcp.owners[owner - 1].badge = badge;
+                self.tcp.owners[owner - 1].watch = 0;
+            }
+            self.tcp.owners[owner - 1].conns += 1;
+            if self.tcp.owners[owner - 1].watch == 0 {
+                let watch = self.tcp.watch(holder);
+                self.tcp.owners[owner - 1].watch = watch;
+            }
+            tcb(i).owner = owner as u8;
         }
         c.ip = ip;
         c.rport = port;
@@ -1811,7 +1897,10 @@ impl Stack {
         let i = self.conn_alloc()?;
         if let Some((Some(o), b)) = owner {
             let ow = &mut self.tcp.owners[o];
-            ow.badge = b;
+            if ow.badge != b {
+                ow.badge = b;
+                ow.watch = 0;
+            }
             ow.conns += 1;
             tcb(i).owner = o as u8 + 1;
         }
@@ -1929,7 +2018,7 @@ impl Stack {
             r => r as usize - 1,
         };
         let cap = rt::keep(holder)?;
-        let old = core::mem::replace(&mut self.tcp.routes[r], Route { cap, credit: ROUTE_CREDIT });
+        let old = core::mem::replace(&mut self.tcp.routes[r], Route { cap, credit: ROUTE_CREDIT, watch: 0 });
         if old.cap != NO_CAP {
             let _ = rt::drop_cap(old.cap);
         }
@@ -1952,7 +2041,7 @@ impl Stack {
     /// The connection is gone: its route's holder is dropped.
     fn unroute(&mut self, i: usize) {
         if let r @ 1.. = tcb(i).route {
-            let route = core::mem::replace(&mut self.tcp.routes[r as usize - 1], Route { cap: NO_CAP, credit: 0 });
+            let route = core::mem::replace(&mut self.tcp.routes[r as usize - 1], Route { cap: NO_CAP, credit: 0, watch: 0 });
             let _ = rt::drop_cap(route.cap);
             tcb(i).route = 0;
         }
@@ -1986,22 +2075,24 @@ impl Stack {
                 return Err(Error::Full);
             }
         }
-        let slot = self.tcp.listeners.iter_mut().find(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
-        *slot = Listener { port, cap: rt::keep(cap)?, credit: if credit == 0 { i64::MAX } else { credit as i64 }, ring: NO_RING, owner };
+        let slot = self.tcp.listeners.iter().position(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
+        let cap = rt::keep(cap)?;
+        let watch = self.tcp.watch(cap);
+        self.tcp.listeners[slot] = Listener { port, cap, credit: if credit == 0 { i64::MAX } else { credit as i64 }, ring: NO_RING, owner, watch };
         Ok(())
     }
 
     /// Forget listener `l` (a program's that died). Its connections that
     /// were never routed elsewhere are reset by their next event.
     fn unlisten(&mut self, l: usize) {
-        let old = core::mem::replace(&mut self.tcp.listeners[l], Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0 });
+        let old = core::mem::replace(&mut self.tcp.listeners[l], Listener { port: 0, cap: NO_CAP, credit: 0, ring: NO_RING, owner: 0, watch: 0 });
         let _ = rt::drop_cap(old.cap);
     }
 
     /// The owner slot for program badge `b`: the one it has, or a free
     /// one; `None` if it has `OWNER_CONNS` already or no slot is free.
     fn owner_slot(&self, b: u64) -> Option<usize> {
-        let o = self.tcp.owners.iter().position(|o| o.conns > 0 && o.badge == b).or_else(|| self.tcp.owners.iter().position(|o| o.conns == 0))?;
+        let o = self.tcp.owners.iter().position(|o| o.badge == b && (o.conns > 0 || o.watch != 0)).or_else(|| self.tcp.owners.iter().position(|o| o.conns == 0))?;
         (self.tcp.owners[o].conns < OWNER_CONNS).then_some(o)
     }
 
