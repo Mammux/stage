@@ -65,6 +65,12 @@
 //! Methods answer before they return, so a method cannot wait for another
 //! actor; an actor that must, keeps such requests out of its trait and
 //! answers them from a task with [`respond`](crate::respond).
+//!
+//! [`pure_actor!`](crate::pure_actor!) defines the same protocol and client
+//! for stateless, side-effect-free actors: methods take `&self` on a
+//! zero-sized type, and arguments and answers cannot carry capabilities.
+//! The contract that the method makes no external calls is not checked by
+//! the compiler; tests and review do that.
 
 pub use protocols::wire::{Answer, Bytes, Packer, Unpacker, Wire};
 
@@ -127,6 +133,22 @@ pub fn fits_request<'a, T: Wire<'a>>(_: &'a T) {
 #[doc(hidden)]
 pub fn fits_answer<T: for<'x> Wire<'x>>() {
     const { assert!(protocols::wire::fits(<T as Wire<'static>>::WORDS, <T as Wire<'static>>::CAPS, <T as Wire<'static>>::PAYLOADS), "the answer does not fit in one message") }
+}
+
+/// Fails to build if a pure actor's arguments take capabilities or do not
+/// fit one message.
+#[doc(hidden)]
+pub fn fits_pure_request<'a, T: Wire<'a>>(v: &'a T) {
+    fits_request(v);
+    const { assert!(T::CAPS == 0, "a pure actor method cannot take capabilities") }
+}
+
+/// Fails to build if a pure actor's answer takes capabilities or does not
+/// fit one message.
+#[doc(hidden)]
+pub fn fits_pure_answer<T: for<'x> Wire<'x>>() {
+    fits_answer::<T>();
+    const { assert!(<T as Wire<'static>>::CAPS == 0, "a pure actor method cannot answer with capabilities") }
 }
 
 /// Define an actor protocol: see the [module docs](crate::actor).
@@ -196,6 +218,86 @@ macro_rules! actor {
                     let args = ($($a,)*);
                     $crate::actor::fits_request(&args);
                     $crate::actor::fits_answer::<<$crate::__actor_ret!($($r)?) as $crate::actor::Answer>::Ok>();
+                    let w = $crate::actor::Packer::new(const { $crate::abi::tag_of(stringify!($f)) }).put(&args).finish();
+                    let r = $crate::exec::call_buf(self.0, &w.message, w.payload).await?;
+                    $crate::actor::value(&r)
+                }
+            )*
+        }
+    };
+}
+
+/// Define a stateless, side-effect-free actor protocol: see the
+/// [`pure_actor!`](crate::pure_actor) docs. The method shape and generated
+/// client are the same as [`actor!`](crate::actor), but methods take
+/// `&self` on a zero-sized type and cannot take or answer capabilities.
+#[macro_export]
+macro_rules! pure_actor {
+    (
+        $(#[$meta:meta])*
+        $vis:vis actor $name:ident {
+            $(#[$cmeta:meta])*
+            client $client:ident;
+            $(
+                $(#[$fmeta:meta])*
+                fn $f:ident ( $( $a:ident : $t:ty ),* $(,)? ) $( -> $r:ty )? ;
+            )*
+        }
+    ) => {
+        $(#[$meta])*
+        $vis trait $name: Sized {
+            $(
+                $(#[$fmeta])*
+                fn $f(&self $(, $a: $t)*) -> $crate::__actor_ret!($($r)?);
+            )*
+
+            /// Run the method `d` asks for and answer it; false if `d` is
+            /// not a request of this protocol.
+            fn serve(&self, d: &'static $crate::abi::Delivery) -> bool {
+                const { assert!(::core::mem::size_of::<Self>() == 0, "a pure actor must be zero-sized") }
+                if d.kind != $crate::abi::kind::REQUEST {
+                    return false;
+                }
+                $(
+                    if d.tag == const { $crate::abi::tag_of(stringify!($f)) } {
+                        // SAFETY: this delivery's payload, read during its handler.
+                        let payload = unsafe { d.payload() };
+                        let mut u = $crate::actor::Unpacker::new(d, payload);
+                        let args: ($($t,)*) = match u.get() {
+                            Ok(v) => v,
+                            Err(_) => {
+                                $crate::actor::malformed(d);
+                                return true;
+                            }
+                        };
+                        $crate::actor::fits_pure_request(&args);
+                        $crate::actor::fits_pure_answer::<<$crate::__actor_ret!($($r)?) as $crate::actor::Answer>::Ok>();
+                        let ($($a,)*) = args;
+                        let r = self.$f($($a),*);
+                        $crate::actor::answer(d, &r);
+                        return true;
+                    }
+                )*
+                false
+            }
+        }
+
+        $(#[$cmeta])*
+        #[doc = concat!("A client of [`", stringify!($name), "`] actors.")]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis struct $client(pub $crate::abi::CapSlot);
+
+        impl $client {
+            $(
+                $(#[$fmeta])*
+                #[allow(clippy::unused_unit)]
+                pub async fn $f(self $(, $a: $t)*) -> Result<
+                    <$crate::__actor_ret!($($r)?) as $crate::actor::Answer>::Ok,
+                    $crate::exec::CallError,
+                > {
+                    let args = ($($a,)*);
+                    $crate::actor::fits_pure_request(&args);
+                    $crate::actor::fits_pure_answer::<<$crate::__actor_ret!($($r)?) as $crate::actor::Answer>::Ok>();
                     let w = $crate::actor::Packer::new(const { $crate::abi::tag_of(stringify!($f)) }).put(&args).finish();
                     let r = $crate::exec::call_buf(self.0, &w.message, w.payload).await?;
                     $crate::actor::value(&r)

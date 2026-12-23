@@ -127,6 +127,50 @@ let (found, next, offsets) = SieveClient(cap).block(lo, hi, round, 0).await?;
   Keep such requests out of the trait and answer them from a task with
   `rt::respond`.
 
+## Pure actors (`rt::pure_actor!`)
+
+`rt::pure_actor!` is the stateless, side-effect-free shape of
+`rt::actor!`: it generates the same trait, `serve` dispatch and typed
+client, but the methods take `&self` and the implementing type must be
+zero-sized. Arguments and answers cannot contain capabilities: a
+`CapSlot` in either place fails to build. That makes the structural part
+of "pure" true by construction; the rest is a contract checked by tests
+and review:
+
+* a method's answer depends only on its arguments, with no retained
+  state (no `static mut`, caches or tables), and
+* it has no external effects: it does not send, log, read the clock or
+  random generator, spawn, schedule, or write shared memory. Answering
+  the request is the only effect the framework performs.
+
+```rust
+rt::pure_actor! {
+    /// A stateless checksum service.
+    pub actor Checksum {
+        client ChecksumClient;
+        fn checksum(id: u64, message: &[u8]) -> Result<Bytes<64>, Error>;
+    }
+}
+
+struct DigestCore; // zero-sized
+impl Checksum for DigestCore {
+    fn checksum(&self, id: u64, message: &[u8]) -> Result<Bytes<64>, Error> { /* .. */ }
+}
+
+fn handle(_state: usize, d: &'static Delivery) {
+    DigestCore.serve(d); // decode, call, answer
+}
+```
+
+A name like `SHA256` travels as its selector (`abi::tag_of`), because a
+message has only one payload for the binary message. `user/checksum` is
+the example: `run checksum SHA256 hello` starts the actor in the
+program's domain, asks it, and prints the SHA-256 or SHA-512 digest. For
+a stateful service, keep the mutable state,
+capabilities and effects in the actor shell and put its decisions in
+pure functions (the same split); the pure core can also be reached
+through `rt::pure_actor!` when callers need it as an actor.
+
 ## Teams: supervised actors in a program's domain (`rt::team`)
 
 A `Team<N>` starts actors in the program's own domain from its

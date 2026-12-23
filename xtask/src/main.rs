@@ -313,6 +313,12 @@ fn notes_input() -> Vec<u8> {
     b"run notes\rrun notes add first note\rrun notes add second note\rrun notes\rrun notes www\rls data\rrun hello\rexit\r".to_vec()
 }
 
+/// The pure `checksum` actor: SHA-256 and SHA-512, an empty message, a
+/// message with a space, an unknown algorithm and no arguments.
+fn checksum_input() -> Vec<u8> {
+    b"run checksum SHA256 hello\rrun checksum SHA512 hello\rrun checksum SHA256\rrun checksum SHA256 hello world\rrun checksum MD5 hello\rrun checksum\rexit\r".to_vec()
+}
+
 /// `pprimes` against `primes`: the same 5,000 primes with one worker,
 /// one per hart and four, with a worker that crashes and one that hangs,
 /// then N of 1 and 0, a usage error, and 100,000 primes quietly with one
@@ -1918,6 +1924,15 @@ const TESTS: &[Test] = &[
         expect: "usage: run pprimes N|exited with code 0",
         ready: "stage> ",
         check: Some(check_pprimes),
+        net: None,
+    },
+    Test {
+        args: "demo=shell checksum",
+        secs: 60,
+        input: checksum_input,
+        expect: "checksum: SHA256 = 2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824|checksum: SHA512 = 9b71d224bd62f3785d96d46ad3ea3d73319bfbc2890caadae2dff72519673ca72323c3d99ba5c11d7c7acc6e14b8c5da0c4663475c2e5c3adef46f73bcdec043|checksum: SHA256 = e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855|checksum: SHA256 = b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9|checksum: unknown algorithm MD5|usage: run checksum ALGORITHM [MESSAGE]|exited with code 0",
+        ready: "stage> ",
+        check: None,
         net: None,
     },
     Test {
