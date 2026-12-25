@@ -135,7 +135,10 @@ The disk is 16 MiB with up to 511 files and directories. A name is 1 to
 the working directory, or from the top if it starts with `/`. The shell
 works out `.` and `..` itself. `ls` shows a directory as `name/` with
 how many entries it has. A write becomes visible only when it is complete: a crash or
-a killed QEMU leaves the old file intact. A file needs one free run of
-disk as long as itself, so after many writes a large file may not fit
-even when `ls` shows enough free space. See
+a killed QEMU leaves the old file intact. A file is one contiguous run
+while it is written, but when no other file is being written the file
+system compacts live files toward the start of the disk before reserving
+space, so free space merges and a file may be larger than any run that
+was free before. A file larger than every free run cannot move, so in
+that case free space can stay fragmented. See
 [subsystems/storage.md](../subsystems/storage.md).

@@ -55,8 +55,9 @@ when a change leaves something out or an idea for later comes up.
 
 ## Storage
 
-* No compaction: free space can fragment.
-* No files larger than the largest free run.
+* Compaction moves one file at a time into a free run; a file larger
+  than every free run cannot move, so free space can still stay
+  fragmented when only such files sit between small holes.
 * No appending in place.
 * At most 511 files and directories on a disk in all.
 * One disk only.

@@ -46,11 +46,13 @@
 //! Writing (direction 13), only through a capability whose badge has
 //! `abi::fs::WRITE` (or none, root's own), else `#error(BadCap)`:
 //!
-//! - `#create` + name payload, with a continuation: `#writer(room)` with
-//!   caps[0] = a handle capability for a new, empty version of that file,
-//!   and the bytes it can hold (the largest free run of sectors). Up to
-//!   four files are written at once; a fifth `#create` takes the place of
-//!   a writer that has been idle for 30 s, or gets `#error(Full)`.
+//! - `#create` + name payload, with a continuation: after earlier table
+//!   changes, compact live files if no other writer is live, and answer
+//!   `#writer(room)` with caps[0] = a handle capability for a new, empty
+//!   version of that file, and the bytes it can hold (the largest free
+//!   run of sectors). Up to four files are written at once; a fifth
+//!   `#create` takes the place of a writer that has been idle for 30 s,
+//!   or gets `#error(Full)`.
 //! - through the handle, `#write` + up to 2 KiB of payload, with a
 //!   continuation: `#ok(length so far)` once the bytes are buffered or on
 //!   the disk. Wait for it before the next `#write`.
@@ -72,12 +74,15 @@
 //!   keeps its slot and generation.
 //! - `#mkdir` + path payload, with a continuation: `#ok(id)`.
 //!
-//! Table changes (commits, removes and new directories) run one at a time,
-//! in order.
+//! Table changes (creates, commits, removes, renames and new directories)
+//! run one at a time, in order.
 //! Data only goes to free sectors, so a crash at any point leaves either
 //! the old or the new directory, and the files it names intact. Files are
 //! contiguous: a writer reserves the largest free run when it is created,
-//! and gives back what it did not use when it commits.
+//! and gives back what it did not use when it commits. Before a create
+//! reserves its run, compaction moves live files down into free runs one
+//! file per table commit when no other writer is live, merging free space
+//! at the end of the disk.
 #![no_std]
 #![no_main]
 
@@ -135,6 +140,9 @@ const NO_FILE: File = File { e: Entry::EMPTY, gen: 0, live: false };
 #[derive(Clone, Copy)]
 enum Change {
     None,
+    /// Make a new version of `name` in `parent`, compacting if needed, and
+    /// answer `k` with a writer handle.
+    Create(u32, [u8; NAME_MAX], CapSlot),
     /// Commit writer `w` and answer `k`.
     Commit(usize, CapSlot),
     /// Remove the entry named `name` in directory `parent`, and answer `k`.
@@ -175,6 +183,8 @@ struct Fs {
     runs: [(u64, u64); MAX_ENTRIES + WRITERS],
     /// Scratch for `remove_all`: the slots being removed.
     doomed: [bool; MAX_ENTRIES],
+    /// Scratch for `remove_all`'s directory queue and compaction's sorted
+    /// file order.
     worklist: [u32; MAX_ENTRIES],
     exec: Executor<8, 64>,
 }
@@ -534,7 +544,16 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
             },
             Err(e) => path_error(reply, e),
         },
-        Request::Create { name } if may_write => create(fs, reply, base, name),
+        Request::Create { name } if may_write => {
+            let w = match walk(fs, base, name) {
+                Ok(w) if w.name.is_empty() => return error(reply, Error::BadAddr),
+                Ok(Walk { found: Some((_, Some(_))), .. }) => return fail(reply, badge::IS_DIR),
+                Ok(w) => w,
+                Err(e) => return path_error(reply, e),
+            };
+            let Ok(k) = rt::keep(reply) else { return };
+            queue(fs, Change::Create(w.parent, stored(w.name), k));
+        }
         Request::Remove { recursive, name } if may_write => match walk(fs, base, name) {
             Ok(w) if w.name.is_empty() => error(reply, Error::BadAddr),
             Ok(Walk { found: None, .. }) => error(reply, Error::BadCap),
@@ -686,16 +705,125 @@ fn by_index(fs: &Fs, index: u64) -> Option<&Entry> {
     (f.live && !f.e.is_dir() && f.gen as u64 == index >> 16).then_some(&f.e)
 }
 
-/// `#create`: reserve the largest free run for a new version of the file
-/// the path in the payload names, and hand out a handle to it.
-fn create(fs: &mut Fs, reply: CapSlot, base: u32, want: &[u8]) {
-    let w = match walk(fs, base, want) {
-        Ok(w) if w.name.is_empty() => return error(reply, Error::BadAddr),
-        Ok(Walk { found: Some((_, Some(_))), .. }) => return fail(reply, badge::IS_DIR),
-        Ok(w) => w,
-        Err(e) => return path_error(reply, e),
-    };
-    let (parent, name) = (w.parent, stored(w.name));
+/// Pack live files toward the start of the data area, one file per table
+/// commit. Each destination is in a run that held no live file before the
+/// move, so the table in force always names complete data; a crash leaves
+/// either the old offsets or the moved one. Stop on the first disk error.
+async fn compact() {
+    let mut budget = 2 * MAX_ENTRIES + 8;
+    while budget > 0 {
+        budget -= 1;
+        let Some((i, from, to, sectors)) = plan_move(me()) else { return };
+        if !copy_range(from / SECTOR, to / SECTOR, sectors).await || !flush().await {
+            rt::println!("fs: compaction stopped: a disk operation failed");
+            return;
+        }
+        let fs = me();
+        let before = fs.files[i].e.offset;
+        fs.files[i].e.offset = to;
+        if !write_dir().await {
+            me().files[i].e.offset = before;
+            rt::println!("fs: writing the table failed; compaction stopped");
+            return;
+        }
+    }
+}
+
+/// Copy `sectors` sectors from `src` to `dst`. Compaction only chooses a
+/// destination disjoint from every live file, so the source is untouched
+/// for the old table.
+async fn copy_range(src: u64, dst: u64, sectors: u64) -> bool {
+    let mut done = 0;
+    while done < sectors {
+        let n = (((sectors - done) * SECTOR).min(CHUNK as u64)) as usize;
+        if !read_into(src + done, &mut buf(0)[..n]).await {
+            return false;
+        }
+        if !write_from(dst + done, &buf(0)[..n]).await {
+            return false;
+        }
+        done += (n / SECTOR as usize) as u64;
+    }
+    true
+}
+
+/// The next file to move for compaction, as `(slot, from, to, sectors)`.
+/// Live files are walked in offset order: a file larger than the gap before
+/// it moves to another free run (usually the tail) so its old run merges
+/// with the gap; when no run can hold it, it stays and the scan goes on.
+fn plan_move(fs: &mut Fs) -> Option<(usize, u64, u64, u64)> {
+    let mut n = 0;
+    for i in 0..MAX_ENTRIES {
+        let f = fs.files[i];
+        if f.live && !f.e.is_dir() {
+            fs.worklist[n] = i as u32;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let files = &fs.files;
+    fs.worklist[..n].sort_unstable_by_key(|&i| files[i as usize].e.offset);
+    let base = fs.data_start * SECTOR;
+    let end = fs.sectors * SECTOR;
+    let mut cursor = base;
+    for k in 0..n {
+        let i = fs.worklist[k] as usize;
+        let e = fs.files[i].e;
+        let sp = span(&e);
+        let at = e.offset;
+        let file_end = at.saturating_add(sp);
+        if at == cursor {
+            cursor = file_end;
+            continue;
+        }
+        if at > cursor {
+            let gap = at - cursor;
+            if sp <= gap {
+                return Some((i, at, cursor, sp / SECTOR));
+            }
+            if let Some(to) = free_run(fs, n, sp, end) {
+                return Some((i, at, to, sp / SECTOR));
+            }
+            cursor = file_end;
+            continue;
+        }
+        cursor = cursor.max(file_end);
+    }
+    None
+}
+
+/// The highest free run that can hold `need` bytes, or `None`.
+fn free_run(fs: &Fs, n: usize, need: u64, end: u64) -> Option<u64> {
+    let mut at = fs.data_start * SECTOR;
+    let mut best = None;
+    for k in 0..n {
+        let e = fs.files[fs.worklist[k] as usize].e;
+        let s = e.offset;
+        let file_end = s.saturating_add(span(&e));
+        if s > at && s - at >= need {
+            best = Some(at);
+        }
+        at = at.max(file_end);
+    }
+    if end > at && end - at >= need {
+        best = Some(at);
+    }
+    best
+}
+
+/// `#create`: compact if there are no other writers, reserve the largest
+/// free run for a new version of the file in `parent`, and hand out a
+/// handle to it.
+async fn create_change(parent: u32, name: [u8; NAME_MAX], k: CapSlot) {
+    let fs = me();
+    if !dir_exists(fs, parent) {
+        return fail(k, badge::NOT_FOUND);
+    }
+    if matches!(child(fs, parent, unpad(&name)), Some((_, Some(_)))) {
+        return fail(k, badge::IS_DIR);
+    }
     let now = rt::time();
     let idle = IDLE_S * fs.timebase;
     let w = match fs.writers.iter().position(|w| !w.live) {
@@ -706,18 +834,24 @@ fn create(fs: &mut Fs, reply: CapSlot, base: u32, want: &[u8]) {
                 fs.writers[w].live = false;
                 w
             }
-            None => return error(reply, Error::Full),
+            None => return error(k, Error::Full),
         },
     };
+    // Compaction moves live files into free runs; a live writer's
+    // reserved run is not in the table yet, so leave it alone.
+    if !me().writers.iter().any(|x| x.live) {
+        compact().await;
+    }
+    let fs = me();
     let (start, limit) = largest_gap(fs);
     let gen = fs.next_gen & 0xffff_ffff;
     fs.next_gen += 1;
     let Ok(cap) = rt::mint(fs.me, badge::HANDLE | gen << 8 | w as u64, rights::SEND | rights::GRANT) else {
-        return error(reply, Error::Full);
+        return error(k, Error::Full);
     };
-    fs.writers[w] = Writer { live: true, gen, parent, name, start, limit, written: 0, fill: 0, busy: false, last: now };
+    fs.writers[w] = Writer { live: true, gen, parent, name, start, limit, written: 0, fill: 0, busy: false, last: rt::time() };
     let wire = Response::Writer { room: limit - start, handle: cap }.encode();
-    if rt::send(reply, NO_CAP, &wire.message).is_err() {
+    if rt::send(k, NO_CAP, &wire.message).is_err() {
         fs.writers[w].live = false;
     }
     let _ = rt::drop_cap(cap);
@@ -812,7 +946,7 @@ fn queue(fs: &mut Fs, c: Change) {
                 fs.writers[w].busy = false;
                 error(k, Error::Full);
             }
-            Change::Remove(_, _, k) | Change::Mkdir(_, _, k) | Change::RemoveAll(_, _, k) | Change::Rename(_, _, _, _, k) => error(k, Error::Full),
+            Change::Create(_, _, k) | Change::Remove(_, _, k) | Change::Mkdir(_, _, k) | Change::RemoveAll(_, _, k) | Change::Rename(_, _, _, _, k) => error(k, Error::Full),
             Change::None => {}
         }
         return;
@@ -839,6 +973,7 @@ async fn changes() {
         fs.changes.copy_within(1.., 0);
         fs.changes[CHANGES - 1] = Change::None;
         match c {
+            Change::Create(parent, n, k) => create_change(parent, n, k).await,
             Change::Commit(w, k) => commit(w, k).await,
             Change::Remove(parent, n, k) => remove(parent, n, k).await,
             Change::Mkdir(parent, n, k) => mkdir(parent, n, k).await,

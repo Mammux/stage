@@ -350,11 +350,12 @@ fn check_pprimes(out: &str) -> Result<String, String> {
     Ok(format!("pprimes: 5,000 primes as primes prints them with 1, the default and 4 workers, and with a worker that crashes or hangs and is restarted; 100,000 primes with {}", times.join(", with ")))
 }
 
-/// Direction 13, first boot on a fresh copy of the disk: write a file,
-/// replace it, write and remove another, copy 1 MiB.
+/// Direction 13, first boot on a fresh copy of the disk: copy 1 MiB from
+/// the fragmented disk (compaction makes room for it), write a file, replace
+/// it, write and remove another.
 /// Then directories: make two, write and copy into them, move around with
 /// `cd`, and try what must fail.
-const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\r\
+const STORAGE_1: &str = "ls\rcp www/large.txt big\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rls\r\
 mkdir docs\rmkdir docs/old\rcd docs\rpwd\rwrite plan written inside a directory\rcp ../readme old/readme\rcd old\rpwd\rcat ../plan\rls ..\rcd /\rls docs\r\
 mkdir docs\rrm docs\rcat docs\rcat readme/x\rcd readme\rcd nowhere\rls www\rexit\r";
 /// Second boot: read it all back, then start another 1 MiB copy, during
@@ -624,9 +625,69 @@ fn after_sum_copied(peer: &str) -> Option<&str> {
 
 const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\rrun alpha:hello\r";
 
+/// Add dummy 512 KiB files between free runs under 1 MiB, so a 1 MiB copy
+/// needs compaction before `#create` can reserve a run for it; returns the
+/// largest free run and total free bytes before compaction.
+fn fragment_storage_disk(disk: &Path) -> (u64, u64) {
+    use abi::disk;
+    let mut img = std::fs::read(disk).expect("read the disk image");
+    let sup = disk::parse_super(&img[..disk::SECTOR]).expect("valid superblock");
+    let a = disk::DIR_SLOT[0] as usize * disk::SECTOR;
+    let b = disk::DIR_SLOT[1] as usize * disk::SECTOR;
+    let (slot, h) = disk::current(&img[a..a + disk::DIR_BYTES], &img[b..b + disk::DIR_BYTES]).expect("valid directory");
+    let at = disk::DIR_SLOT[slot] as usize * disk::SECTOR;
+    let mut entries: Vec<disk::Entry> = (0..h.count as usize).map(|i| disk::entry(&img[at..at + disk::DIR_BYTES], i)).collect();
+    let span = |e: &disk::Entry| e.len.div_ceil(disk::SECTOR as u64).max(1) * disk::SECTOR as u64;
+    let end = entries.iter().filter(|e| !e.is_dir()).map(|e| (e.offset + span(e)) / disk::SECTOR as u64).max().unwrap_or(sup.data_start);
+    let free = sup.sectors - end;
+    let file_secs = 1024u64;
+    let mut layout = None;
+    let mut n = 1u64;
+    while entries.len() + n as usize + 1 < disk::MAX_ENTRIES {
+        if let Some(rem) = free.checked_sub(n * file_secs) {
+            let base = rem / (n + 1);
+            let extra = rem % (n + 1);
+            if (0..=n).all(|i| (file_secs..2048).contains(&(base + u64::from(i < extra)))) {
+                layout = Some((n, base, extra));
+                break;
+            }
+        }
+        n += 1;
+    }
+    let (n, base, extra) = layout.expect("space for a fragmented test layout");
+    let mut next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    let mut cur = end;
+    let mut largest_gap = 0u64;
+    for i in 0..=n {
+        let gap = base + u64::from(i < extra);
+        largest_gap = largest_gap.max(gap * disk::SECTOR as u64);
+        cur += gap;
+        if i == n {
+            break;
+        }
+        let off = cur * disk::SECTOR as u64;
+        let len = file_secs * disk::SECTOR as u64 - 128;
+        let start = off as usize;
+        img[start..start + len as usize].fill(b'A' + i as u8);
+        let name = format!("frag{i:02}");
+        entries.push(disk::Entry::new(name.as_bytes(), disk::ROOT, next_id, disk::FILE, off, len));
+        next_id += 1;
+        cur += file_secs;
+    }
+    assert_eq!(cur, sup.sectors);
+    let total_free = free * disk::SECTOR as u64;
+    assert!(largest_gap < 1_048_576 && total_free > 1_048_576 * 2);
+    let next = 1 - slot;
+    let at = disk::DIR_SLOT[next] as usize * disk::SECTOR;
+    let _ = disk::write_dir(&mut img[at..at + disk::DIR_BYTES], h.seq + 1, &entries);
+    std::fs::write(disk, img).expect("write the fragmented disk image");
+    (largest_gap, total_free)
+}
+
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));
     std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
+    let (largest_gap, total_free) = fragment_storage_disk(&disk);
     let limit = Duration::from_secs(t.secs);
     let run = |input: &str, stop| run_until(qemu(k, smp, boot, free_port(), None, Some(&disk)), limit, input.as_bytes(), t.ready, None, stop);
     let (ok1, out1) = run(STORAGE_1, None);
@@ -640,6 +701,7 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).and_then(|l| l.split_once(" table ").map(|(_, r)| r.to_string()));
     let mut report = String::new();
     let mut check = |what: &str, ok: bool| report.push_str(&format!("host: storage: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("the disk started fragmented, with no 1 MiB free run and more than 2 MiB free", largest_gap < 1_048_576 && total_free > 2 * 1_048_576);
     check("the second boot reads notes.txt as the first boot left it", out2.contains("hello again from the first boot"));
     let (orig, copy) = (sum(&out2, "www/large.txt"), sum(&out2, "big"));
     check("the 1 MiB copy reads back the same after a reboot", orig.is_some() && orig == copy);
