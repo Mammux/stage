@@ -88,6 +88,7 @@ Each instance runs one program at a time for each linked instance.
 | Program | What it does |
 |---|---|
 | `hello` | prints a greeting and the first primes |
+| `checksum ALGORITHM [MESSAGE]` | prints the hex digest of MESSAGE (the bytes after ALGORITHM, empty by default) from the pure checksum actor; ALGORITHM is `SHA256` or `SHA512` |
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `pprimes N [WORKERS] [quiet] [crash\|hang]` | the same primes found by WORKERS worker actors (1 to 8, one per hart by default) that run on several harts at once; `quiet` prints only the Nth prime and the time it took; `crash` and `hang` make one worker fault or never answer, to show it restarted with nothing lost |
 | `notes [add TEXT \| www]` | keeps notes in a directory of its own, `data/notes` (its manifest asks for `data` and a read-only `www`): `notes` prints them, `notes add TEXT` adds one, `notes www` lists `www` and shows that writing there is refused |

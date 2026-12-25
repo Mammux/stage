@@ -79,6 +79,7 @@ build log next to this file if the work had steps worth recording).
 | AMQP | Broker restart frees the store chunks the old broker held (`Broker::clear`), resets connection and session actors on `#wire`, and frees in-flight publishes on the broken teardown path; host test `clear_frees_every_message` | | |
 | Storage | `#dir` through a caretaker returns another forward badge of the same caretaker, so revoking the caretaker revokes the directory capability with it; `demo=revoke` checks it | | |
 | Kernel | Per-hart kernel stack guard pages: `KSTACKS` is placed in its own 2 MiB-aligned `.bss.stacks` section, the boot table splits the kernel image at 2 MiB (4 KiB pages around the stacks), and the guard page below each hart's stack is unmapped | | |
+| Pure actors | `rt::pure_actor!` (stateless `&self` methods on a zero-sized type, no capabilities in arguments or answers, same client and `serve` as `actor!`) and the `checksum` disk program, a pure actor that answers SHA-256 and SHA-512 digests of a short message | | |
 
 ## Decisions worth remembering
 
