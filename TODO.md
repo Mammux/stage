@@ -121,9 +121,11 @@ when a change leaves something out or an idea for later comes up.
 
 ## Links between instances
 
-* One-way sends have no backpressure across a link: a send the bridge
-  has no room for is dropped and counted. Streams must take credit from
-  their receiver.
+* One-way sends have no backpressure across a link: the bridge's
+  separate data queue holds 128 KiB of `Deliver` frames and controls are
+  not blocked by data backpressure, but a one-way send beyond that is
+  still dropped and counted. Streams must take credit from their
+  receiver.
 * Reconnection covers outbound links after a successful session; an
   initial failure is not retried, an inbound link waits for the peer to
   reconnect, and there is no manual disconnect short of stopping the
@@ -149,9 +151,9 @@ when a change leaves something out or an idea for later comes up.
 
 * No signed binaries: a program from a pinned peer is trusted as a local
   file is (capabilities bound what it can do).
-* Every pinned peer may run programs here, with the same fixed budgets
-  (10 s of CPU, 4 MiB of pages, 256 KiB of kernel memory) and only a
-  console: no per-peer budgets and no `run` right in `peers`.
+* The `peers` policy (`run`/`no-run`, `cpu_ms=`, `pages=`, `kmem=`) is
+  read once when the first link starts, so changing a peer's budgets
+  needs a restart; a peer's program still gets only a console.
 * One program at a time for each link, and one load at a time in all.
 * A program for a peer may write 16 KiB between flushes; more is lost
   (and reported).

@@ -29,8 +29,12 @@
 //! has delivered them locally. A local receiver that is `Full` makes the
 //! bridge wait for `#writable` with the frame still in its receive
 //! buffer: it reads no further, gives no TCP window back, and the peer
-//! stops. Locally, a request the link has no room for is answered
-//! `#error(Full)`, as a caretaker in front of a full actor would.
+//! stops. The bridge has separate control and data transmit queues, so a
+//! data backlog waiting for peer credit never blocks `Credit`, `Answer`,
+//! `Broken` or `Pong` frames; `Deliver` frames wait in their own queue for
+//! peer credit and are refused only when that queue is full. Locally, a
+//! request the link has no room for is answered `#error(Full)`, as a
+//! caretaker in front of a full actor would.
 //!
 //! The link is lost when the connection closes, a frame is malformed, or
 //! nothing arrives for `SILENCE_S` seconds (a `Ping` goes out every
@@ -85,9 +89,14 @@ const MAX_ANSWERS: usize = 16;
 const CREDIT: u16 = 32;
 /// Frames read per handler run before continuing with `#more`.
 const BATCH: u32 = 32;
-/// Receive and transmit buffers.
+/// Receive buffer, control transmit queue (everything except `Deliver`),
+/// and data transmit queue (`Deliver` frames only). Keeping controls apart
+/// means a full data queue waiting for peer credit cannot block `Credit`,
+/// `Pong`, `Answer` or `Broken` frames: no deadlock under bidirectional
+/// one-way load.
 const RX: usize = 8192;
-const TX: usize = 65536;
+const TX_CTL: usize = 64 * 1024;
+const TX_DATA: usize = 128 * 1024;
 /// Bytes the stack keeps per connection (`tcp::SENDBUF`): never more in
 /// flight.
 const SENDBUF: usize = 16384;
@@ -109,7 +118,7 @@ enum Wait {
     Pool,
     /// For `#writable` from a full local receiver.
     Writable,
-    /// For an answer slot, or room in the transmit buffer.
+    /// For an answer slot.
     Room,
 }
 
@@ -174,11 +183,10 @@ struct Bridge {
     keys_in: Option<[u8; 64]>,
     authed: bool,
     auth_sent: bool,
-    /// Sealing: frames in `tx` before `plain_end` go as they are; each
-    /// after is followed by room for its tag, filled when it may go.
+    /// Sealing: control frames in the queue before `ctl_plain_end` go as
+    /// they are; each after is sealed into `out` just before it is sent.
     tx_cipher: Option<ChachaPoly>,
     tx_seq: u32,
-    plain_end: usize,
     /// Opening: frames in `rx` from `rx_enc_from` on are sealed; those
     /// before `rx_open` are opened already (tags still in place).
     rx_cipher: Option<ChachaPoly>,
@@ -202,11 +210,18 @@ struct Bridge {
     route_owed: u64,
     credit_owed: u16,
     last_rx: u64,
-    // Transmit side: frames waiting, how many bytes at the front may go
-    // (`Deliver` frames need the peer's credit), bytes the stack holds.
-    tx: [u8; TX],
-    tx_len: usize,
-    tx_ok: usize,
+    // Transmit side: plaintext frames waiting in the control and data
+    // queues; the plain control prefix before `Auth`; one sealed frame
+    // being handed to the stack (so sequence numbers follow the wire);
+    // bytes the stack holds; and the peer's credit for `Deliver` frames.
+    ctl: [u8; TX_CTL],
+    ctl_len: usize,
+    ctl_plain_end: usize,
+    data: [u8; TX_DATA],
+    data_len: usize,
+    out: [u8; WIRE_MAX],
+    out_len: usize,
+    out_pos: usize,
     in_flight: usize,
     peer_credit: u16,
     // Tables.
@@ -269,7 +284,6 @@ static mut B: Bridge = Bridge {
     auth_sent: false,
     tx_cipher: None,
     tx_seq: 0,
-    plain_end: 0,
     rx_cipher: None,
     rx_seq: 0,
     rx_enc_from: 0,
@@ -286,9 +300,14 @@ static mut B: Bridge = Bridge {
     route_owed: 0,
     credit_owed: 0,
     last_rx: 0,
-    tx: [0; TX],
-    tx_len: 0,
-    tx_ok: 0,
+    ctl: [0; TX_CTL],
+    ctl_len: 0,
+    ctl_plain_end: 0,
+    data: [0; TX_DATA],
+    data_len: 0,
+    out: [0; WIRE_MAX],
+    out_len: 0,
+    out_pos: 0,
     in_flight: 0,
     peer_credit: 0,
     exports: [NO_CAP; MAX_EXPORTS],
@@ -415,7 +434,7 @@ fn dropped(k: usize) {
     }
     s.taken[k] = false;
     if !s.lost {
-        queue(&Frame::Drop { export: imp.remote, count: 1 });
+        queue_ctl(&Frame::Drop { export: imp.remote, count: 1 });
         pump();
     }
     refill();
@@ -467,77 +486,128 @@ fn export_caps(d: &Delivery) -> Result<[CapDesc; 2], Error> {
 
 // ---- Transmit ----------------------------------------------------------------
 
-fn tx_free() -> usize {
-    TX - b().tx_len
-}
-
-/// Room to keep for answers the peer is owed, so they always fit.
-fn reserve() -> usize {
-    let owed = b().answers.iter().filter(|(x, _)| *x != 0).count();
-    (owed + 2) * WIRE_MAX
-}
-
-/// Append a frame to the transmit buffer. Callers check for room first;
-/// a frame that does not fit ends the link.
-fn queue(f: &Frame) {
+/// Append a control frame (anything but `Deliver`) to its queue. Control
+/// frames are only bounded by the control queue, never by data backpressure.
+fn queue_ctl(f: &Frame) {
     let s = b();
-    let at = s.tx_len;
-    let tag = if s.tx_cipher.is_some() { TAG_LEN } else { 0 };
-    match f.encode(&mut s.tx[at..(TX - tag).max(at)]) {
+    let at = s.ctl_len;
+    match f.encode(&mut s.ctl[at..]) {
         Some(n) => {
-            // Its tag goes here when the frame is sealed (`pump`).
-            s.tx_len += n + tag;
+            s.ctl_len += n;
             s.frames_out += 1;
         }
-        None => lose("transmit buffer full"),
+        None => lose("control transmit queue full"),
     }
 }
 
-/// Write what may go to the stack: whole frames, `Deliver` frames only
-/// with the peer's credit, at most `SENDBUF` bytes in flight.
+/// Append a `Deliver` frame to the data queue. Callers check for room first;
+/// a frame that does not fit ends the link.
+fn queue_data(f: &Frame) {
+    let s = b();
+    let at = s.data_len;
+    match f.encode(&mut s.data[at..]) {
+        Some(n) => {
+            s.data_len += n;
+            s.frames_out += 1;
+        }
+        None => lose("data transmit queue full"),
+    }
+}
+
+/// Queue one accumulated `Credit` if the control queue has room; called
+/// from `receive` and from `pump` once a control frame has drained.
+fn queue_credit() {
+    let s = b();
+    if s.lost || s.credit_owed == 0 {
+        return;
+    }
+    let n = s.credit_owed;
+    let need = Frame::Credit { n }.len();
+    if TX_CTL - s.ctl_len >= need {
+        queue_ctl(&Frame::Credit { n });
+        s.credit_owed = 0;
+    }
+}
+
+/// Length of the plaintext frame at the front of `buf`, checked.
+fn front_len(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let n = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize + 4;
+    (n >= 5 && n <= FRAME_MAX && n <= buf.len()).then_some(n)
+}
+
+/// Write what may go to the stack: one frame at a time, sealed in wire
+/// order just before it is sent; controls have priority over `Deliver`
+/// frames, and a `Deliver` frame needs the peer's credit.
 fn pump() {
+    queue_credit();
     let s = b();
     if s.conn == NO_CAP || s.lost {
         return;
     }
-    while s.tx_ok < s.tx_len {
-        let at = s.tx_ok;
-        let n = u32::from_le_bytes(s.tx[at..at + 4].try_into().unwrap()) as usize + 4;
-        if s.tx[at + 4] == 2 {
-            // A Deliver frame (type 2) uses one of the peer's credit.
-            if s.peer_credit == 0 {
-                break;
-            }
-            s.peer_credit -= 1;
-        }
-        match &s.tx_cipher {
-            Some(c) if at >= s.plain_end => {
-                // Sealed only now, so sequence numbers follow the wire.
-                let tag = c.seal(s.tx_seq, &mut s.tx[at..at + n]);
-                s.tx[at + n..at + n + TAG_LEN].copy_from_slice(&tag);
-                if core::mem::take(&mut s.tamper) {
-                    s.tx[at + 4] ^= 1;
+    loop {
+        // Finish handing the sealed frame at `out` to the stack.
+        if s.out_pos < s.out_len {
+            while s.out_pos < s.out_len && s.in_flight < SENDBUF {
+                let n = (s.out_len - s.out_pos).min(PAYLOAD_MAX).min(SENDBUF - s.in_flight);
+                if rt::send_buf(s.conn, NO_CAP, &Message::new(tag!("write")), &s.out[s.out_pos..s.out_pos + n]).is_err() {
+                    return;
                 }
-                s.tx_seq = s.tx_seq.wrapping_add(1);
-                s.tx_ok += n + TAG_LEN;
+                s.in_flight += n;
+                s.out_pos += n;
             }
-            _ => s.tx_ok += n,
+            if s.out_pos < s.out_len {
+                return;
+            }
+            s.out_pos = 0;
+            s.out_len = 0;
         }
-    }
-    let mut sent = 0;
-    while sent < s.tx_ok && s.in_flight < SENDBUF {
-        let n = (s.tx_ok - sent).min(PAYLOAD_MAX).min(SENDBUF - s.in_flight);
-        if rt::send_buf(s.conn, NO_CAP, &Message::new(tag!("write")), &s.tx[sent..sent + n]).is_err() {
-            break;
+        // Pick the next frame: controls first, then data with credit.
+        let data = if s.ctl_len > 0 {
+            false
+        } else if s.data_len > 0 && s.peer_credit > 0 {
+            true
+        } else {
+            return;
+        };
+        let Some(n) = front_len(if data { &s.data[..s.data_len] } else { &s.ctl[..s.ctl_len] }) else {
+            return lose("a queued frame is malformed");
+        };
+        if data {
+            s.out[..n].copy_from_slice(&s.data[..n]);
+        } else {
+            s.out[..n].copy_from_slice(&s.ctl[..n]);
         }
-        s.in_flight += n;
-        sent += n;
-    }
-    if sent > 0 {
-        s.tx.copy_within(sent..s.tx_len, 0);
-        s.tx_len -= sent;
-        s.tx_ok -= sent;
-        s.plain_end = s.plain_end.saturating_sub(sent);
+        let plain = !data && (s.tx_cipher.is_none() || n <= s.ctl_plain_end);
+        let wire = if plain {
+            n
+        } else {
+            let Some(c) = s.tx_cipher.as_ref() else {
+                return lose("a sealed frame was queued before the keys");
+            };
+            let tag = c.seal(s.tx_seq, &mut s.out[..n]);
+            s.out[n..n + TAG_LEN].copy_from_slice(&tag);
+            if core::mem::take(&mut s.tamper) {
+                s.out[4] ^= 1;
+            }
+            s.tx_seq = s.tx_seq.wrapping_add(1);
+            n + TAG_LEN
+        };
+        if data {
+            s.data.copy_within(n..s.data_len, 0);
+            s.data_len -= n;
+            s.peer_credit -= 1;
+        } else {
+            s.ctl.copy_within(n..s.ctl_len, 0);
+            s.ctl_len -= n;
+            if plain {
+                s.ctl_plain_end = s.ctl_plain_end.saturating_sub(n);
+            }
+        }
+        s.out_len = wire;
+        s.out_pos = 0;
     }
 }
 
@@ -576,7 +646,7 @@ fn proxies_for(caps: [CapDesc; 2]) -> Result<Option<[CapSlot; 2]>, LinkError> {
             // peer's export is dropped when nobody uses it.
             out[i] = make_proxy(e).unwrap_or(NO_CAP);
             if out[i] == NO_CAP {
-                queue(&Frame::Drop { export: e, count: 1 });
+                queue_ctl(&Frame::Drop { export: e, count: 1 });
             }
         }
     }
@@ -606,7 +676,7 @@ fn deliver(target: u32, question: u32, m: &Msg) -> Result<Done, LinkError> {
     }
     let Some(&to) = s.exports.get(target as usize).filter(|c| **c != NO_CAP) else {
         if question != 0 {
-            queue(&Frame::Broken { question, reason: rt::abi::BrokenReason::Undeliverable as u8 });
+            queue_ctl(&Frame::Broken { question, reason: rt::abi::BrokenReason::Undeliverable as u8 });
         }
         s.credit_owed += 1;
         return Ok(Done::Next);
@@ -643,7 +713,7 @@ fn deliver(target: u32, question: u32, m: &Msg) -> Result<Done, LinkError> {
 
 fn answer_error(question: u32, e: Error) {
     let msg = Msg { tag: tag!("error"), data: [Code::from_error(e).code(), 0, 0, 0, 0], caps: [CapDesc::None; 2], payload: &[] };
-    queue(&Frame::Answer { question, msg });
+    queue_ctl(&Frame::Answer { question, msg });
 }
 
 /// Export 0, the registry: lookups of published names go to the name
@@ -655,7 +725,7 @@ fn registry(question: u32, m: &Msg) -> Done {
         if question != 0 {
             let st = stats();
             let msg = Msg { tag: st.tag, data: st.data, caps: [CapDesc::None; 2], payload: &[] };
-            queue(&Frame::Answer { question, msg });
+            queue_ctl(&Frame::Answer { question, msg });
         }
         return Done::Next;
     }
@@ -686,7 +756,7 @@ fn registry(question: u32, m: &Msg) -> Done {
                 Ok(id) => {
                     let found = names::Response::Found { name, actor: NO_CAP }.encode().message;
                     let caps = [CapDesc::Export(id), CapDesc::None];
-                    queue(&Frame::Answer { question, msg: Msg { tag: found.tag, data: found.data, caps, payload: &[] } });
+                    queue_ctl(&Frame::Answer { question, msg: Msg { tag: found.tag, data: found.data, caps, payload: &[] } });
                 }
                 Err(e) => answer_error(question, e),
             }
@@ -696,7 +766,7 @@ fn registry(question: u32, m: &Msg) -> Done {
     if !s.published[..s.n_published].contains(&name) {
         if question != 0 {
             let none = names::Response::None { name }.encode().message;
-            queue(&Frame::Answer { question, msg: Msg { tag: none.tag, data: none.data, caps: [CapDesc::None; 2], payload: &[] } });
+            queue_ctl(&Frame::Answer { question, msg: Msg { tag: none.tag, data: none.data, caps: [CapDesc::None; 2], payload: &[] } });
         }
         return Done::Next;
     }
@@ -734,7 +804,7 @@ fn answered(question: u32, m: &Msg) -> Result<Done, LinkError> {
         // tell the peer to drop them.
         for c in m.caps {
             if let CapDesc::Export(e) = c {
-                queue(&Frame::Drop { export: e, count: 1 });
+                queue_ctl(&Frame::Drop { export: e, count: 1 });
             }
         }
         return Ok(Done::Next);
@@ -765,7 +835,7 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             let known = s.trust[..s.n_trust].iter().find(|t| t.0 == padded);
             if known.map(|t| t.1) != Some(key) {
                 println!("bridge: refused {}: {}", core::str::from_utf8(name).unwrap_or("?"), if known.is_some() { "its key is not the one in peers" } else { "not in peers" });
-                queue(&Frame::Bye { reason: 2 });
+                queue_ctl(&Frame::Bye { reason: 2 });
                 pump();
                 lose(if known.is_some() { "refused: its key is not the one in peers" } else { "refused: not in peers" });
                 return Ok(Done::Next);
@@ -793,12 +863,7 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             // Nothing else before the peer has proved who it is.
             Err(LinkError::BadFields(0))
         }
-        Frame::Deliver { target, question, ref msg } => {
-            if tx_free() < reserve() + WIRE_MAX {
-                return Ok(Done::Stall(Wait::Room));
-            }
-            deliver(target, question, msg)
-        }
+        Frame::Deliver { target, question, ref msg } => deliver(target, question, msg),
         Frame::Answer { question, ref msg } => answered(question, msg),
         Frame::Broken { question, .. } => {
             // Dropping the kept continuation breaks it for the asker.
@@ -818,7 +883,7 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             Ok(Done::Next)
         }
         Frame::Ping { nonce } => {
-            queue(&Frame::Pong { nonce });
+            queue_ctl(&Frame::Pong { nonce });
             Ok(Done::Next)
         }
         Frame::Pong { .. } => Ok(Done::Next),
@@ -874,7 +939,7 @@ fn receive() {
             Ok(None) => break,
             Err(e) => {
                 println!("bridge: malformed frame from the peer ({:?})", e);
-                queue(&Frame::Bye { reason: 1 });
+                queue_ctl(&Frame::Bye { reason: 1 });
                 pump();
                 return lose("malformed frame");
             }
@@ -911,10 +976,7 @@ fn receive() {
         // The TCP window comes back as the buffer empties.
         let _ = rt::send(s.conn, NO_CAP, &Message::with(tag!("read"), [used as u64]));
     }
-    if s.credit_owed > 0 && tx_free() > WIRE_MAX {
-        queue(&Frame::Credit { n: s.credit_owed });
-        s.credit_owed = 0;
-    }
+    queue_credit();
     pump();
 }
 
@@ -971,7 +1033,12 @@ fn outgoing(k: usize, d: &Delivery) {
     if s.lost || !imp.used {
         return refuse(d.reply, Error::Dead);
     }
-    if tx_free() < reserve() + WIRE_MAX {
+    // The wire size of a `Deliver` frame depends only on its payload
+    // length; refuse before exporting capabilities or taking a question
+    // slot if the data queue cannot hold it.
+    let payload_len = unsafe { d.payload() }.len();
+    let need = Frame::Deliver { target: 0, question: 0, msg: Msg { tag: 0, data: [0; 5], caps: [CapDesc::None; 2], payload: &[] } }.len() + payload_len;
+    if TX_DATA - s.data_len < need {
         s.refused += 1;
         return refuse(d.reply, Error::Full);
     }
@@ -999,7 +1066,7 @@ fn outgoing(k: usize, d: &Delivery) {
     };
     // SAFETY: the payload belongs to this delivery.
     let payload = unsafe { d.payload() };
-    queue(&Frame::Deliver { target: imp.remote, question, msg: Msg { tag: d.tag, data: d.data, caps, payload } });
+    queue_data(&Frame::Deliver { target: imp.remote, question, msg: Msg { tag: d.tag, data: d.data, caps, payload } });
     pump();
 }
 
@@ -1011,12 +1078,12 @@ fn local_answer(slot: usize, d: &Delivery) {
         return;
     }
     if d.kind == kind::BROKEN {
-        queue(&Frame::Broken { question, reason: d.data[0] as u8 });
+        queue_ctl(&Frame::Broken { question, reason: d.data[0] as u8 });
     } else {
         let caps = export_caps(d).unwrap_or([CapDesc::None; 2]);
         // SAFETY: the payload belongs to this delivery.
         let payload = unsafe { d.payload() };
-        queue(&Frame::Answer { question, msg: Msg { tag: d.tag, data: d.data, caps, payload } });
+        queue_ctl(&Frame::Answer { question, msg: Msg { tag: d.tag, data: d.data, caps, payload } });
     }
     pump();
     // A frame may have waited for the answer slot or the room.
@@ -1051,7 +1118,7 @@ fn hello() {
     let (name, n) = rt::protocols::bridge::unpack_name(s.name);
     let f = Frame::Hello { version: VERSION, credit: CREDIT, name: &name[..n], key, eph };
     s.my_hello_len = f.encode(&mut s.my_hello).unwrap_or(0);
-    queue(&f);
+    queue_ctl(&f);
     pump();
     transcript(None);
 }
@@ -1099,8 +1166,8 @@ fn transcript(peer_eph: Option<[u8; 32]>) {
 fn signed(sig: &[u8]) {
     let s = b();
     let Ok(sig) = <[u8; 64]>::try_from(sig) else { return lose("the key keeper would not sign") };
-    queue(&Frame::Auth { sig });
-    s.plain_end = s.tx_len;
+    queue_ctl(&Frame::Auth { sig });
+    s.ctl_plain_end = s.ctl_len;
     s.tx_cipher = s.keys_out.take().map(|k| ChachaPoly::new(&k));
     s.auth_sent = true;
     pump();
@@ -1139,8 +1206,8 @@ fn tick() {
         return lose("nothing from the peer for 5 s");
     }
     s.tick += 1;
-    if tx_free() > WIRE_MAX {
-        queue(&Frame::Ping { nonce: s.tick });
+    if TX_CTL - s.ctl_len >= (Frame::Ping { nonce: s.tick }).len() {
+        queue_ctl(&Frame::Ping { nonce: s.tick });
         pump();
     }
     arm_tick();
@@ -1313,7 +1380,7 @@ fn control(d: &Delivery) {
         }
         Request::Close => {
             if !s.lost {
-                queue(&Frame::Bye { reason: 0 });
+                queue_ctl(&Frame::Bye { reason: 0 });
                 pump();
                 lose("closed by this side");
             }

@@ -81,6 +81,7 @@ build log next to this file if the work had steps worth recording).
 | GUI | Terminal scrollback and basic ANSI escapes: 200-line history with PageUp/PageDown, Up/Down and Ctrl+Home/End; CSI cursor movement, positioning, erase (`J`/`K`) and save/restore (`s`/`u`); `spew ansi` and `demo=term` check the marker and scrollback | | |
 | Trace | Per-actor trace filters (`#filter` and shell `trace filter dD.aI|-dD.aI|clear`) and chunked per-hart logs that keep events when a ring fills instead of overwriting the oldest | | |
 | Services | Supervision of the console driver, shell, network stack shards, echo service and link listener: caretakers connect console and shell across restarts, each stack shard has a badge-preserving proxy that root retargets, and a shard restart reattaches its ring and restarts the built-in services that listen on it; `crash console`, `crash shell`, `crash tcpip`, `crash tcpip1..3` and `crash echod` | | |
+| Link | Per-peer policy in `peers` (`run`/`no-run`, `cpu_ms=`, `pages=`, `kmem=`), enforced by root's runner and relay with the actual limit in budget errors; separate control/data bridge transmit queues with exact frame-size admission, so `Credit`/answers are never blocked by `Deliver` data, and `demo=link` bursts 5,000 one-way sends in windows of 500 without loss | | |
 
 ## Decisions worth remembering
 

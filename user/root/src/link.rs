@@ -33,9 +33,9 @@
 //! 3. the peer's disk listed through `rt::fs::Fs`, unchanged;
 //! 4. a capability to our own `lecho` sent to the peer, which asks it and
 //!    answers with what it said (questions both ways);
-//! 5. 5,000 one-way messages in windows of 200, each closed by an ask
-//!    (one-way sends have no backpressure across the link, so a stream
-//!    takes credit from its receiver): the peer counts them all;
+//! 5. 5,000 one-way messages in bursts of 500, each burst closed by an
+//!    ask (a stream takes credit from its receiver; the bridge queues
+//!    data frames separately from controls): the peer counts them all;
 //! 6. a name the peer does not publish is not found;
 //! 7. once we drop our proxies, the peer's bridge holds no exports;
 //! 8. after "link: freeze the peer now" (xtask stops the peer's QEMU),
@@ -52,6 +52,7 @@ use rt::fs::Fs;
 use rt::println;
 use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::SpawnRequest;
+use rt::protocols::peers::{parse_line, PeerPolicy};
 
 use crate::boot::{admin, b, client, load_program_with, net_client, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
@@ -62,10 +63,12 @@ const CHECKS: u64 = 4;
 const PORT: u16 = 4433;
 /// The host, as the guest sees it on QEMU's user network.
 const HOST: u32 = 0x0a00_0202;
-/// One-way messages in the flow-control check, and how many may be in
-/// flight before an ask.
+/// One-way messages in the flow-control check, and how many are sent in
+/// one burst before an ask. The burst is larger than the old 64 KiB
+/// transmit buffer, so it needs the separate data queue and credits to
+/// arrive without a drop.
 const TALLY: u64 = 5000;
-const WINDOW: u64 = 200;
+const WINDOW: u64 = 500;
 /// Links at once.
 const MAX_LINKS: usize = 8;
 /// Badge of root's listener capability (the stack's `#accepted`).
@@ -123,9 +126,12 @@ struct Link {
     retry_at: u64,
     /// Successful sessions on this link slot (1 for the first up).
     session: u32,
+    /// What our `peers` file permits this peer to do here, and the budgets
+    /// of the programs it runs here.
+    policy: PeerPolicy,
 }
 
-const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP, auto: false, retries: 0, retry_gen: 0, retry_at: 0, session: 0 };
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP, auto: false, retries: 0, retry_gen: 0, retry_at: 0, session: 0, policy: PeerPolicy::new() };
 
 /// Badge of the runner capability root offers each link's peer as `run`
 /// (`RUNNER | generation << 8 | slot`): requests through it are the
@@ -148,14 +154,27 @@ struct Links {
     stack: CapSlot,
     lecho: CapSlot,
     lecho_started: bool,
-    /// The disk's `peers` file as `Trust` entries, read once.
+    /// The disk's `peers` file as `Trust` entries, read once, and the
+    /// policy for each entry by the same index.
     trust: [u8; MAX_TRUST * TRUST_ENTRY],
+    policies: [PeerPolicy; MAX_TRUST],
     n_trust: usize,
     trust_read: bool,
     trust_done: bool,
 }
 
-static mut LINKS: Links = Links { table: [NO_LINK; MAX_LINKS], listening: false, stack: NO_CAP, lecho: NO_CAP, lecho_started: false, trust: [0; MAX_TRUST * TRUST_ENTRY], n_trust: 0, trust_read: false, trust_done: false };
+static mut LINKS: Links = Links {
+    table: [NO_LINK; MAX_LINKS],
+    listening: false,
+    stack: NO_CAP,
+    lecho: NO_CAP,
+    lecho_started: false,
+    trust: [0; MAX_TRUST * TRUST_ENTRY],
+    policies: [PeerPolicy::new(); MAX_TRUST],
+    n_trust: 0,
+    trust_read: false,
+    trust_done: false,
+};
 
 /// Instances in `peers` we keep.
 const MAX_TRUST: usize = 32;
@@ -188,27 +207,15 @@ async fn read_peers() {
             }
         }
     }
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     for line in text[..len].split(|&c| c == b'\n') {
-        let mut words = line.split(|&c| c == b' ').filter(|w| !w.is_empty());
-        let (Some(name), Some(key)) = (words.next(), words.next()) else { continue };
-        if name.starts_with(b"#") || name.len() > 16 || key.len() != 64 || l.n_trust == MAX_TRUST {
-            continue;
+        if l.n_trust == MAX_TRUST {
+            break;
         }
-        let e = &mut l.trust[l.n_trust * TRUST_ENTRY..(l.n_trust + 1) * TRUST_ENTRY];
-        e[..name.len()].copy_from_slice(name);
-        let mut ok = true;
-        for (i, pair) in key.chunks(2).enumerate() {
-            match (hex(pair[0]), hex(pair[1])) {
-                (Some(a), Some(b)) => e[16 + i] = a << 4 | b,
-                _ => ok = false,
-            }
-        }
-        if ok {
-            l.n_trust += 1;
-        } else {
-            e.fill(0);
-        }
+        let Some(peer) = parse_line(line) else { continue };
+        let base = l.n_trust * TRUST_ENTRY;
+        l.trust[base..base + TRUST_ENTRY].copy_from_slice(&peer.trust);
+        l.policies[l.n_trust] = peer.policy;
+        l.n_trust += 1;
     }
     l.trust_done = true;
     println!("link: {} instance(s) in peers", l.n_trust);
@@ -216,6 +223,24 @@ async fn read_peers() {
 
 fn links() -> &'static mut Links {
     unsafe { &mut *core::ptr::addr_of_mut!(LINKS) }
+}
+
+impl Links {
+    fn policy_for(&self, name: &[u8]) -> PeerPolicy {
+        let mut padded = [0u8; 16];
+        let n = name.len().min(16);
+        padded[..n].copy_from_slice(&name[..n]);
+        (0..self.n_trust)
+            .find(|&i| self.trust[i * TRUST_ENTRY..i * TRUST_ENTRY + 16] == padded)
+            .map_or_else(PeerPolicy::new, |i| self.policies[i])
+    }
+}
+
+/// Budgets of programs link `i`'s peer runs here: (CPU ms, pages, kernel
+/// memory bytes). The runner and its console relay both use these.
+pub fn peer_budgets(i: usize) -> (u64, u64, u64) {
+    let p = if i < MAX_LINKS { links().table[i].policy } else { PeerPolicy::new() };
+    (p.cpu_ms, p.pages, p.kmem)
 }
 
 fn text(b: &[u8]) -> &str {
@@ -475,6 +500,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
         answer(cont, false, &why[..len]);
         return None;
     };
+    let policy = links().policy_for(&name);
     // A new inbound connection for a peer whose old link is gone takes
     // over its history: the session number continues rather than the old
     // lost row and the new one both staying in the table.
@@ -500,6 +526,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
         l.retry_at = 0;
         l.retry_gen = l.retry_gen.wrapping_add(1);
         l.state = State::Up;
+        l.policy = policy;
         l.lost_badge = rt::send(ctl, rt::abi::REPLY_NEW, &Request::WaitLost.encode().message).unwrap_or(0);
     }
     let peer = &links().table[i].name[..n];
@@ -647,6 +674,8 @@ fn runner(d: &Delivery) {
         let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the link is gone");
     } else if d.tag != tag!("run") {
         let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("error"), [Error::BadCap.code() as u64]));
+    } else if !links().table[i].policy.run {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the peer may not run programs here");
     } else {
         crate::run::start(d, Some(i));
     }

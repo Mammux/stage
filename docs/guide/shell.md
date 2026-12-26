@@ -79,9 +79,11 @@ need the `names` capability (the console shell has it).
 shell's. `beta:run hello` has beta load `hello` from its own disk and
 run it there, writing to this terminal, and waits for it as `run` does.
 A program run for another instance gets only a console (nothing else of
-that instance's), at most 10 s of CPU, 4 MiB of pages and 256 KiB of
-kernel memory, and ends if the link goes; the shell then says why
-(`run: it used its CPU budget (10 s)`, or `run: no answer (#broken)`).
+that instance's), that peer's budgets from its `peers` entry (by default
+10 s of CPU, 4 MiB of pages and 256 KiB of kernel memory), and ends if
+the link goes; the shell then says why (`run: it used its CPU budget
+(10 s)`, or `run: no answer (#broken)`). A peer marked `no-run` refuses
+the run with `run: the peer may not run programs here`.
 Each instance runs one program at a time for each linked instance.
 
 ## Programs on the disk

@@ -121,15 +121,28 @@ budget, and ends with the link ([shell.md](shell.md)). Named instances
 boot from the build's disk image without keeping writes, so several can
 run at once.
 
-**Keys.** The build makes a link key for alpha, beta, gamma and delta in
-`target/link/NAME.seed`; `cargo xtask run` with another `name=` has the
-build make one for it too. The disk's `peers` file lists every name in
-`target/link/` with its public key, so instances from one build trust
-each other. xtask passes an instance its seed as `linkkey=HEX` at boot;
-the kernel keeps it out of its log and only the key keeper holds it
-after boot. An instance without a key (no `name=`, or not started
-through xtask) cannot link. Anyone with your build's `target/link/` can
-be any of its names: keep it private, as you would `target/ssh/`.
+**Keys and policy.** The build makes a link key for alpha, beta, gamma
+and delta in `target/link/NAME.seed`; `cargo xtask run` with another
+`name=` has the build make one for it too. The disk's `peers` file lists
+every name in `target/link/` with its public key and policy:
+
+```
+alpha <64 hex digits> run cpu_ms=10000 pages=1024 kmem=262144
+delta <64 hex digits> no-run
+```
+
+`run`/`no-run` says whether that peer may run programs here; `cpu_ms`,
+`pages` (4 KiB) and `kmem` (bytes) are the budgets for its programs.
+Omitted tokens default to `run`, 10 s, 1,024 pages and 256 KiB, so old
+`NAME HEX` lines keep working. The file is read when the first link
+starts; a peer without `run` gets "the peer may not run programs here"
+from `HOST:run`, and a program over its budget is stopped with the
+configured limit in the error. xtask passes an instance its seed as
+`linkkey=HEX` at boot; the kernel keeps it out of its log and only the
+key keeper holds it after boot. An instance without a key (no `name=`,
+or not started through xtask) cannot link. Anyone with your build's
+`target/link/` can be any of its names: keep it private, as you would
+`target/ssh/`.
 
 `cargo xtask test --args demo=link` runs four instances: gamma links to
 beta from its shell, an impostor with gamma's name and another key is

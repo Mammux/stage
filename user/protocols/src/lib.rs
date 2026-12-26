@@ -27,6 +27,7 @@ pub mod input;
 pub mod link;
 pub mod manifest;
 pub mod names;
+pub mod peers;
 pub mod program;
 pub mod proxy;
 pub mod trace;

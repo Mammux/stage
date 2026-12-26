@@ -206,10 +206,11 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, _consol
         };
         let mut opts = DomainOpts { parent: Some(parent), ..Default::default() };
         if let Some(i) = remote {
-            // A peer's program has budgets, with the link's relay as its
-            // banker (`relay.rs`).
+            // A peer's program has its peer's budgets from the `peers`
+            // policy, with the link's relay as its banker (`relay.rs`).
             let banker = crate::relay::banker(i).await?;
-            opts = DomainOpts { cpu_ms: crate::relay::CPU_MS, pages: crate::relay::PAGES, kmem: crate::relay::KMEM, banker: Some(banker), ..opts };
+            let (cpu_ms, pages, kmem) = crate::link::peer_budgets(i);
+            opts = DomainOpts { cpu_ms, pages, kmem, banker: Some(banker), ..opts };
         }
         let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
         // SAFETY: set by `handle` for this run, which is the only one.

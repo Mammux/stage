@@ -373,8 +373,10 @@ the registry, the peer's. What a lookup returns is a proxy: use it like
 the real capability. Asks are answered, or break with `#broken` if the
 link is lost; sends to a proxy of a lost link fail with `Dead`.
 
-Two differences from a local capability: a one-way send the link has no
-room for is dropped (an ask gets `#error(Full)`), so a stream should
+Two differences from a local capability: a one-way send the link's
+128 KiB data queue has no room for is dropped (an ask gets
+`#error(Full)`; control frames use a separate queue and are never
+blocked by data backpressure), so a stream should
 close every window of sends with an ask; and buffer capabilities are
 refused. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
 themselves, used only by the bridge.

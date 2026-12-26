@@ -116,17 +116,25 @@ a capability that comes home arrives as a proxy for a proxy).
   them. A local target that answers `Full` makes the bridge wait for
   `#writable` with the frame still in its receive buffer, so it reads
   nothing more, gives no TCP window back, and the peer stops.
-* **Into the bridge.** A request the link has no room for (transmit
-  buffer 64 KiB, or no question slot) is answered `#error(Full)`, as a
-  caretaker in front of a full actor would. One-way sends have no
-  continuation, so they are dropped and counted (`refused` in
-  `#linkstats`).
+* **Separate queues.** The bridge fills two transmit queues: a 64 KiB
+  control queue for everything except `Deliver` (`Credit`, `Answer`,
+  `Broken`, `Drop`, `Ping`, `Pong`, `Bye`) and a 128 KiB data queue for
+  `Deliver` frames. Controls have priority and are never blocked by data
+  waiting for peer credit, so neither side can deadlock under
+  bidirectional one-way load. Frames are sealed one at a time in wire
+  order just before they are handed to the stack.
+* **Into the bridge.** A request the data queue has no room for, or a
+  request with no question slot, is answered `#error(Full)`, as a
+  caretaker in front of a full actor would; the fit check uses the
+  frame's exact length. One-way sends have no continuation, so they are
+  dropped and counted (`refused` in `#linkstats`).
 * **Why one-way sends can be refused.** A proxy is a forwarding hop: it
   must consume each message in its handler, so it cannot push back on a
   sender that does not wait for answers. Across a link, unlike within one
   machine, the far side's mailbox cannot refuse the send. A stream of
   one-way messages must take credit from its receiver: `demo=link` sends
-  5,000 in windows of 200, each window closed by an ask.
+  5,000 in bursts of 500, each burst closed by an ask (a burst larger
+  than the old 64 KiB transmit buffer).
 
 ## Link loss and reconnection
 
@@ -166,8 +174,13 @@ inbound link, and `demo=link`'s one-shot checks are not retried.
   seed, then the link seed. A capability badged `LINK_ONLY` (bit 40) may
   only `#linkpublic` and `#linksign`; no other may use the link key.
   Each bridge gets one, and a capability to the entropy actor.
-* **Trust.** Root reads `peers` once and passes it to each bridge
-  (`Trust`, 48-byte entries) before `Names` starts the link.
+* **Trust and policy.** Root reads `peers` once and passes the pinned
+  names and keys to each bridge (`Trust`, 48-byte entries) before `Names`
+  starts the link; the wire format does not change. Root keeps each
+  entry's policy (`run`/`no-run`, `cpu_ms=N`, `pages=N`, `kmem=N`,
+  defaulting to `run`, 10 s, 1,024 pages and 256 KiB for old
+  `NAME HEX` lines) and applies it when the peer's name is known. The
+  generated file writes the defaults explicitly.
 
 ## Root's side
 
@@ -236,12 +249,15 @@ in root's domain, state = the link's slot) that the program writes to:
 
 The relay is also the **banker** of its link's programs (the kernel's
 `#exhausted` carries no badge, so the actor it reaches tells the link):
-each program's domain has 10 s of CPU, 1,024 pages (4 MiB) and 256 KiB of
-kernel memory, and on `#exhausted` the relay kills it and answers the
-peer `#failed("it used its CPU budget (10 s)")` or the like. When the
-link is lost, root tells the relay and kills the guest domain, so the
-peer's programs end with the link. One program runs at a time for each
-link.
+each program's domain gets its peer's budgets from `peers` (by default
+10 s of CPU, 1,024 pages / 4 MiB and 256 KiB of kernel memory), and on
+`#exhausted` the relay kills it and answers the peer `#failed` with the
+actual limit (`"it used its CPU budget (10 s)"`, or the configured value
+such as `(500 ms)`). The `run` right is checked on every runner request:
+a peer marked `no-run` gets `#failed("the peer may not run programs
+here")` and no program is loaded. When the link is lost, root tells the
+relay and kills the guest domain, so the peer's programs end with the
+link. One program runs at a time for each link.
 
 **Graphical programs.** A `#runon` from the terminal window's shell
 (`ROOT_DESKTOP`) also carries a display labelled `HOST:PROGRAM` in the
