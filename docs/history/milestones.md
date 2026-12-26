@@ -86,6 +86,7 @@ build log next to this file if the work had steps worth recording).
 | AMQP | Broker restart frees the store chunks the old broker held (`Broker::clear`), resets connection and session actors on `#wire`, and frees in-flight publishes on the broken teardown path; host test `clear_frees_every_message` | | |
 | Storage | `#dir` through a caretaker returns another forward badge of the same caretaker, so revoking the caretaker revokes the directory capability with it; `demo=revoke` checks it | | |
 | Kernel | Per-hart kernel stack guard pages: `KSTACKS` is placed in its own 2 MiB-aligned `.bss.stacks` section, the boot table splits the kernel image at 2 MiB (4 KiB pages around the stacks), and the guard page below each hart's stack is unmapped | | |
+| Link | Link control polish: outbound connections retry from the first failed attempt, `link close NAME` stops retries and closes an up link by `Bye`; `rt::bridge::Push` sends reliable one-way streams using a reserved `link_barrier` ask answered in frame order by the peer bridge; `demo=link` uses it for 5,000 sends | | |
 
 ## Decisions worth remembering
 
@@ -115,16 +116,17 @@ build log next to this file if the work had steps worth recording).
 * **One-way sends across a link can be refused** (link, 2026-12-13). A
   proxy is a forwarding hop that must consume each message, so a sender
   that never waits cannot be slowed down end to end. The bridge answers
-  an ask it has no room for with `#error(Full)` and drops a one-way send
-  (counted as `refused`); streams take credit from their receiver. The
-  design doc's "backpressure end to end, never drops" goal was revised
-  to this.
+  an ask it has no room for with `#error(Full)` and drops a raw one-way
+  send (counted as `refused`); streams take credit from their receiver,
+  and `rt::bridge::Push` supplies barrier windows through a reserved
+  `link_barrier` ask. The design doc's "backpressure end to end, never
+  drops" goal was revised to this.
 * **Running programs across links** (2026-12-15, Magnus's choices). A
   binary from a pinned peer is trusted as a local file is: capabilities,
-  not where a binary came from, bound what a program can do. Any pinned
-  peer may run programs here, with only a console, fixed budgets (10 s
-  of CPU, 4 MiB, 256 KiB of kernel memory) and an end when the link
-  goes. Unlike the design doc's first draft, the peer's runner is not
+  not where a binary came from, bound what a program can do. A peer in
+  `peers` may run programs here (the default; `no-run` refuses), with
+  only a console, budgets from its `peers` entry (default 10 s of CPU,
+  4 MiB, 256 KiB of kernel memory) and an end when the link goes. Unlike the design doc's first draft, the peer's runner is not
   registered as `run@NAME`: root keeps the proxy and the shell asks root
   (`#runon`), which also lets the console shell's program get a console
   with GRANT to pass across.

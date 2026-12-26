@@ -132,9 +132,14 @@ a capability that comes home arrives as a proxy for a proxy).
   must consume each message in its handler, so it cannot push back on a
   sender that does not wait for answers. Across a link, unlike within one
   machine, the far side's mailbox cannot refuse the send. A stream of
-  one-way messages must take credit from its receiver: `demo=link` sends
-  5,000 in bursts of 500, each burst closed by an ask (a burst larger
-  than the old 64 KiB transmit buffer).
+  one-way messages can use `rt::bridge::Push`: it sends up to 512
+  messages or 96 KiB, then sends a barrier ask (reserved tag
+  `link_barrier`) through the same proxy. The peer's bridge answers the
+  barrier in frame order, after every earlier `Deliver` has been handed
+  to its target, without delivering the barrier itself; when the answer
+  returns, `Push` starts the next window. `demo=link` sends 5,000
+  messages through `Push`, all counted. Raw one-way sends that outrun
+  the 128 KiB data queue are still refused and counted.
 
 ## Link loss and reconnection
 
@@ -144,29 +149,35 @@ closes, a frame does not decode or fails its seal, or nothing arrives for
 killed (sends to it fail with `Dead`), every export is dropped, and later
 requests to the control capability are answered `#error(Dead)`.
 
-An outbound link (`link=connect` or `link connect`) that had been up is
-reconnected automatically by root after it is lost. Root keeps the link's
-row and address, shows it as `retrying` in `links` with the reason and
-seconds until the next attempt, and tries in the background with backoff
-of 1, 2, 4, 8, 16, then 30 s. Each attempt starts a fresh bridge and
-handshake, with fresh ephemeral X25519 keys, fresh export and import ids,
-and fresh proxies; the old session's proxies stay dead and the peer's
-programs under the old link stay ended. When the new session comes up its
-number is the old one plus one (`session N` in `links`), and root
-re-registers the peer's `fs` under `fs@NAME` (and its runner); `NAME:`
-names work again, while capabilities held from the old session do not.
-An inbound link (`ACCEPT`) has no address to dial, so it stays `lost`
-until the peer reconnects; when a new inbound link comes up with the
-name of an older lost or retrying row, root takes over that row's session
-number and removes the old row. A link that has never been up, an
-inbound link, and `demo=link`'s one-shot checks are not retried.
+An outbound link (`link=connect` or `link connect`) is retried by root
+from its first failed attempt, and reconnected after loss once it was
+up. Root keeps the link's row and address, shows it as `retrying` in
+`links` with the reason and seconds until the next attempt, and tries in
+the background with backoff of 1, 2, 4, 8, 16, then 30 s. The first
+command still answers with the initial failure (e.g. "could not
+connect"); root logs that it will retry and does so in the background.
+Each attempt starts a fresh bridge and handshake, with fresh ephemeral
+X25519 keys, fresh export and import ids, and fresh proxies; the old
+session's proxies stay dead and the peer's programs under the old link
+stay ended. When the new session comes up its number is the old one plus
+one (`session N` in `links`), and root re-registers the peer's `fs`
+under `fs@NAME` (and its runner); `NAME:` names work again, while
+capabilities held from the old session do not. `link close NAME` closes
+an up link (`Bye`) or forgets a retrying/lost one, stops retrying it,
+and leaves the row `lost` with "closed by this side". An inbound link
+(`ACCEPT`) has no address to dial, so it stays `lost` until the peer
+reconnects; when a new inbound link comes up with the name of an older
+lost or retrying row, root takes over that row's session number and
+removes the old row. Inbound links and `demo=link`'s one-shot checks are
+not retried.
 
 ## Keys
 
 * **Seeds.** `kernel/build_keys.rs` makes `target/link/NAME.seed` for
   alpha, beta, gamma, delta and the names in `STAGE_LINK_NAMES` (xtask
   sets it for `run --args name=X`), and `untrusted/mallory.seed` for the
-  tests, then writes the disk's `peers`: `NAME HEX` for every seed in
+  tests, then writes the disk's `peers`: `NAME HEX` plus the default
+  policy (`run cpu_ms=10000 pages=1024 kmem=262144`) for every seed in
   `target/link/`. xtask adds `linkkey=HEX` to the boot arguments of a
   named instance; the kernel puts it in the secrets page (bytes 32..64,
   the name at 64..80) and prints `linkkey=...` in its log.
@@ -199,8 +210,9 @@ Root keeps a table of up to 8 links (`user/root/src/link.rs`):
   link that never came up is ended the same way, with the bridge's
   reason (`WaitLost`'s payload).
 * `#links` answers with the table as text, `#linktamper(name)` sends the
-  bridge `Tamper` (a test hook); both, and `#linkto`, are for the console
-  and admin badges only.
+  bridge `Tamper` (a test hook), and `#linkclose(name)` handles
+  `link close NAME`; all of these, and `#linkto`, are for the console and
+  admin badges only.
 * `lecho` (an echo, call-back and counting service) starts with the
   first link. With `demo=link` (the kernel adds `LINK_CHECKS` to the
   boot word), the connecting end runs the checks

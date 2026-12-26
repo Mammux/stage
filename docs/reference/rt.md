@@ -375,10 +375,14 @@ the registry, the peer's. What a lookup returns is a proxy: use it like
 the real capability. Asks are answered, or break with `#broken` if the
 link is lost; sends to a proxy of a lost link fail with `Dead`.
 
-Two differences from a local capability: a one-way send the link's
+Two differences from a local capability: a raw one-way send the link's
 128 KiB data queue has no room for is dropped (an ask gets
 `#error(Full)`; control frames use a separate queue and are never
-blocked by data backpressure), so a stream should
-close every window of sends with an ask; and buffer capabilities are
-refused. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
+blocked by data backpressure), and buffer capabilities are refused.
+`rt::bridge::Push::new(proxy)` is a credit-aware one-way sender:
+`push.send(&msg, payload).await` sends pushes up to 512 messages or
+96 KiB, then asks a reserved-tag barrier through the same proxy that the
+peer bridge answers in frame order after handing earlier frames on;
+`push.flush().await` sends the final barrier. A failed flush means the
+link died. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
 themselves, used only by the bridge.

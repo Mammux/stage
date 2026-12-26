@@ -10,6 +10,12 @@ pub use crate::{Code, DecodeError, Incoming, Outbound};
 /// it can never pass for a reply badge).
 pub const CONTROL: u64 = 1 << 63 | 1 << 48;
 
+/// Reserved tag for a flow-control barrier: an ask with this tag through a
+/// proxy is answered `#ok` by the peer's bridge in frame order, after all
+/// earlier `Deliver` frames have been handed to their targets, without
+/// reaching the target itself. Used by `rt::bridge::Push`.
+pub const BARRIER: u64 = crate::__abi::tag!("link_barrier");
+
 /// `Start`'s `mode`: open the TCP connection to the peer at `addr`.
 pub const CONNECT: u64 = 2;
 /// `Start`'s `mode`: the creator accepted the connection; `stack` is its

@@ -87,7 +87,8 @@ STAGE_NET_PORT=7555 cargo xtask run --args "demo=shell name=gamma"  # terminal 3
 
 ```
 stage> link connect 5559        (or IP:PORT; prints "link: up with alpha: its files are alpha:NAME")
-stage> links                    (this instance, and each link: up, linking or lost, and why)
+stage> links                    (this instance, and each link: up, linking, retrying or lost, and why)
+stage> link close alpha         (close the link and stop retrying it)
 stage> ls alpha:
 stage> cat alpha:readme
 stage> cp alpha:readme mine
@@ -111,11 +112,13 @@ systems are read-only from here, so `write alpha:x` and `rm alpha:x`
 answer "not permitted". When a link goes (end the other QEMU with
 Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail. An
 outbound link (`link connect`, or `link=connect:PORT` at boot) then
-reconnects by itself with backoff; `links` shows it `retrying` and, when
-the peer is back, up as a new session (`session 2`, ...), after which
-`alpha:` names work again. Capabilities kept from the old session stay
-dead, and programs run for the peer end with the old link. An instance
-started with `link=listen` waits for the peer to reconnect. A program an
+retries by itself from the first failure and reconnects after loss with
+backoff; `links` shows it `retrying` and, when the peer is back, up as a
+new session (`session 2`, ...), after which `alpha:` names work again.
+`link close alpha` stops the retries and closes the link. Capabilities
+kept from the old session stay dead, and programs run for the peer end
+with the old link. An instance started with `link=listen` waits for the
+peer to reconnect. A program an
 instance runs for another one (`alpha:run`) has only a console and a
 budget, and ends with the link ([shell.md](shell.md)). Named instances
 boot from the build's disk image without keeping writes, so several can

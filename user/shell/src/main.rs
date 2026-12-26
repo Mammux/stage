@@ -16,7 +16,7 @@
 //! `ls [HOST:]`, `run <program> [&]`, `write <file> <text>`, `cat <file>`,
 //! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump|filter`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`,
-//! `links`, `link connect [IP:]PORT`, `exit`. `links` and `link` ask the
+//! `links`, `link connect [IP:]PORT`, `link close NAME`, `exit`. `links` and `link` ask the
 //! root actor, which keeps the links to other instances.
 //! `push` asks every web server worker to send `text` as an event to its
 //! `/events` subscribers.
@@ -688,6 +688,17 @@ async fn link_tamper(name: [u8; 128], len: usize) {
     }
 }
 
+/// `link close NAME`: close the link to NAME and stop retrying it.
+async fn link_close(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linkclose")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            say!("link: {}", d.payload_str(&mut [0; 128], "no answer"))
+        }
+        Err(_) => say!("link: no answer"),
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -960,7 +971,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
-            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
+            say!("links: links, link connect [IP:]PORT, link close NAME; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" if !s.disk => say!("{}: no disk", word),
@@ -1049,6 +1060,13 @@ fn run(cmd: &str) {
             let n = name.len().min(16);
             buf[..n].copy_from_slice(&name[..n]);
             return start(link_tamper(buf, n), After::Prompt);
+        }
+        "link" if rest.trim().starts_with("close ") => {
+            let name = rest.trim()["close ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_close(buf, n), After::Prompt);
         }
         "link" => {
             let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");

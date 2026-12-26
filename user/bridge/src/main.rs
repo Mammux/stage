@@ -57,7 +57,7 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
+use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, BARRIER, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use sshcrypto::cipher::{ChachaPoly, TAG_LEN};
@@ -668,6 +668,16 @@ fn message(m: &Msg, caps: [CapSlot; 2]) -> Message {
 /// A `Deliver` frame: send the message to the export it names.
 fn deliver(target: u32, question: u32, m: &Msg) -> Result<Done, LinkError> {
     let s = b();
+    if m.tag == BARRIER {
+        // A flow-control barrier: answer it here, in frame order, after
+        // every earlier Deliver has been handed to its target.
+        if question != 0 {
+            let ok = Msg { tag: tag!("ok"), data: [0; 5], caps: [CapDesc::None; 2], payload: &[] };
+            queue_ctl(&Frame::Answer { question, msg: ok });
+        }
+        s.credit_owed += 1;
+        return Ok(Done::Next);
+    }
     if question != 0 && !s.answers.iter().any(|(x, _)| *x == 0) {
         return Ok(Done::Stall(Wait::Room));
     }

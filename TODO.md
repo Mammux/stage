@@ -114,15 +114,15 @@ when a change leaves something out or an idea for later comes up.
 
 ## Links between instances
 
-* One-way sends have no backpressure across a link: the bridge's
+* Raw one-way sends have no backpressure across a link: the bridge's
   separate data queue holds 128 KiB of `Deliver` frames and controls are
-  not blocked by data backpressure, but a one-way send beyond that is
-  still dropped and counted. Streams must take credit from their
-  receiver.
-* Reconnection covers outbound links after a successful session; an
-  initial failure is not retried, an inbound link waits for the peer to
-  reconnect, and there is no manual disconnect short of stopping the
-  instance.
+  not blocked by data backpressure, but a raw one-way send beyond that is
+  still dropped and counted. Credit-aware streams use `rt::bridge::Push`,
+  whose barrier asks wait in frame order; raw sends must not outrun that
+  window.
+* Inbound links have no address to dial, so an inbound link waits for
+  the peer to reconnect; outbound links retry from the first attempt
+  until `link close NAME`.
 * A capability that comes home arrives as a proxy for a proxy, not as
   itself (`Yours`).
 * No three-party handoff: a capability from B that A passes to C still

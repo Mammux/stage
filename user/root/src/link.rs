@@ -17,11 +17,12 @@
 //! `Hello`: the shell's `NAME:` names (`ls beta:`, `cat beta:FILE`,
 //! `cp beta:A B`) use it. A link to a name already linked, or to our own
 //! name, is closed. When a link is lost, root unregisters `fs@NAME` and
-//! ends the bridge's domain. An outbound link that was up reconnects
-//! after loss as a new session (a new bridge and handshake, with backoff
-//! 1, 2, 4, 8, 16, then 30 s); an inbound link takes over the old lost
-//! row's session when its peer comes back. `#links` lists the table for
-//! the shell, with the session number of each up link.
+//! ends the bridge's domain. An outbound link retries from its first
+//! failed attempt and reconnects after loss as a new session (a new
+//! bridge and handshake, with backoff 1, 2, 4, 8, 16, then 30 s), until
+//! stopped with `link close NAME`; an inbound link takes over the old
+//! lost row's session when its peer comes back. `#links` lists the table
+//! for the shell, with the session number of each up link.
 //!
 //! With `demo=link` (the kernel adds `LINK_CHECKS` to the boot word) the
 //! connecting end instead checks, through the bridge and the peer's (see
@@ -33,9 +34,9 @@
 //! 3. the peer's disk listed through `rt::fs::Fs`, unchanged;
 //! 4. a capability to our own `lecho` sent to the peer, which asks it and
 //!    answers with what it said (questions both ways);
-//! 5. 5,000 one-way messages in bursts of 500, each burst closed by an
-//!    ask (a stream takes credit from its receiver; the bridge queues
-//!    data frames separately from controls): the peer counts them all;
+//! 5. 5,000 one-way messages through `rt::bridge::Push`, whose barrier
+//!    windows keep the link's data queue from overflowing: the peer counts
+//!    them all;
 //! 6. a name the peer does not publish is not found;
 //! 7. once we drop our proxies, the peer's bridge holds no exports;
 //! 8. after "link: freeze the peer now" (xtask stops the peer's QEMU),
@@ -47,7 +48,7 @@
 
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
 use rt::bridge::Bridge;
-use rt::exec::{call, call_buf, send_when_ready, CallError, Executor};
+use rt::exec::{call, call_buf, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
 use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
@@ -63,12 +64,8 @@ const CHECKS: u64 = 4;
 const PORT: u16 = 4433;
 /// The host, as the guest sees it on QEMU's user network.
 const HOST: u32 = 0x0a00_0202;
-/// One-way messages in the flow-control check, and how many are sent in
-/// one burst before an ask. The burst is larger than the old 64 KiB
-/// transmit buffer, so it needs the separate data queue and credits to
-/// arrive without a drop.
+/// One-way messages in the flow-control check.
 const TALLY: u64 = 5000;
-const WINDOW: u64 = 500;
 /// Links at once.
 const MAX_LINKS: usize = 8;
 /// Badge of root's listener capability (the stack's `#accepted`).
@@ -117,7 +114,8 @@ struct Link {
     /// The guest domain the peer's programs run under (`run.rs`), made
     /// at its first `#run`.
     guest: CapSlot,
-    /// Outbound links reconnect after a successful session is lost.
+    /// Outbound links retry from the first attempt and reconnect after a
+    /// session is lost (until closed manually).
     auto: bool,
     /// Failed reconnect attempts since the last up link, and the
     /// generation of the timer that will try next.
@@ -259,7 +257,8 @@ impl Link {
 }
 
 /// Answers for the links' tasks, the stack's `#accepted`, a link's
-/// `WaitLost` answer, and the shell's `#links` and `#linkto`.
+/// `WaitLost` answer, and the shell's `#links`, `#linkto`, `#linkclose`
+/// and `#linktamper`.
 pub fn deliver(d: &'static Delivery) -> bool {
     if lx().deliver(d) || cx().deliver(d) {
         return true;
@@ -291,7 +290,7 @@ pub fn deliver(d: &'static Delivery) -> bool {
         run_on(d);
         return true;
     }
-    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
+    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") || d.tag == tag!("linkclose") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
         };
@@ -303,6 +302,11 @@ pub fn deliver(d: &'static Delivery) -> bool {
             let started = match d.tag {
                 t if t == tag!("links") => cx().spawn(list(k)).is_ok(),
                 t if t == tag!("linkto") => cx().spawn(connect(d.data[0] as u32, d.data[1] as u16, k)).is_ok(),
+                t if t == tag!("linkclose") => {
+                    // SAFETY: the payload belongs to this delivery.
+                    close_link(unsafe { d.payload() }, k);
+                    true
+                }
                 _ => {
                     // SAFETY: the payload belongs to this delivery.
                     tamper(unsafe { d.payload() }, k);
@@ -483,13 +487,15 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     };
     let Some((name, n)) = up else {
         let len = w.len;
-        let (ip, port, inbound, retry) = {
+        let (ip, port, inbound, retry, session) = {
             let l = &mut links().table[i];
             l.set_why(&why[..len]);
-            (l.ip, l.port, l.inbound, l.auto && !l.inbound && l.session > 0)
+            (l.ip, l.port, l.inbound, l.auto && !l.inbound, l.session)
         };
-        if retry {
+        if retry && session > 0 {
             println!("link: reconnecting to {}:{} failed ({}); will try again", Ip(ip), port, text(&why[..len]));
+        } else if retry {
+            println!("link: could not link to {}:{} ({}); will retry", Ip(ip), port, text(&why[..len]));
         } else {
             println!("link: no link {} {}:{}: {}", if inbound { "from" } else { "to" }, Ip(ip), port, text(&why[..len]));
         }
@@ -562,7 +568,7 @@ fn lost(i: usize, why: &[u8]) {
     let l = &mut links().table[i];
     l.lost_badge = 0;
     l.set_why(why);
-    let retry = l.auto && !l.inbound && l.session > 0;
+    let retry = l.auto && !l.inbound;
     println!("link: lost {} ({})", l.name(), text(why));
     if let Some(names) = b().names() {
         let mut label = [0u8; 19];
@@ -607,7 +613,12 @@ fn schedule_retry(i: usize) {
         l.state = State::Lost;
         println!("link: no timer to reconnect to {}", l.name());
     } else {
-        println!("link: retrying {} in {} s", links().table[i].name(), delay / 1000);
+        let l = links().table[i];
+        if l.name_len > 0 {
+            println!("link: retrying {} in {} s", l.name(), delay / 1000);
+        } else {
+            println!("link: retrying {}:{} in {} s", Ip(l.ip), l.port, delay / 1000);
+        }
     }
 }
 
@@ -816,6 +827,44 @@ pub async fn guest(i: usize) -> Option<CapSlot> {
     }
     links().table[i].guest = dom;
     Some(dom)
+}
+
+/// `#linkclose` with a name: close the link to that instance and stop
+/// retrying it. An up link sends `Bye` and becomes lost ("closed by this
+/// side"); a retrying or lost link is forgotten. A link still handshaking
+/// is left alone.
+fn close_link(name: &[u8], cont: CapSlot) {
+    let Some(i) = links().table.iter().position(|l| l.state != State::Free && l.name_len == name.len() && &l.name[..l.name_len] == name) else {
+        return answer(cont, false, b"no link to that instance");
+    };
+    match links().table[i].state {
+        State::Connecting => return answer(cont, false, b"still linking; try again"),
+        State::Up => {
+            links().table[i].auto = false;
+            let ctl = links().table[i].ctl;
+            if rt::send(ctl, NO_CAP, &Request::Close.encode().message).is_err() {
+                end(i);
+                links().table[i].set_why(b"closed by this side");
+                return answer(cont, true, b"closed it");
+            }
+            answer(cont, true, b"closing it")
+        }
+        State::Retrying => {
+            let l = &mut links().table[i];
+            l.auto = false;
+            l.retry_gen = l.retry_gen.wrapping_add(1);
+            l.retry_at = 0;
+            end(i);
+            l.set_why(b"closed by this side");
+            answer(cont, true, b"closed it")
+        }
+        _ => {
+            let l = &mut links().table[i];
+            l.auto = false;
+            l.set_why(b"closed by this side");
+            answer(cont, true, b"closed it")
+        }
+    }
 }
 
 /// `#linktamper` with a name (a test hook): the link to that instance
@@ -1068,18 +1117,18 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let d = call(lecho, &m).await.map_err(|_| "call_back failed")?;
     println!("link: the peer asked our lecho through a capability we sent it, and answered {}", if d.tag == tag!("echo") { d.data[0] } else { 0 });
 
-    // 4b. One-way messages, many times the link's credit, with an ask
-    // after every `WINDOW` as the receiver's credit: none is lost.
+    // 4b. One-way messages, many times the link's credit, through the
+    // credit-aware push helper: its barrier windows keep the data queue
+    // from overflowing, so none is lost.
     let t0 = rt::time();
-    let mut tallied = 0;
+    let mut push = rt::bridge::Push::new(lecho);
     for i in 0..TALLY {
-        send_when_ready(lecho, NO_CAP, &Message::with(tag!("tally"), [i]), &[0; 64]).await.map_err(|_| "a tally send failed")?;
-        if (i + 1) % WINDOW == 0 {
-            tallied = call(lecho, &Message::new(tag!("count"))).await.map_err(|_| "count failed")?.data[0];
-        }
+        push.send(&Message::with(tag!("tally"), [i]), &[0; 64]).await.map_err(|_| "a tally send failed")?;
     }
+    push.flush().await.map_err(|_| "a tally barrier failed")?;
+    let tallied = call(lecho, &Message::new(tag!("count"))).await.map_err(|_| "count failed")?.data[0];
     let ms_taken = (rt::time() - t0) * 1000 / b().timebase.max(1);
-    println!("link: {} one-way messages in windows of {}, the peer counted {} ({} ms)", TALLY, WINDOW, tallied, ms_taken);
+    println!("link: {} one-way messages through Push, the peer counted {} ({} ms)", TALLY, tallied, ms_taken);
 
     // 5. What the peer does not publish.
     let hidden = rt::nameserver::lookup(registry, tag!("blk"), false).await;
