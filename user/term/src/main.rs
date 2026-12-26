@@ -19,13 +19,16 @@
 //! as a serial console would), backspace and tab. Basic ANSI CSI escape
 //! sequences are understood: cursor movement and position (`A` `B` `C`
 //! `D` `E` `F` `G` `H` `f`), erase display and line (`J` `K`), save and
-//! restore (`s` `u`); SGR (`m`) is ignored (one foreground colour). The
-//! grid scrolls at the bottom, and lines scrolled off the top are kept in
-//! a 200-line history: PageUp/PageDown move the view by a page, Up/Down
-//! by a line, and Ctrl+Home/End to the top or bottom; typing returns to
-//! the live grid. Keys are turned into characters in the compositor's
-//! layout, dead keys included (`rt::keymap::Keys`), and sent to the shell
-//! as UTF-8 in `#bytes`.
+//! restore (`s` `u`), SGR (`m`: 16 colours, 256-colour and 24-bit
+//! foreground/background, bold, dim, underline and reverse), and the
+//! private modes for cursor visibility (`?25h`/`?25l`) and the alternate
+//! screen (`?1049h`/`?1049l`, also `?47`/`?1047`). The grid scrolls at
+//! the bottom, and lines scrolled off the top are kept in a 200-line
+//! history: PageUp/PageDown move the view by a page, Up/Down by a line,
+//! and Ctrl+Home/End to the top or bottom; typing returns to the live
+//! grid. Keys are turned into characters in the compositor's layout,
+//! dead keys included (`rt::keymap::Keys`), and sent to the shell as
+//! UTF-8 in `#bytes`.
 //! The close box types `exit` into the shell; when the shell reports
 //! `#done`, the terminal shows `[shell exited]` and stops sending, and the
 //! close box then closes the window and ends the program.
@@ -73,6 +76,56 @@ const PAD: i32 = 4;
 const BACKGROUND: u32 = rgb(16, 18, 22);
 const FOREGROUND: u32 = rgb(220, 220, 220);
 
+/// A cell's colour when it uses the terminal's default (0, so that empty
+/// cells are all zero and live in the binary's zeroed data).
+const DEFAULT_COLOR: u32 = 0;
+/// SGR style flags on a cell and on the pen (the current attributes).
+const BOLD: u8 = 1;
+const DIM: u8 = 2;
+const UNDERLINE: u8 = 4;
+const REVERSE: u8 = 8;
+
+/// A colour as stored in a cell: 0 is the default, otherwise RGB + 1.
+const fn colour(c: u32) -> u32 {
+    c + 1
+}
+
+/// The 16 ANSI colours (xterm's defaults), stored.
+const ANSI: [u32; 16] = [
+    colour(rgb(0, 0, 0)), colour(rgb(205, 0, 0)), colour(rgb(0, 205, 0)), colour(rgb(205, 205, 0)),
+    colour(rgb(0, 0, 238)), colour(rgb(205, 0, 205)), colour(rgb(0, 205, 205)), colour(rgb(229, 229, 229)),
+    colour(rgb(127, 127, 127)), colour(rgb(255, 0, 0)), colour(rgb(0, 255, 0)), colour(rgb(255, 255, 0)),
+    colour(rgb(92, 92, 255)), colour(rgb(255, 0, 255)), colour(rgb(0, 255, 255)), colour(rgb(255, 255, 255)),
+];
+
+/// A character with its attributes; colours are stored as [`colour`]
+/// encodes them (0 for the default). `'\0'` is an empty cell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cell {
+    ch: char,
+    fg: u32,
+    bg: u32,
+    flags: u8,
+}
+
+impl Cell {
+    const EMPTY: Cell = Cell { ch: '\0', fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, flags: 0 };
+}
+
+fn is_space(ch: char) -> bool {
+    ch == ' ' || ch == '\0'
+}
+
+/// The current SGR attributes, copied into each cell written.
+#[derive(Clone, Copy)]
+struct Pen {
+    fg: u32,
+    bg: u32,
+    flags: u8,
+}
+
+const DEFAULT_PEN: Pen = Pen { fg: DEFAULT_COLOR, bg: DEFAULT_COLOR, flags: 0 };
+
 /// Where the cursor is drawn and what the escape-sequence parser is in.
 #[derive(Clone, Copy, PartialEq)]
 enum Escape {
@@ -89,10 +142,6 @@ struct Term {
     /// A list window, where the display is on another instance.
     list: Option<ListWindow>,
     window: Option<Window>,
-    /// A character a cell.
-    grid: [[char; COLS]; ROWS],
-    /// Lines that scrolled off the top of the grid, as a ring buffer.
-    history: [[char; COLS]; HISTORY],
     hist_len: usize,
     hist_next: usize,
     /// How many lines the view is scrolled back from the live grid.
@@ -110,6 +159,12 @@ struct Term {
     csi_has: bool,
     csi_prefix: u8,
     saved: Option<(usize, usize)>,
+    /// The alternate screen is showing, and where the cursor was when it
+    /// was entered.
+    alt: bool,
+    alt_saved: Option<(usize, usize)>,
+    pen: Pen,
+    cursor_visible: bool,
     /// Key presses to characters, in the compositor's layout.
     keys: Keys,
     /// A UTF-8 sequence begun in one write and not yet ended.
@@ -136,8 +191,6 @@ static mut T: Term = Term {
     surface: None,
     list: None,
     window: None,
-    grid: [[' '; COLS]; ROWS],
-    history: [[' '; COLS]; HISTORY],
     hist_len: 0,
     hist_next: 0,
     scroll: 0,
@@ -152,6 +205,10 @@ static mut T: Term = Term {
     csi_has: false,
     csi_prefix: 0,
     saved: None,
+    alt: false,
+    alt_saved: None,
+    pen: DEFAULT_PEN,
+    cursor_visible: true,
     keys: Keys::new(),
     partial: [0; 4],
     partial_len: 0,
@@ -165,6 +222,13 @@ static mut T: Term = Term {
     presents: 0,
     closing: false,
 };
+/// The grid of cells, the alternate screen while it is out of use, and
+/// the history ring. They are separate zero-initialised statics so that
+/// the terminal's ELF file does not carry them (root loads it from disk).
+static mut GRID: [[Cell; COLS]; ROWS] = [[Cell::EMPTY; COLS]; ROWS];
+static mut OTHER: [[Cell; COLS]; ROWS] = [[Cell::EMPTY; COLS]; ROWS];
+static mut HISTORY_RING: [[Cell; COLS]; HISTORY] = [[Cell::EMPTY; COLS]; HISTORY];
+
 /// What a list window's pens record (two layers' rows: a full redraw of
 /// 24 rows of 80 cells is under 3 KiB).
 static QUEUE: Queue = Queue::new();
@@ -172,6 +236,18 @@ static mut EXEC: Executor<4, 256> = Executor::new();
 
 fn t() -> &'static mut Term {
     unsafe { &mut *core::ptr::addr_of_mut!(T) }
+}
+
+fn grid() -> &'static mut [[Cell; COLS]; ROWS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(GRID) }
+}
+
+fn other() -> &'static mut [[Cell; COLS]; ROWS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(OTHER) }
+}
+
+fn history() -> &'static mut [[Cell; COLS]; HISTORY] {
+    unsafe { &mut *core::ptr::addr_of_mut!(HISTORY_RING) }
 }
 
 fn exec() -> &'static mut Executor<4, 256> {
@@ -197,8 +273,8 @@ impl Term {
         self.stale[1] |= 1 << r;
     }
 
-    fn history_push(&mut self, line: [char; COLS]) {
-        self.history[self.hist_next] = line;
+    fn history_push(&mut self, line: [Cell; COLS]) {
+        history()[self.hist_next] = line;
         self.hist_next = (self.hist_next + 1) % HISTORY;
         if self.hist_len < HISTORY {
             self.hist_len += 1;
@@ -210,25 +286,28 @@ impl Term {
 
     /// The line in the scrolled-back history at index `i` (0 = oldest
     /// line still kept).
-    fn history_line(&self, i: usize) -> &[char; COLS] {
+    fn history_line(&self, i: usize) -> &'static [Cell; COLS] {
         let oldest = (self.hist_next + HISTORY - self.hist_len) % HISTORY;
-        &self.history[(oldest + i) % HISTORY]
+        &history()[(oldest + i) % HISTORY]
     }
 
     /// The text of visible row `r` in the current view: the live grid at
     /// `scroll` 0, or lines reached through the history above it.
-    fn view_line(&self, r: usize, out: &mut [char; COLS]) {
+    fn view_line(&self, r: usize, out: &mut [Cell; COLS]) {
         let base = self.hist_len.saturating_sub(self.scroll);
         let idx = base + r;
         if idx < self.hist_len {
             *out = *self.history_line(idx);
         } else {
             let grid_row = idx - self.hist_len;
-            *out = if grid_row < self.rows { self.grid[grid_row] } else { [' '; COLS] };
+            *out = if grid_row < self.rows { grid()[grid_row] } else { [Cell::EMPTY; COLS] };
         }
     }
 
     fn scroll_by(&mut self, lines: usize, up: bool) {
+        if self.alt {
+            return;
+        }
         let next = if up { (self.scroll + lines).min(self.hist_len) } else { self.scroll.saturating_sub(lines) };
         if next != self.scroll {
             self.scroll = next;
@@ -245,10 +324,13 @@ impl Term {
             self.touch(self.row);
             return;
         }
-        let top = self.grid[0];
-        self.history_push(top);
-        self.grid.copy_within(1..self.rows, 0);
-        self.grid[self.rows - 1] = [' '; COLS];
+        let top = grid()[0];
+        if !self.alt {
+            self.history_push(top);
+        }
+        let g = grid();
+        g.copy_within(1..self.rows, 0);
+        g[self.rows - 1].fill(Cell::EMPTY);
         self.stale = [ALL, ALL];
     }
 
@@ -256,7 +338,7 @@ impl Term {
         if self.col >= self.cols {
             self.newline();
         }
-        self.grid[self.row][self.col] = ch;
+        grid()[self.row][self.col] = Cell { ch, fg: self.pen.fg, bg: self.pen.bg, flags: self.pen.flags };
         self.col += 1;
         self.touch(self.row);
     }
@@ -333,16 +415,140 @@ impl Term {
     fn blank(&mut self, row: usize, from: usize, to: usize) {
         let from = from.min(COLS);
         let to = to.min(COLS).max(from);
+        let cell = Cell { ch: ' ', fg: DEFAULT_COLOR, bg: self.pen.bg, flags: 0 };
         for c in from..to {
-            self.grid[row][c] = ' ';
+            grid()[row][c] = cell;
         }
         self.touch(row);
+    }
+
+    /// Switch to the alternate screen, saving the cursor and clearing it.
+    fn enter_alt(&mut self) {
+        if self.alt {
+            return;
+        }
+        let (g, o) = (grid(), other());
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                let tmp = g[r][c];
+                g[r][c] = o[r][c];
+                o[r][c] = tmp;
+            }
+            g[r].fill(Cell::EMPTY);
+        }
+        self.alt = true;
+        self.alt_saved = Some((self.row, self.col));
+        (self.row, self.col, self.scroll) = (0, 0, 0);
+        self.stale = [ALL, ALL];
+    }
+
+    /// Return to the main screen, restoring its cursor position.
+    fn leave_alt(&mut self) {
+        if !self.alt {
+            return;
+        }
+        let (g, o) = (grid(), other());
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                let tmp = g[r][c];
+                g[r][c] = o[r][c];
+                o[r][c] = tmp;
+            }
+        }
+        self.alt = false;
+        if let Some((row, col)) = self.alt_saved.take() {
+            self.row = row.min(self.rows.saturating_sub(1));
+            self.col = col.min(self.cols.saturating_sub(1));
+        }
+        self.scroll = 0;
+        self.stale = [ALL, ALL];
+    }
+
+    /// SGR (`m`): colours and styles for cells written next.
+    fn sgr(&mut self) {
+        if self.csi_n == 0 {
+            self.pen = DEFAULT_PEN;
+            return;
+        }
+        let n = self.csi_n;
+        let mut i = 0;
+        while i < n {
+            let p = self.csi[i];
+            i += 1;
+            match p {
+                0 => self.pen = DEFAULT_PEN,
+                1 => self.pen.flags |= BOLD,
+                2 => self.pen.flags |= DIM,
+                4 => self.pen.flags |= UNDERLINE,
+                7 => self.pen.flags |= REVERSE,
+                22 => self.pen.flags &= !(BOLD | DIM),
+                24 => self.pen.flags &= !UNDERLINE,
+                27 => self.pen.flags &= !REVERSE,
+                30..=37 => self.pen.fg = ANSI[(p - 30) as usize],
+                39 => self.pen.fg = DEFAULT_COLOR,
+                40..=47 => self.pen.bg = ANSI[(p - 40) as usize],
+                49 => self.pen.bg = DEFAULT_COLOR,
+                90..=97 => self.pen.fg = ANSI[(p - 90 + 8) as usize],
+                100..=107 => self.pen.bg = ANSI[(p - 100 + 8) as usize],
+                38 | 48 => {
+                    let fg = p == 38;
+                    let mode = self.csi.get(i).copied().unwrap_or(0);
+                    let colour = match mode {
+                        5 if i + 1 < n => {
+                            let c = colour256(self.csi[i + 1]);
+                            i += 2;
+                            Some(c)
+                        }
+                        2 if i + 3 < n => {
+                            let c = colour(rgb(self.csi[i + 1].min(255) as u8, self.csi[i + 2].min(255) as u8, self.csi[i + 3].min(255) as u8));
+                            i += 4;
+                            Some(c)
+                        }
+                        _ => None,
+                    };
+                    if let Some(c) = colour {
+                        if fg {
+                            self.pen.fg = c;
+                        } else {
+                            self.pen.bg = c;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Private modes (`?` prefix): cursor visibility and alternate screen.
+    fn private_mode(&mut self, set: bool) {
+        for k in 0..self.csi_n {
+            match self.csi[k] {
+                25 => {
+                    if self.cursor_visible != set {
+                        self.cursor_visible = set;
+                        self.touch(self.row);
+                    }
+                }
+                47 | 1047 | 1049 => {
+                    if set {
+                        self.enter_alt();
+                    } else {
+                        self.leave_alt();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Run a finished CSI sequence (`final_byte` is its last byte).
     fn csi_command(&mut self, final_byte: u8) {
         if self.csi_prefix == b'?' {
-            // Private modes such as cursor visibility: nothing to do.
+            match final_byte {
+                b'h' => self.private_mode(true),
+                b'l' => self.private_mode(false),
+                _ => {}
+            }
             return;
         }
         match final_byte {
@@ -398,7 +604,7 @@ impl Term {
                         for r in 0..self.rows {
                             self.blank(r, 0, self.cols);
                         }
-                        if mode == 3 {
+                        if mode == 3 && !self.alt {
                             self.hist_len = 0;
                             self.hist_next = 0;
                             self.scroll = 0;
@@ -421,7 +627,8 @@ impl Term {
                     self.goto(row, col);
                 }
             }
-            // SGR (`m`) and unknown final bytes are ignored.
+            b'm' => self.sgr(),
+            // Unknown final bytes are ignored.
             _ => {}
         }
     }
@@ -478,6 +685,53 @@ impl Term {
     }
 }
 
+/// A colour from the xterm 256-colour palette.
+fn colour256(n: u16) -> u32 {
+    match n {
+        0..=15 => ANSI[n as usize],
+        16..=231 => {
+            let k = n - 16;
+            let c = |v: u16| match v {
+                0 => 0,
+                1 => 95,
+                2 => 135,
+                3 => 175,
+                4 => 215,
+                _ => 255,
+            };
+            colour(rgb(c(k / 36) as u8, c(k / 6 % 6) as u8, c(k % 6) as u8))
+        }
+        232..=255 => {
+            let v = (8 + 10 * (n - 232)) as u8;
+            colour(rgb(v, v, v))
+        }
+        _ => COLOR_DEFAULT,
+    }
+}
+
+/// The stored default as a value for a cell/pen.
+const COLOR_DEFAULT: u32 = DEFAULT_COLOR;
+
+/// A cell's colours (unpacked) and underline, after bold, dim and reverse.
+fn look(cell: &Cell) -> (u32, u32, bool) {
+    let mut fg = if cell.fg == DEFAULT_COLOR { FOREGROUND } else { cell.fg - 1 };
+    let mut bg = if cell.bg == DEFAULT_COLOR { BACKGROUND } else { cell.bg - 1 };
+    let tint = |c: u32, up: bool| -> u32 {
+        let f = |v: u32| if up { (v + v / 2).min(255) } else { v * 2 / 3 };
+        rgb(f(c >> 16 & 0xff) as u8, f(c >> 8 & 0xff) as u8, f(c & 0xff) as u8)
+    };
+    if cell.flags & BOLD != 0 {
+        fg = tint(fg, true);
+    }
+    if cell.flags & DIM != 0 {
+        fg = tint(fg, false);
+    }
+    if cell.flags & REVERSE != 0 {
+        core::mem::swap(&mut fg, &mut bg);
+    }
+    (fg, bg, cell.flags & UNDERLINE != 0)
+}
+
 /// Redraw frame `k`'s stale rows (a surface frame, or a list window's
 /// layer); the damage.
 fn draw(k: u32) -> Rect {
@@ -501,15 +755,44 @@ fn draw_on<D: Draw>(c: &mut D, k: u32) -> Rect {
         if stale != ALL {
             d = d.union(&c.fill(row_rect(r), BACKGROUND));
         }
-        let mut row = [' '; COLS];
+        let mut row = [Cell::EMPTY; COLS];
         t.view_line(r, &mut row);
-        let len = row[..t.cols].iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
-        if len > 0 {
+        let row = &row[..t.cols];
+        // Draw each run of cells with the same resolved style as one
+        // text command (and a background fill and underline if needed).
+        let mut col = 0;
+        while col < t.cols {
+            let (fg, bg, ul) = look(&row[col]);
+            let start = col;
+            while col < t.cols {
+                let (f, b, u) = look(&row[col]);
+                if f != fg || b != bg || u != ul {
+                    break;
+                }
+                col += 1;
+            }
+            let cells = &row[start..col];
+            let len = if bg != BACKGROUND || ul {
+                cells.len()
+            } else {
+                cells.iter().rposition(|cell| !is_space(cell.ch) || cell.bg != DEFAULT_COLOR).map_or(0, |i| i + 1)
+            };
+            if len == 0 {
+                continue;
+            }
+            let x = PAD + start as i32 * CHAR_W;
+            let w = len as i32 * CHAR_W;
+            if bg != BACKGROUND {
+                d = d.union(&c.fill(Rect::new(x, y, w, CHAR_H), bg));
+            }
             let mut line = [0u8; COLS * 4];
-            let n = encode(&row[..len], &mut line);
-            c.text(PAD, y, &line[..n], FOREGROUND, None);
+            let n = encode_cells(&cells[..len], &mut line);
+            d = d.union(&c.text(x, y, &line[..n], fg, None));
+            if ul {
+                d = d.union(&c.fill(Rect::new(x, y + CHAR_H - 1, w, 1), fg));
+            }
         }
-        if r == t.row && !t.exited && t.scroll == 0 {
+        if r == t.row && !t.exited && t.scroll == 0 && t.cursor_visible {
             // The cursor: a block, outlined when the window has no focus.
             let cell = Rect::new(PAD + t.col.min(t.cols - 1) as i32 * CHAR_W, y, CHAR_W, CHAR_H);
             if t.focused {
@@ -755,10 +1038,11 @@ fn event(e: Event) {
     }
 }
 
-/// `chars` in UTF-8 in `out`; the length.
-fn encode(chars: &[char], out: &mut [u8]) -> usize {
+/// The characters of `cells` in UTF-8 in `out`; the length.
+fn encode_cells(cells: &[Cell], out: &mut [u8]) -> usize {
     let mut n = 0;
-    for ch in chars {
+    for cell in cells {
+        let ch = if cell.ch == '\0' { ' ' } else { cell.ch };
         n += ch.encode_utf8(&mut out[n..]).len();
     }
     n
@@ -772,12 +1056,12 @@ fn screen(d: &Delivery) {
     let out = unsafe { &mut *core::ptr::addr_of_mut!(OUT) };
     let mut n = 0;
     for r in 0..t.rows {
-        let mut row = [' '; COLS];
+        let mut row = [Cell::EMPTY; COLS];
         t.view_line(r, &mut row);
         let row = &row[..t.cols];
-        let len = row.iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
+        let len = row.iter().rposition(|cell| !is_space(cell.ch)).map_or(0, |i| i + 1);
         let mut line = [0u8; COLS * 4 + 1];
-        let m = encode(&row[..len], &mut line);
+        let m = encode_cells(&row[..len], &mut line);
         line[m] = b'\n';
         if n + m + 1 > out.len() {
             break;

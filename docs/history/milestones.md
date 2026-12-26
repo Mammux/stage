@@ -87,6 +87,8 @@ build log next to this file if the work had steps worth recording).
 | Storage | `#dir` through a caretaker returns another forward badge of the same caretaker, so revoking the caretaker revokes the directory capability with it; `demo=revoke` checks it | | |
 | Kernel | Per-hart kernel stack guard pages: `KSTACKS` is placed in its own 2 MiB-aligned `.bss.stacks` section, the boot table splits the kernel image at 2 MiB (4 KiB pages around the stacks), and the guard page below each hart's stack is unmapped | | |
 | Link | Link control polish: outbound connections retry from the first failed attempt, `link close NAME` stops retries and closes an up link by `Bye`; `rt::bridge::Push` sends reliable one-way streams using a reserved `link_barrier` ask answered in frame order by the peer bridge; `demo=link` uses it for 5,000 sends | | |
+| GUI | Terminal SGR and modes: per-cell colours and styles (16/256/24-bit foreground and background, bold, dim, underline, reverse), the alternate screen (`?1049h`/`?1049l`, `?47`, `?1047`) and cursor visibility (`?25h`/`?25l`); `spew ansi` exercises them and `demo=term` checks the coloured pixels and that the alternate screen left the main screen intact | | |
+| GUI | Remote-window events use `rt::bridge::Push`: remote display labels are marked by `#label(id, remote)`, the compositor queues window events inside the 32-event credit and a drain task sends each burst with a barrier; `demo=rwindow` checks close boxes and typing over the link | | |
 
 ## Decisions worth remembering
 

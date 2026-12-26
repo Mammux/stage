@@ -3,10 +3,12 @@
 //! 16 KiB so a terminal that buffers (an SSH session) is never
 //! overrun; then `spew: done` and `#exited(0)`.
 //!
-//! `run spew ansi` instead writes a short ANSI escape and scrollback
-//! exercise for `demo=term`: clear and cursor position, erase line, 30
-//! numbered lines (more than the terminal's 24 rows), then a marker on
-//! row 2 with the cursor left at the bottom for the shell's prompt.
+//! `run spew ansi` instead writes a short ANSI escape, SGR, alternate
+//! screen and scrollback exercise for `demo=term`: clear and cursor
+//! position, erase line, 30 numbered lines (more than the terminal's 24
+//! rows), an alternate screen that must leave the main screen alone,
+//! coloured and styled cells, then a marker on row 2 with the cursor
+//! visible and left at the bottom for the shell's prompt.
 #![no_std]
 #![no_main]
 
@@ -61,11 +63,21 @@ async fn spew(start: Started) {
 async fn spew_ansi(mut console: Console, start: Started) {
     // Clear the screen and hide the cursor, if the terminal knows how.
     let _ = console.write(b"\x1b[2J\x1b[H\x1b[?25l");
-    let _ = console.write(b"\x1b[3;5Hansii: positioned\x1b[4;5Hansii: erased\x1b[2K\x1b[1;1Hansii: escapes ok\x1b[K\r\n");
+    let _ = console.write(b"\x1b[3;5Hansi: positioned\x1b[4;5Hansi: erased\x1b[2K\x1b[1;1Hansi: escapes ok\x1b[K\r\n");
     for i in 0..30u32 {
         let _ = write!(console, "ansi line {i}\r\n");
     }
-    let _ = console.write(b"\x1b[2;1Hansii: escapes ok\x1b[K\x1b[999;1H\x1b[?25h");
+    // The alternate screen shows its own text and is cleared on entry;
+    // leaving it restores the main screen untouched.
+    let _ = console.write(b"\x1b[?1049h\x1b[2J\x1b[Hansi: alternate screen");
+    let _ = console.write(b"\x1b[?1049l");
+    // SGR: a red background block, bold green text, an underlined blue
+    // line, and reversed text (the demo reads their pixels).
+    let _ = console.write(b"\x1b[4;1H\x1b[41m        \x1b[0m");
+    let _ = console.write(b"\x1b[5;1H\x1b[1;32mansi: green\x1b[0m");
+    let _ = console.write(b"\x1b[6;1H\x1b[4;34mansi: underlined\x1b[0m");
+    let _ = console.write(b"\x1b[7;1H\x1b[7mansi: reverse\x1b[0m");
+    let _ = console.write(b"\x1b[2;1Hansi: escapes ok\x1b[K\x1b[999;1H\x1b[?25h");
     let _ = console.flush().await;
     let _ = start.exit(0);
 }

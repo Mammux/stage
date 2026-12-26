@@ -278,9 +278,11 @@ which means nothing to a peer). The peer's root gives it to the program
 in `#display`, with its own memory actor, `#own` and `#clock`, before the
 relay's `#start`; without it a graphical program has no display, as
 from the console shell. The program draws through list windows, whose
-commands, presents and events are ordinary proxied messages
-([gui.md](gui.md#list-windows-and-remote-windows)); a bridge proxy
-refuses the surface buffer a surface window would need. The terminal
+commands and presents are ordinary proxied asks
+([gui.md](gui.md#list-windows-and-remote-windows)); the compositor marks
+their display labels remote and delivers their events with
+`rt::bridge::Push`, a barrier per burst. A bridge proxy refuses the
+surface buffer a surface window would need. The terminal
 (`beta:run term &`) also asks the peer's root for a shell, which gets
 the `user` profile under the link's guest domain.
 

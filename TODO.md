@@ -59,8 +59,8 @@ when a change leaves something out or an idea for later comes up.
   resizing, and no alpha between windows.
 * Only the US and Norwegian keyboard layouts (with AltGr and dead keys).
 * An app without event credit loses key events (they are counted).
-* The terminal has basic CSI cursor/erase sequences and 200 lines of
-  scrollback, but no SGR colours or styles, alternate screen, wide
+* The terminal has basic CSI cursor/erase sequences, SGR colours and
+  styles, the alternate screen and 200 lines of scrollback, but no wide
   characters or mouse reporting.
 * After a compositor restart, windows reopen where the new compositor
   places them, not where they were, and the focus starts empty.
@@ -159,5 +159,8 @@ when a change leaves something out or an idea for later comes up.
 * A remote terminal's shell gets no display, so `run clock &` in it says
   there is none.
 * A label has at most two list windows.
-* Events to a remote window are one-way sends inside the 32-event
-  credit, so a bridge with a full transmit buffer could drop one.
+* Events to a remote window go through `rt::bridge::Push` inside the
+  32-event credit and are flushed with a barrier at each burst; a link
+  with other one-way traffic filling its data queue can still refuse a
+  raw send elsewhere, but window events are not dropped by their own
+  stream.

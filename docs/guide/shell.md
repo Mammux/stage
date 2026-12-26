@@ -104,7 +104,7 @@ Each instance runs one program at a time for each linked instance.
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `monitor` | the system monitor: harts, the busiest domains (actors, mailboxes, CPU, budgets, pages, what each program was granted) and the messages between them, once a second; run it from the terminal window with `run monitor &` (`beta:run monitor &` watches a linked instance), close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `editor FILE` | edit a UTF-8 file in `data/editor`; run `run editor FILE &` from a terminal window |
-| `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. PageUp/PageDown scroll back through 200 lines of history; basic ANSI cursor and erase sequences work. The close box types `exit`, and once the shell has exited it closes the window |
+| `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. PageUp/PageDown scroll back through 200 lines of history; basic ANSI cursor and erase sequences, SGR colours and styles, the alternate screen and cursor visibility work. The close box types `exit`, and once the shell has exited it closes the window |
 
 `ls` shows everything else on the disk: the web server's directory
 `www`, `authorized_keys`, and whatever you have written.
