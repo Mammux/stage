@@ -887,6 +887,10 @@ fn answer(reply: CapSlot, r: Result<(), Error>) {
 }
 
 fn stack(state: usize, d: &Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        println!("tcpip: crashing on request");
+        rt::crash();
+    }
     handle(state, d);
     // Servers whose rings got completions in this run get a wake-up.
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };

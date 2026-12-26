@@ -38,6 +38,10 @@ fn drain() {
 }
 
 fn console(_state: usize, d: &Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        rt::println!("console: crashing on request");
+        rt::crash();
+    }
     unsafe {
         match d.tag {
             t if t == tag!("start") => {

@@ -80,6 +80,7 @@ build log next to this file if the work had steps worth recording).
 | Link | Reconnection: an outbound link that was up retries after loss with 1/2/4/8/16/30 s backoff as a new bridge and handshake session, showing `retrying` and then `session N`; old proxies stay dead and peer programs end with the old session; inbound links take over the old session number when the peer returns; `demo=link` checks a tampered link reconnects as session 2 | | |
 | GUI | Terminal scrollback and basic ANSI escapes: 200-line history with PageUp/PageDown, Up/Down and Ctrl+Home/End; CSI cursor movement, positioning, erase (`J`/`K`) and save/restore (`s`/`u`); `spew ansi` and `demo=term` check the marker and scrollback | | |
 | Trace | Per-actor trace filters (`#filter` and shell `trace filter dD.aI|-dD.aI|clear`) and chunked per-hart logs that keep events when a ring fills instead of overwriting the oldest | | |
+| Services | Supervision of the console driver, shell, network stack shards, echo service and link listener: caretakers connect console and shell across restarts, each stack shard has a badge-preserving proxy that root retargets, and a shard restart reattaches its ring and restarts the built-in services that listen on it; `crash console`, `crash shell`, `crash tcpip`, `crash tcpip1..3` and `crash echod` | | |
 
 ## Decisions worth remembering
 

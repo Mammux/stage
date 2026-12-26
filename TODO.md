@@ -41,8 +41,6 @@ when a change leaves something out or an idea for later comes up.
   DMA buffers, not through shared buffers.
 * Caretakers are not transitive: capabilities that come back through a
   caretaker are not wrapped. A membrane would do it.
-* The console driver, the shell and the network stack shards are not
-  supervised; their peers hold their capabilities from boot.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
 * Wire format v1 cannot tell a missing file from a missing write right
@@ -93,7 +91,10 @@ when a change leaves something out or an idea for later comes up.
 * No IP fragments or options, and no DHCP.
 * No answering pings from the host (QEMU's user network does not pass
   them in).
-* Stack shards are not restarted.
+* Restarting a stack shard loses its connections, routed sessions, open
+  listeners and listeners' registrations; built-in services re-register,
+  but a running disk program must re-listen or reconnect itself (its
+  capability to the shard survives through the shard's proxy).
 * The stack's buffers are not charged to its clients' bankers.
 * Check the design's 2.5x speed-up at `-smp 4` on a host with 8 or more
   cores: a 4-core host shows 1.9 to 2.4x.

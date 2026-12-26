@@ -147,6 +147,15 @@ completion queue of 2,048 entries, and receive and transmit arenas of
   asks its shard for `#ring_detach(80)` before starting a new worker. A
   driver that dies loses no connection: the new driver attaches new
   frame rings to the same shards and TCP resends what was in flight.
+* **Shard restarts.** Each shard is supervised in a fresh domain and
+  keeps its own tables, so a shard restart loses that shard's connections,
+  routed sessions and listener registrations. Root retargets the shard's
+  badge-preserving proxy, so existing client capabilities (shell,
+  programs, the link bridge) reach the new shard with their original
+  badges. Root restarts the built-in services bound to that shard: its
+  web worker, and for shard 0 `echod`, `telnetd`, `sshd` and the
+  instance's link listener (existing links are marked lost; outbound ones
+  reconnect).
 
 ## Not done
 

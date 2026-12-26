@@ -42,16 +42,28 @@ boot, one `ask` after another:
   into them, waits for `#sync`, and asks for an actor at the ELF entry
   (`load_program`, the user-space ELF loader). The root actor's own image
   is one RWX region; programs it loads get per-segment permissions.
-* **Console and names.** It maps the UART into the console driver's
-  domain and starts a name server (`rt::nameserver`).
+* **Console, shell and names.** It maps the UART into the console
+  driver's domain, starts a name server (`rt::nameserver`), and puts a
+  caretaker in front of the console driver and another in front of the
+  shell. The shell's console capability, the console's subscriber, and
+  programs' console capabilities all point at those caretakers, so they
+  survive restarts of either end. A supervisor holds the console driver
+  and the shell (`console`, `shell`).
 * **Disk.** The block driver and the file system are children of a
   one-for-one supervisor (3 restarts in 10 s). The file system finds the
   driver by name. The shell reaches the file system through a caretaker,
   which the start function points at every new file system.
 * **Network.** One stack shard per hart (at most 4), the virtio-net driver,
-  `echod` and one `httpd` worker per shard. A second supervisor holds the
-  driver and the web workers (`net`, `web`, `web1` to `web3`); the shards
-  hold connections and are not restarted.
+  `echod` and one `httpd` worker per shard. Separate supervisors hold the
+  driver and web workers (`net`, `web`, `web1` to `web3`), each shard
+  (`tcpip`, `tcpip1` to `tcpip3`) and `echod`. Clients reach a shard
+  through a badge-preserving proxy in the root domain, so their
+  capabilities survive a shard restart; the proxy re-mints the shard
+  capability with the client's badge and root points it at each new
+  shard. A driver restart attaches fresh frame rings to the existing
+  shards. A shard restart reattaches its ring, marks root's links lost
+  and replaced, and restarts the web worker on that shard plus, for shard
+  0, `echod`, `telnetd` and `sshd`, so they re-register their listeners.
 * **Remote shells.** The entropy driver and actor, the key keeper, and a
   third supervisor for `telnetd` and `sshd`.
 * Only then does the shell get `#ready`.
@@ -80,7 +92,8 @@ After boot the root actor answers its clients, told apart by badge:
   gets `#broken` if it dies.
 * `#revoke` revokes the shell's file system caretaker.
 * `#crash` with a service's name makes that child fault on purpose and
-  answers `#restarted(restarts)` once the supervisor has it back.
+  answers `#restarted(restarts)` once the supervisor has it back (and,
+  for a stack shard, once the built-in services on it have restarted).
 
 ## Restarts
 
@@ -89,5 +102,12 @@ old domain is destroyed only once the new incarnation is up, so a
 restarted driver has reset its device before the old DMA pages are
 freed. The memory actor's `#map_mmio` hands the register capability back
 with `#ok`, so a supervisor can map the device into a restarted driver's
-new domain. The console driver, the shell and the stack shards are not
-supervised: their peers hold their capabilities from boot.
+new domain. The console driver and the shell keep their peers connected
+through caretakers that root retargets; console restarts also remap the
+UART, and shell restarts start a fresh domain under root and re-grant its
+capabilities. Stack shards keep clients through their proxies; a shard
+restart loses the shard's connections and listener registrations, and
+root restarts the built-in services that listen on it (and root's link
+listener re-listens). A network disk program whose listener was on a
+restarted shard keeps a working stack capability but has to listen again
+itself; the same is true for its open connections.

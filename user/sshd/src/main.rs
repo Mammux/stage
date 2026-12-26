@@ -215,6 +215,10 @@ fn sess(i: usize) -> &'static mut Session {
 }
 
 fn server(d: &'static Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        println!("sshd: crashing on request");
+        rt::crash();
+    }
     let s = srv();
     if s.exec.deliver(d) {
         return;

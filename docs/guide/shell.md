@@ -30,7 +30,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `rm [-r] <path>` | removes a file or an empty directory; with `-r`, a directory and everything in it, in one step | writable file system |
 | `revoke` | revokes the shell's file system capability; `ls` then fails with `Dead` | console or admin |
 | `crash` | makes a helper actor in the shell's domain fault; the shell survives | |
-| `crash blk\|fs\|net\|web\|web1..web3` | makes that service fault; its supervisor restarts it and the command answers once it is back | console or admin |
+| `crash blk\|fs\|console\|shell\|net\|web\|web1..web3\|tcpip\|tcpip1..tcpip3\|echod` | makes that service fault; its supervisor restarts it and the command answers once it is back. Restarting `shell` prints a fresh prompt; restarting `tcpip` or `tcpip1..3` loses that shard's connections but re-registers the built-in listeners | console or admin |
 | `crash ssh` | kills the oldest logged-in SSH connection's domain | console or admin |
 | `spin` | starts a helper that never returns; the kernel kills it after its slice | |
 | `names` | lists the name server's entries | admin |

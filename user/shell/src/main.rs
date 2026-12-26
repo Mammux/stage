@@ -958,7 +958,7 @@ fn run(cmd: &str) {
     }
     match word {
         "help" => {
-            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
             say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
@@ -1132,7 +1132,7 @@ fn run(cmd: &str) {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);
         }
-        "crash" if !s.disk => say!("crash: no supervised services without a disk"),
+        "crash" if !s.disk && !s.network => say!("crash: no supervised services without a disk or network"),
         "crash" => {
             let name = rest.trim().as_bytes();
             let mut buf = [0u8; 128];
@@ -1263,6 +1263,10 @@ fn shell(state: usize, d: &'static Delivery) {
 }
 
 fn handle(_state: usize, d: &'static Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        rt::println!("shell: crashing on request");
+        rt::crash();
+    }
     let s = sh();
     if s.exec.deliver(d) || s.bg.deliver(d) {
         return;

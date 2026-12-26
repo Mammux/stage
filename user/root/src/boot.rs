@@ -8,8 +8,10 @@
 //! actor to `#alloc` the pages of every loadable segment and `#load` the
 //! file bytes into them, waits for `#sync`, and asks the spawn actor for an
 //! actor at the ELF entry (`load_program`, the user-space ELF loader).
-//! Then it maps the UART into the console driver's domain and starts a
-//! name server (`rt::nameserver`) in its own domain.
+//! Then it maps the UART into the console driver's domain, starts a name
+//! server (`rt::nameserver`) in its own domain, and puts caretakers in
+//! front of the console driver and the shell so their clients survive
+//! restarts; both are children of a supervisor.
 //!
 //! With a disk (milestone 7), the virtio-blk driver and the file system
 //! are children of a one-for-one supervisor (`rt::supervisor`, direction
@@ -26,18 +28,21 @@
 //! disk are read into (see `run.rs`).
 //!
 //! With a network card it starts the virtio-net driver, the TCP/IP stack
-//! and the echo service: map the card's registers into the driver's
-//! domain, hand it the memory actor, its domain, the DMA capability, its
-//! IRQ line and the stack, wait for `#init` to answer with the MAC address,
-//! then start the stack on top and the echo service on the stack, and the
-//! web server (`httpd`, port 80) on a socket ring of its own. The shell
-//! gets the stack for `ping` and `netstat`. Only then does the shell
-//! get `#ready`.
+//! shards, the echo service and web workers, each under a supervisor:
+//! map the card's registers into the driver's domain, hand it the memory
+//! actor, its domain, the DMA capability, its IRQ line, wait for `#init`
+//! to answer with the MAC address, then start the shards on top (each with
+//! a frame ring to the driver), the echo service on shard 0 and a web
+//! server (`httpd`, port 80) worker on every shard. Clients reach a shard
+//! through a badge-preserving proxy in the root domain, so their
+//! capabilities survive a shard restart. The shell gets the shards for
+//! `ping` and `netstat`. Only then does the shell get `#ready`.
 //!
 //! After boot the root actor serves the shell: `#ls`, `#run` and `#revoke`
 //! (see `run.rs`), and `#crash` with a service's name as payload, which
 //! makes that child fault on purpose and answers `#restarted(restarts)`
-//! once the supervisor has it back, or `#failed`.
+//! once the supervisor has it back (and, for a network shard, once the
+//! built-in services on it have restarted), or `#failed`.
 
 use rt::abi::layout::ARCHIVE_BASE;
 use rt::abi::fs::WRITE;
@@ -87,12 +92,17 @@ pub struct Boot {
     archive_len: usize,
     pub disk: bool,
     pub(crate) net: bool,
+    /// The capability clients use for the console: a caretaker in front of
+    /// the current console driver.
     pub(crate) console: CapSlot,
+    uart_mmio: CapSlot,
     blk_mmio: CapSlot,
     names: Option<Names>,
-    net_stack: CapSlot,
-    /// Every shard of the stack (`NO_CAP` past the last).
+    /// Every shard of the stack (`NO_CAP` past the last), and the root's
+    /// unbadged capability to the proxy in front of it that preserves
+    /// client badges across shard restarts.
     net_shards: [CapSlot; MAX_SHARDS as usize],
+    pub(crate) net_proxy: [CapSlot; MAX_SHARDS as usize],
     /// The web server's workers, one per shard.
     web: [CapSlot; MAX_SHARDS as usize],
     /// The shards' domains (they pay for the frame rings), how many there
@@ -147,9 +157,6 @@ impl Boot {
     pub fn names(&self) -> Option<Names> {
         self.names
     }
-    pub fn net_stack(&self) -> CapSlot {
-        self.net_stack
-    }
 }
 
 static mut B: Boot = Boot {
@@ -160,11 +167,12 @@ static mut B: Boot = Boot {
     disk: false,
     net: false,
     console: NO_CAP,
+    uart_mmio: UART_MMIO,
     blk_mmio: CapSlot(10),
     names: None,
-    net_stack: NO_CAP,
     net_shards: [NO_CAP; MAX_SHARDS as usize],
     web: [NO_CAP; MAX_SHARDS as usize],
+    net_proxy: [NO_CAP; MAX_SHARDS as usize],
     stack_dom: [NO_CAP; MAX_SHARDS as usize],
     shards: 0,
     net_mmio: NO_CAP,
@@ -193,14 +201,80 @@ static mut B: Boot = Boot {
 
 static mut EXEC: Executor<4, 192> = Executor::new();
 static mut SUP: Supervisor<2> = Supervisor::new(["blk", "fs"]);
+/// The console driver and the console shell.
+static mut CSUP: Supervisor<2> = Supervisor::new(["console", "shell"]);
+const CONSOLE: usize = 0;
+const SHELL: usize = 1;
 /// The network's children: the driver and up to four web server workers.
 static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2", "web3"]);
+/// The stack shards, each one supervised on its own.
+static mut SHARDSUP: Supervisor<4> = Supervisor::new(["tcpip", "tcpip1", "tcpip2", "tcpip3"]);
+/// The echo service (it re-listens when shard 0 restarts).
+static mut ECHOSUP: Supervisor<1> = Supervisor::new(["echod"]);
 /// The remote shell servers (SSH design, steps 3 and 6): telnet and SSH.
 static mut SRVSUP: Supervisor<2> = Supervisor::new(["telnetd", "sshd"]);
 const TELNETD: usize = 0;
 const SSHD: usize = 1;
 static mut NS: NameServer = NameServer::new();
 rt::nameserver_entry!(nameserver_main);
+
+/// Caretakers in front of the console driver and the shell: their clients
+/// keep the same capability across restarts.
+static mut CONSOLE_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
+rt::caretaker_entry!(console_caretaker_main);
+static mut SHELL_CARE: rt::caretaker::Caretaker = rt::caretaker::Caretaker::new();
+rt::caretaker_entry!(shell_caretaker_main);
+static mut CONSOLE_REVOKE: CapSlot = NO_CAP;
+static mut SHELL_REVOKE: CapSlot = NO_CAP;
+static mut SHELL_FORWARD: CapSlot = NO_CAP;
+
+/// A proxy in front of one stack shard. It forwards each message under the
+/// client's own badge, re-minting the target capability from the shard's
+/// unbadged actor capability, so a new shard incarnation can be pointed at
+/// by `#retarget` while every existing client capability keeps working.
+#[derive(Clone, Copy)]
+struct ShardProxy {
+    target: CapSlot,
+}
+static mut SHARD_PROXIES: [ShardProxy; MAX_SHARDS as usize] = [ShardProxy { target: NO_CAP }; MAX_SHARDS as usize];
+
+fn shard_proxy(state: usize, d: &Delivery) {
+    let p = unsafe { &mut *(state as *mut ShardProxy) };
+    if d.badge == 0 && d.is_request() && d.tag == tag!("retarget") {
+        let Ok(new) = rt::keep(d.caps[0]) else {
+            if d.reply != NO_CAP {
+                let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("error"), [Error::BadCap.code() as u64]));
+            }
+            return;
+        };
+        if p.target != NO_CAP {
+            let _ = rt::drop_cap(p.target);
+        }
+        p.target = new;
+        if d.reply != NO_CAP {
+            let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("ok")));
+        }
+        return;
+    }
+    let refuse = |e: Error| {
+        if d.reply != NO_CAP {
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("error"), [e.code() as u64]));
+        }
+    };
+    if p.target == NO_CAP {
+        return refuse(Error::Dead);
+    }
+    let Ok(cap) = rt::mint(p.target, d.badge, rights::SEND) else {
+        return refuse(Error::BadCap);
+    };
+    // SAFETY: the payload belongs to this delivery.
+    let r = rt::send_buf(cap, d.reply, &rt::proxy::message(d), unsafe { d.payload() });
+    let _ = rt::drop_cap(cap);
+    if let Err(e) = r {
+        refuse(e);
+    }
+}
+rt::entry!(shard_proxy_main, shard_proxy);
 
 /// The root actor's state. Tasks call these afresh after every `.await`.
 pub fn b() -> &'static mut Boot {
@@ -214,6 +288,15 @@ fn srvsup() -> &'static mut Supervisor<2> {
 }
 fn netsup() -> &'static mut Supervisor<5> {
     unsafe { &mut *core::ptr::addr_of_mut!(NETSUP) }
+}
+fn csup() -> &'static mut Supervisor<2> {
+    unsafe { &mut *core::ptr::addr_of_mut!(CSUP) }
+}
+fn shardsup() -> &'static mut Supervisor<4> {
+    unsafe { &mut *core::ptr::addr_of_mut!(SHARDSUP) }
+}
+fn ecosup() -> &'static mut Supervisor<1> {
+    unsafe { &mut *core::ptr::addr_of_mut!(ECHOSUP) }
 }
 pub fn exec() -> &'static mut Executor<4, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
@@ -346,9 +429,53 @@ pub const STATS_BADGE: u64 = 1 << 61;
 /// and `#ping` only.
 pub const PROGRAM_BADGE: u64 = 1 << 60;
 
-/// A statistics-only client capability to a stack shard.
-pub fn stats_client(stack: CapSlot, n: u64) -> CapSlot {
-    client(stack, STATS_BADGE | n)
+/// A client capability to stack shard `k`, with `badge` on the shard side:
+/// it goes through the shard's proxy, which preserves the badge across
+/// restarts.
+pub fn net_client(k: usize, badge: u64) -> CapSlot {
+    let p = b().net_proxy[k];
+    if p == NO_CAP {
+        NO_CAP
+    } else {
+        client(p, badge)
+    }
+}
+
+/// [`net_client`] with GRANT, so the receiver can send a copy on (as a
+/// connection's holder or for session profiles).
+pub fn net_grant(k: usize, badge: u64) -> Result<CapSlot, Error> {
+    let p = b().net_proxy[k];
+    if p == NO_CAP {
+        Err(Error::BadCap)
+    } else {
+        rt::mint(p, badge, rights::SEND | rights::GRANT)
+    }
+}
+
+/// A statistics-only client capability to stack shard `k`.
+pub fn stats_client(k: usize, n: u64) -> CapSlot {
+    net_client(k, STATS_BADGE | n)
+}
+
+/// A SEND-only capability to the console caretaker, for a client that
+/// survives console restarts.
+pub fn console_client() -> CapSlot {
+    let c = b().console;
+    if c == NO_CAP {
+        NO_CAP
+    } else {
+        rt::mint(c, 0, rights::SEND).unwrap_or(NO_CAP)
+    }
+}
+
+/// A console capability with GRANT, for exporting across a link.
+pub fn console_grant() -> Result<CapSlot, Error> {
+    let c = b().console;
+    if c == NO_CAP {
+        Err(Error::BadCap)
+    } else {
+        rt::mint(c, 0, rights::SEND | rights::GRANT)
+    }
 }
 
 /// A badged, SEND-only copy of `slot` for a client: it can neither pass
@@ -549,15 +676,50 @@ async fn boot() -> Result<(), &'static str> {
     crate::wall::start().await;
     let (console_dom, console) = load_program("console").await.map_err(|_| "load console")?;
     let (shell_dom, shell) = load_program("shell").await.map_err(|_| "load shell")?;
-    b().console = console;
-    let uart = Memory(MEMORY).map_mmio(console_dom, UART_VA, UART_MMIO).await.map_err(|_| "map the UART")?;
-    let _ = rt::drop_cap(uart);
+    let uart = core::mem::replace(&mut b().uart_mmio, NO_CAP);
+    b().uart_mmio = Memory(MEMORY).map_mmio(console_dom, UART_VA, uart).await.map_err(|_| "map the UART")?;
 
     // The name server lives in the root domain.
     let names = rt::nameserver::start(SPAWN, ROOT_DOMAIN, nameserver_main as *const () as u64, core::ptr::addr_of_mut!(NS))
         .await
         .map_err(|_| "name server")?;
     b().names = Some(names);
+
+    // Caretakers stand in front of the console driver and the shell, so
+    // their clients keep working when either restarts. Their forward
+    // capabilities carry GRANT so we can mint each client a SEND-only copy.
+    let console_target = only(console, rights::SEND | rights::GRANT);
+    if console_target == NO_CAP {
+        return Err("console target");
+    }
+    let cc = rt::caretaker::caretaker_giving(
+        SPAWN,
+        ROOT_DOMAIN,
+        console_caretaker_main as *const () as u64,
+        core::ptr::addr_of_mut!(CONSOLE_CARE),
+        console_target,
+        rights::SEND | rights::GRANT,
+    )
+    .await
+    .map_err(|_| "console caretaker")?;
+    b().console = cc.forward;
+    unsafe { CONSOLE_REVOKE = cc.revoke };
+    let shell_target = only(shell, rights::SEND | rights::GRANT);
+    if shell_target == NO_CAP {
+        return Err("shell target");
+    }
+    let sc = rt::caretaker::caretaker_giving(
+        SPAWN,
+        ROOT_DOMAIN,
+        shell_caretaker_main as *const () as u64,
+        core::ptr::addr_of_mut!(SHELL_CARE),
+        shell_target,
+        rights::SEND | rights::GRANT,
+    )
+    .await
+    .map_err(|_| "shell caretaker")?;
+    unsafe { SHELL_FORWARD = sc.forward };
+    unsafe { SHELL_REVOKE = sc.revoke };
 
     if b().disk {
         sup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
@@ -595,7 +757,7 @@ async fn boot() -> Result<(), &'static str> {
             println!("root: no entropy source, so no SSH server");
         }
     }
-    wire(console, shell, shell_dom)
+    wire(console, console_dom, shell, shell_dom)
 }
 
 async fn start_server(i: usize) -> Result<Child, Error> {
@@ -616,8 +778,7 @@ async fn start_sshd() -> Result<Child, Error> {
         // Direction 13: the admin profile's file system capability may write.
         let fsw = if b().disk { rt::mint(sup().actor(FS), CLIENT | WRITE | 13, g)? } else { NO_CAP };
         let net = b().net;
-        let mint_if = |slot: CapSlot, badge: u64| if net && slot != NO_CAP { rt::mint(slot, badge, g) } else { Ok(NO_CAP) };
-        let sh = b().net_shards;
+        let mint_net = |k: usize, badge: u64| if net && b().net_proxy[k] != NO_CAP { net_grant(k, badge) } else { Ok(NO_CAP) };
         let w = b().web;
         let names = match b().names {
             Some(n) => rt::mint(n.lookup, 0, g)?,
@@ -637,22 +798,22 @@ async fn start_sshd() -> Result<Child, Error> {
             fs,
             rt::mint(SELF, ROOT_USER, g)?,
             rt::mint(SELF, ROOT_ADMIN, g)?,
-            mint_if(b().net_stack, CLIENT | STATS_BADGE | 18)?,
-            mint_if(b().net_stack, CLIENT | 18)?,
+            mint_net(0, CLIENT | STATS_BADGE | 18)?,
+            mint_net(0, CLIENT | 18)?,
             names,
             only(TRACER, g),
-            mint_if(sh[1], CLIENT | 18)?,
-            mint_if(sh[2], CLIENT | 18)?,
-            mint_if(sh[3], CLIENT | 18)?,
-            mint_if(w[0], CLIENT | 18)?,
-            mint_if(w[1], CLIENT | 18)?,
-            mint_if(w[2], CLIENT | 18)?,
-            mint_if(w[3], CLIENT | 18)?,
+            mint_net(1, CLIENT | 18)?,
+            mint_net(2, CLIENT | 18)?,
+            mint_net(3, CLIENT | 18)?,
+            if net && w[0] != NO_CAP { rt::mint(w[0], CLIENT | 18, g)? } else { NO_CAP },
+            if net && w[1] != NO_CAP { rt::mint(w[1], CLIENT | 18, g)? } else { NO_CAP },
+            if net && w[2] != NO_CAP { rt::mint(w[2], CLIENT | 18, g)? } else { NO_CAP },
+            if net && w[3] != NO_CAP { rt::mint(w[3], CLIENT | 18, g)? } else { NO_CAP },
             fsw,
         ];
         let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3, fsw] = copied;
         let granted = (|| {
-            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("stack"), net_client(0, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
             named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
             named(t, [(tag!("spawn"), spawn), (tag!("keys"), keys)])?;
             named(t, [(tag!("entropy"), entropy), (tag!("timer"), timer)])?;
@@ -710,11 +871,11 @@ async fn start_telnetd() -> Result<Child, Error> {
             only(MEMORY, rights::SEND | rights::GRANT),
             fs,
             rt::mint(SELF, ROOT_USER, rights::SEND | rights::GRANT)?,
-            rt::mint(b().net_stack, CLIENT | STATS_BADGE | 14, rights::SEND | rights::GRANT)?,
+            if b().net { net_grant(0, CLIENT | STATS_BADGE | 14)? } else { NO_CAP },
         ];
         let [own, me, spawn, timer, memory, fs, user, stats] = copied;
         let granted = (|| {
-            named(t, [(tag!("stack"), client(b().net_stack, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
+            named(t, [(tag!("stack"), net_client(0, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
             named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
             named(t, [(tag!("spawn"), spawn), (tag!("timer"), timer)])?;
             named(t, [(tag!("memory"), memory), (tag!("fs"), fs)])?;
@@ -872,48 +1033,67 @@ fn home(k: usize) -> Option<u64> {
 const NET: usize = 0;
 const WEB: usize = 1;
 
+/// Point shard `k`'s badge-preserving proxy at a new shard actor.
+fn shard_proxy_retarget(k: usize, shard: CapSlot) {
+    let p = b().net_proxy[k];
+    if p == NO_CAP {
+        return;
+    }
+    let target = only(shard, rights::SEND | rights::GRANT);
+    if target == NO_CAP {
+        return;
+    }
+    let mut m = Message::new(tag!("retarget"));
+    m.caps[0] = target;
+    let _ = rt::send(p, NO_CAP, &m);
+    let _ = rt::drop_cap(target);
+}
+
+/// Attach a fresh frame ring between driver `driver` and shard `k` in `dom`.
+async fn attach_pair(driver: CapSlot, k: usize, shard: CapSlot, dom: CapSlot) -> Result<(), Error> {
+    let mut m = Message::with(tag!("attach"), [0, k as u64, b().steer_key]);
+    m.caps = [client(shard, 7), only(driver, rights::SEND)];
+    rt::send(driver, NO_CAP, &m)?;
+    let (buf, _) = Memory(MEMORY).alloc_buf(dom, sockring::PAGES as u64).await?;
+    let (buf, copy) = Memory(MEMORY).share(buf, rights::WRITE).await?;
+    grant(shard, tag!("fring_attach"), 0, [buf, client(driver, 8)])?;
+    grant(driver, tag!("ring_attach"), k as u64, [copy, NO_CAP])?;
+    Ok(())
+}
+
 /// The network card's driver, the stack's shards on top, the echo service
-/// on shard 0 and a web server worker on every shard. The driver and the
-/// workers are children of the network supervisor; the shards and the
-/// echo service are not supervised.
+/// on shard 0 and a web server worker on every shard. The driver, workers,
+/// shards and echo service each have a supervisor of their own.
 async fn start_net() -> Result<(), Error> {
     let shards = b().harts.min(MAX_SHARDS);
     b().shards = shards;
     b().net_mmio = net_slots().0;
+    let names = b().names.ok_or(Error::BadCap)?;
+    // One badge-preserving proxy per shard: clients get capabilities to
+    // it, and retargeting it after a shard restart keeps them working.
+    for k in 0..shards as usize {
+        let state = unsafe { core::ptr::addr_of_mut!(SHARD_PROXIES[k]) as u64 };
+        let p = Spawn(SPAWN).actor(ROOT_DOMAIN, shard_proxy_main as *const () as u64, state).await?;
+        b().net_proxy[k] = p;
+    }
+    netsup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
+    shardsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+    ecosup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+    rt::supervisor::start(netsup, NET, start_net_child).await?;
     // Each shard is the stack's program in a domain of its own. The stack
     // and the echo service keep up to their listener credit of messages
     // with payloads queued at each other: more than the default 1 MiB of
     // kernel memory.
     for k in 0..shards as usize {
-        let (dom, s) = load_program_on("tcpip", NET_KMEM, NET_SLICE_MS, home(k)).await?;
-        b().stack_dom[k] = dom;
-        b().net_shards[k] = s;
+        rt::supervisor::start(shardsup, k, start_net_shard).await?;
     }
-    let (_, echod) = load_program_with("echod", NET_KMEM, 0).await?;
-    let names = b().names.ok_or(Error::BadCap)?;
-    netsup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
-    rt::supervisor::start(netsup, NET, start_net_child).await?;
-    let stack = b().net_shards;
-    for (k, &s) in stack.iter().enumerate().take(shards as usize) {
-        let mut m = Message::with(tag!("start"), [b().timebase, b().mac, k as u64]);
-        m.caps = [client(netsup().actor(NET), 8), only(TIMER, rights::SEND)];
-        rt::send(s, NO_CAP, &m)?;
-        // The shard's own capability, unbadged, to mint connection
-        // capabilities from; without KILL.
-        let mut m = Message::new(tag!("grant"));
-        m.caps[0] = only(s, rights::SEND | rights::GRANT);
-        call(s, &m).await?;
-    }
-    let mut m = Message::new(tag!("start"));
     // The echo service passes its own capability to the stack as the
     // listener, so that one keeps GRANT. Wait until it listens, so nothing
     // it prints mixes with the shell's first prompt.
-    m.caps = [client(stack[0], 9), only(echod, rights::SEND | rights::GRANT)];
-    call(echod, &m).await?;
-    b().net_stack = stack[0];
+    rt::supervisor::start(ecosup, 0, start_echod_child).await?;
     // A statistics-only capability (SSH design, step 2), as remote
     // sessions will get: it may ask, not change.
-    let stats = stats_client(stack[0], 14);
+    let stats = stats_client(0, 14);
     let refused = matches!(call(stats, &Message::with(tag!("lossy"), [0])).await, Err(Error::BadCap));
     let answers = call(stats, &Message::new(tag!("stats"))).await.is_ok_and(|d| d.tag == tag!("netstats"));
     let _ = rt::drop_cap(stats);
@@ -931,12 +1111,57 @@ async fn start_net_child(i: usize) -> Result<Child, Error> {
     }
 }
 
+/// One stack shard in a fresh domain, attached to the running driver.
+async fn start_net_shard(k: usize) -> Result<Child, Error> {
+    let (dom, s) = load_program_on("tcpip", NET_KMEM, NET_SLICE_MS, home(k)).await?;
+    let up = async {
+        let driver = netsup().actor(NET);
+        if driver == NO_CAP {
+            return Err(Error::Dead);
+        }
+        attach_pair(driver, k, s, dom).await?;
+        let mut m = Message::with(tag!("start"), [b().timebase, b().mac, k as u64]);
+        m.caps = [client(driver, 8), only(TIMER, rights::SEND)];
+        rt::send(s, NO_CAP, &m)?;
+        // The shard's own capability, unbadged, to mint connection
+        // capabilities from; without KILL.
+        let mut m = Message::new(tag!("grant"));
+        m.caps[0] = only(s, rights::SEND | rights::GRANT);
+        call(s, &m).await?;
+        b().stack_dom[k] = dom;
+        b().net_shards[k] = s;
+        shard_proxy_retarget(k, s);
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: s, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, s, e)),
+    }
+}
+
+/// The echo service on shard 0; root gives it a fresh stack capability each
+/// start, so restarting it re-registers port 7 and UDP 7 after a shard
+/// restart.
+async fn start_echod_child(_: usize) -> Result<Child, Error> {
+    let (dom, echod) = load_program_with("echod", NET_KMEM, 0).await?;
+    let up = async {
+        let mut m = Message::new(tag!("start"));
+        m.caps = [net_client(0, 9), only(echod, rights::SEND | rights::GRANT)];
+        call(echod, &m).await?;
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: echod, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, echod, e)),
+    }
+}
+
 /// The network card's driver in a fresh domain, with a fresh frame ring
-/// to every shard (`sockring::frame`): a buffer the shard's domain pays
-/// for, with one capability for each side. On a restart the shard drops
-/// its old ring for the new one; frames in flight are lost and TCP sends
-/// them again. The new driver resets the card before it uses it, so the
-/// card no longer writes into the old domain's pages when they go.
+/// to every existing shard (`sockring::frame`): a buffer the shard's domain
+/// pays for, with one capability for each side. On a restart the shard
+/// drops its old ring for the new one; frames in flight are lost and TCP
+/// sends them again. The new driver resets the card before it uses it, so
+/// the card no longer writes into the old domain's pages when they go.
 async fn start_driver() -> Result<Child, Error> {
     let (dom, net) = load_program_with("net", 0, NET_SLICE_MS).await?;
     let up = async {
@@ -948,21 +1173,17 @@ async fn start_driver() -> Result<Child, Error> {
         if b().steer_key == 0 {
             b().steer_key = rt::time() ^ 0x5bd1_e995_0000_0001;
         }
-        for k in 0..b().shards as usize {
-            let s = b().net_shards[k];
-            let mut m = Message::with(tag!("attach"), [0, k as u64, b().steer_key]);
-            m.caps = [client(s, 7), only(net, rights::SEND)];
-            rt::send(net, NO_CAP, &m)?;
-            let (buf, _) = Memory(MEMORY).alloc_buf(b().stack_dom[k], sockring::PAGES as u64).await?;
-            let (buf, copy) = Memory(MEMORY).share(buf, rights::WRITE).await?;
-            grant(s, tag!("fring_attach"), 0, [buf, client(net, 8)])?;
-            grant(net, tag!("ring_attach"), k as u64, [copy, NO_CAP])?;
-        }
         let d = call(net, &Message::new(tag!("init"))).await?;
         b().mac = d.data[0];
         // Frames that arrived before the driver's interrupt was subscribed
         // raised no interrupt: let it look once.
         grant(net, tag!("poll"), 0, [NO_CAP, NO_CAP])?;
+        for k in 0..b().shards as usize {
+            let s = b().net_shards[k];
+            if s != NO_CAP {
+                attach_pair(net, k, s, b().stack_dom[k]).await?;
+            }
+        }
         Ok(NO_CAP)
     };
     match up.await {
@@ -979,6 +1200,9 @@ async fn start_driver() -> Result<Child, Error> {
 /// first resets that ring's connections and forgets it.
 async fn start_web(k: usize) -> Result<Child, Error> {
     let s = b().net_shards[k];
+    if s == NO_CAP {
+        return Err(Error::Dead);
+    }
     call(s, &Message::with(tag!("ring_detach"), [80])).await?;
     let (dom, httpd) = load_program_on("httpd", 0, NET_SLICE_MS, home(k)).await?;
     let up = async {
@@ -997,19 +1221,25 @@ async fn start_web(k: usize) -> Result<Child, Error> {
     }
 }
 
-/// Connect the console driver and the shell, and give the shell its
-/// capabilities.
-fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'static str> {
+/// Start the console driver and give it the UART line and the subscriber
+/// capability. The subscriber goes through the shell's caretaker, so the
+/// same capability reaches a restarted shell.
+fn start_console_driver(console: CapSlot) -> Result<(), &'static str> {
+    let sub = rt::mint(unsafe { SHELL_FORWARD }, 0, rights::SEND).map_err(|_| "shell subscriber")?;
+    grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), sub]).map_err(|_| "start console")
+}
+
+/// Give `shell` in `shell_dom` all its named capabilities.
+fn grant_shell(shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'static str> {
     // Every client gets a badged SEND-only capability: it can neither copy
     // it, re-badge it, nor kill the actor behind it. Capabilities a
     // program passes along as arguments (domains, its own) keep GRANT.
     // The shell holds its own domain for spawning only, so it can neither
     // map memory nor raise its own budget.
-    grant(console, tag!("start"), UART_VA, [only(UART_LINE, rights::SEND), client(shell, 1)]).map_err(|_| "start console")?;
     // The shell finds its capabilities by name (rt::names), so the order
     // of these grants does not matter.
     grant(shell, tag!("start"), b().timebase, [NO_CAP, NO_CAP]).map_err(|_| "start shell")?;
-    named(shell, [(tag!("console"), client(console, 3)), (tag!("report"), only(REPORT, rights::SEND))])?;
+    named(shell, [(tag!("console"), console_client()), (tag!("report"), only(REPORT, rights::SEND))])?;
     named(shell, [(tag!("timer"), only(TIMER, rights::SEND)), (tag!("spawn"), only(SPAWN, rights::SEND))])?;
     named(shell, [(tag!("domain"), only(shell_dom, rights::SPAWN | rights::GRANT)), (tag!("memory"), only(MEMORY, rights::SEND))])?;
     // `ls`, `run` and `crash <service>` go to the root actor, `trace` to
@@ -1026,9 +1256,8 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
     if b().net {
         // `ping`, `netstat` and `netloss` go to the stack; `netstat` and
         // `netloss` to every shard.
-        let sh = b().net_shards;
-        let c = |k: usize| if sh[k] == NO_CAP { NO_CAP } else { client(sh[k], 5) };
-        named(shell, [(tag!("net"), client(b().net_stack, 5)), (tag!("net1"), c(1))])?;
+        let c = |k: usize| if b().net_proxy[k] == NO_CAP { NO_CAP } else { net_client(k, 5) };
+        named(shell, [(tag!("net"), net_client(0, 5)), (tag!("net1"), c(1))])?;
         named(shell, [(tag!("net2"), c(2)), (tag!("net3"), c(3))])?;
         // `push` goes to every web server worker.
         let w = b().web;
@@ -1036,11 +1265,122 @@ fn wire(console: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'st
         named(shell, [(tag!("web"), c(0)), (tag!("web1"), c(1))])?;
         named(shell, [(tag!("web2"), c(2)), (tag!("web3"), c(3))])?;
     }
-    ready(shell).map_err(|_| "ready")?;
-    println!("root: console driver and shell wired up");
+    Ok(())
+}
+
+/// Connect the console driver and the shell, give the shell its
+/// capabilities, and put both under their supervisor.
+fn wire(console: CapSlot, console_dom: CapSlot, shell: CapSlot, shell_dom: CapSlot) -> Result<(), &'static str> {
+    grant_shell(shell, shell_dom)?;
+    start_console_driver(console)?;
     b().shell = shell;
+    ready(shell).map_err(|_| "ready")?;
+    csup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+    csup().adopt(CONSOLE, Child { actor: console, domain: console_dom, publish: NO_CAP }).map_err(|_| "adopt console")?;
+    csup().adopt(SHELL, Child { actor: shell, domain: shell_dom, publish: NO_CAP }).map_err(|_| "adopt shell")?;
+    println!("root: console driver and shell wired up");
     b().booted = true;
     Ok(())
+}
+
+async fn start_console_child(_: usize) -> Result<Child, Error> {
+    let (dom, console) = load_program("console").await?;
+    let up = async {
+        let mmio = core::mem::replace(&mut b().uart_mmio, NO_CAP);
+        // The register capability comes back, for the next restart.
+        b().uart_mmio = Memory(MEMORY).map_mmio(dom, UART_VA, mmio).await?;
+        let target = only(console, rights::SEND | rights::GRANT);
+        if target == NO_CAP {
+            return Err(Error::BadCap);
+        }
+        rt::caretaker::retarget(unsafe { CONSOLE_REVOKE }, target, NO_CAP)?;
+        let _ = rt::drop_cap(target);
+        start_console_driver(console).map_err(|_| Error::BadCap)?;
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: console, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, console, e)),
+    }
+}
+
+async fn start_shell_child(_: usize) -> Result<Child, Error> {
+    let (dom, shell) = load_program("shell").await?;
+    let up = async {
+        grant_shell(shell, dom).map_err(|_| Error::BadCap)?;
+        let target = only(shell, rights::SEND | rights::GRANT);
+        if target == NO_CAP {
+            return Err(Error::BadCap);
+        }
+        rt::caretaker::retarget(unsafe { SHELL_REVOKE }, target, NO_CAP)?;
+        let _ = rt::drop_cap(target);
+        b().shell = shell;
+        ready(shell)?;
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: shell, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, shell, e)),
+    }
+}
+
+async fn start_cs_child(i: usize) -> Result<Child, Error> {
+    if i == CONSOLE {
+        start_console_child(i).await
+    } else {
+        start_shell_child(i).await
+    }
+}
+
+async fn restart_cs(i: usize) {
+    let r = rt::supervisor::start(csup, i, start_cs_child).await;
+    restarted(2, i, r, csup().label(i), csup().restarts(i));
+}
+
+/// Make a running supervised child fault and wait until its supervisor has
+/// brought a replacement up.
+async fn restart_running<const N: usize>(sup: fn() -> &'static mut Supervisor<N>, i: usize) {
+    let before = sup().restarts(i);
+    let actor = sup().actor(i);
+    if actor == NO_CAP || sup().gave_up() {
+        return;
+    }
+    if rt::send(actor, NO_CAP, &Message::new(tag!("crash"))).is_err() {
+        return;
+    }
+    for _ in 0..500 {
+        if sup().restarts(i) > before && sup().up(i) {
+            return;
+        }
+        crate::sessions::sleep_ms(20).await;
+    }
+}
+
+/// After shard `k` is back: restart the built-in peers that lost their
+/// state with the old shard. A web worker is bound to its shard's socket
+/// ring; the echo service and remote shell servers listen on shard 0, and
+/// root's links re-listen and mark their existing links lost.
+async fn after_shard_restart(k: usize) {
+    restart_running(netsup, WEB + k).await;
+    if k == 0 {
+        restart_running(ecosup, 0).await;
+        restart_running(srvsup, TELNETD).await;
+        restart_running(srvsup, SSHD).await;
+        crate::link::shard_restarted();
+    }
+}
+
+async fn restart_shard(i: usize) {
+    let r = rt::supervisor::start(shardsup, i, start_net_shard).await;
+    if r.is_ok() {
+        after_shard_restart(i).await;
+    }
+    restarted(3, i, r, shardsup().label(i), shardsup().restarts(i));
+}
+
+async fn restart_echo(i: usize) {
+    let r = rt::supervisor::start(ecosup, i, start_echod_child).await;
+    restarted(4, i, r, ecosup().label(i), ecosup().restarts(i));
 }
 
 /// `#ready(disk, network)`: the shell may show its prompt.
@@ -1095,14 +1435,23 @@ fn crash(d: &Delivery) {
     let found = match sup().index(label).filter(|_| b().disk) {
         Some(i) => Some((0, i)),
         None => netsup().index(label).filter(|_| b().net).map(|i| (1, i)),
-    };
+    }
+    .or_else(|| csup().index(label).map(|i| (2, i)))
+    .or_else(|| shardsup().index(label).filter(|_| b().net).map(|i| (3, i)))
+    .or_else(|| ecosup().index(label).filter(|_| b().net).map(|i| (4, i)));
     let Some((which, i)) = found else {
-        return refuse(b"no such service (try blk, fs, net, web, web1..web3, ssh)");
+        return refuse(b"no such service (try blk, fs, console, shell, net, web, web1..web3, tcpip, tcpip1..tcpip3, echod, ssh)");
     };
     if b().crash.is_some() {
         return refuse(b"busy");
     }
-    let (actor, gave_up) = if which == 0 { (sup().actor(i), sup().gave_up()) } else { (netsup().actor(i), netsup().gave_up()) };
+    let (actor, gave_up) = match which {
+        0 => (sup().actor(i), sup().gave_up()),
+        1 => (netsup().actor(i), netsup().gave_up()),
+        2 => (csup().actor(i), csup().gave_up()),
+        3 => (shardsup().actor(i), shardsup().gave_up()),
+        _ => (ecosup().actor(i), ecosup().gave_up()),
+    };
     if actor == NO_CAP || gave_up {
         return refuse(b"it is not running");
     }
@@ -1173,6 +1522,54 @@ pub fn handle(d: &'static Delivery) {
     }
     if crate::gui::handle_sup(d) {
         return;
+    }
+    match csup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", csup().label(i), down::name(why));
+            if exec().spawn(restart_cs(i)).is_err() {
+                println!("root: no room to restart {}", csup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", csup().label(i), down::name(why));
+            return;
+        }
+        Event::None => {}
+    }
+    match shardsup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", shardsup().label(i), down::name(why));
+            if exec().spawn(restart_shard(i)).is_err() {
+                println!("root: no room to restart {}", shardsup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", shardsup().label(i), down::name(why));
+            if let Some((_, _, k)) = b.crash.take() {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
+            }
+            return;
+        }
+        Event::None => {}
+    }
+    match ecosup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", ecosup().label(i), down::name(why));
+            if exec().spawn(restart_echo(i)).is_err() {
+                println!("root: no room to restart {}", ecosup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", ecosup().label(i), down::name(why));
+            if let Some((_, _, k)) = b.crash.take() {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
+            }
+            return;
+        }
+        Event::None => {}
     }
     match netsup().handle(d) {
         Event::Restart(i, why) => {

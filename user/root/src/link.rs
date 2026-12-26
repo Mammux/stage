@@ -53,7 +53,7 @@ use rt::println;
 use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::SpawnRequest;
 
-use crate::boot::{admin, b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
+use crate::boot::{admin, b, client, load_program_with, net_client, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
 
 /// In the boot word: run `demo=link`'s checks (kernel `LINK_CHECKS`).
@@ -310,7 +310,10 @@ pub fn start(word: u64) {
 /// Accept links on `PORT`, one message of credit at a time.
 async fn listen() {
     let l = links();
-    l.stack = client(b().net_stack(), 16);
+    if l.stack != NO_CAP {
+        let _ = rt::drop_cap(core::mem::replace(&mut l.stack, NO_CAP));
+    }
+    l.stack = net_client(0, 16);
     let Ok(me) = rt::mint(crate::boot::SELF, ACCEPTS, rights::SEND | rights::GRANT) else { return };
     let mut m = Message::with(tag!("listen"), [PORT as u64, 1]);
     m.caps[0] = me;
@@ -322,6 +325,24 @@ async fn listen() {
             println!("link: {} accepts links on tcp port {}", text(&b().name[..b().name_len]), PORT);
         }
         _ => println!("link: could not listen on tcp port {}", PORT),
+    }
+}
+
+/// The stack's shard 0 was restarted: existing links' connections are
+/// gone, so mark them lost (outbound ones reconnect through the proxy),
+/// and re-listen if this instance was accepting links.
+pub fn shard_restarted() {
+    let was_listening = links().listening;
+    links().listening = false;
+    for i in 0..MAX_LINKS {
+        let state = links().table[i].state;
+        if matches!(state, State::Up | State::Connecting) {
+            lost(i, b"the network stack restarted");
+        }
+    }
+    let _ = rt::drop_cap(core::mem::replace(&mut links().stack, NO_CAP));
+    if was_listening && cx().spawn(listen()).is_err() {
+        println!("link: no room to listen again after the stack restart");
     }
 }
 
@@ -674,7 +695,7 @@ fn run_on(d: &Delivery) {
         return refuse(b"that instance runs no programs for us");
     }
     // A copy of the console with GRANT, so the bridge can export it.
-    let console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).ok() } else { rt::mint(b().console, crate::boot::CLIENT | 23, rights::SEND | rights::GRANT).ok() };
+    let console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).ok() } else { crate::boot::console_grant().ok() };
     let Some(console) = console else { return refuse(b"no console to give it") };
     let Ok(cont) = rt::keep(d.reply) else {
         let _ = rt::drop_cap(console);
@@ -880,7 +901,7 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     let names = b().names().ok_or(Error::BadCap)?;
     let send = |m: Message| rt::send(ctl, NO_CAP, &m).map(|_| ());
     let [name0, name1] = pack_name(&b().name[..b().name_len]);
-    let stack = if mode == ACCEPT { conn } else { client(b().net_stack(), 16) };
+    let stack = if mode == ACCEPT { conn } else { net_client(0, 16) };
     send(Request::Start { timebase: b().timebase, mode, addr: a, name0, name1, stack, timer: only(TIMER, rights::SEND) }.encode().message)?;
     // With GRANT, so copied: ours go after.
     let (spawn, own) = (only(SPAWN, rights::SEND), only(dom, rights::SPAWN | rights::GRANT));
@@ -1051,7 +1072,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let run = rt::nameserver::lookup(registry, tag!("run"), false).await.map_err(|_| "run not found")?;
     let missing = call_buf(run, &Message::new(tag!("run")), b"nosuch").await.map_err(|_| "run nosuch failed")?;
     let refused = missing.tag == tag!("failed");
-    let console = rt::mint(b().console, crate::boot::CLIENT | 22, rights::SEND | rights::GRANT).map_err(|_| "no console to give")?;
+    let console = crate::boot::console_grant().map_err(|_| "no console to give")?;
     let mut m = Message::new(tag!("run"));
     m.caps[0] = console;
     let exited = |r: &Result<rt::exec::Reply, CallError>| matches!(r.as_ref().map(|d| rt::program::Response::decode(d, &[])), Ok(Ok(rt::program::Response::Exited { code: 0 })));

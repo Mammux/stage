@@ -654,7 +654,7 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     let n = decimal(cols.max(1) as u64, &mut args);
     args[n] = b' ';
     let n = n + 1 + decimal(rows.max(1) as u64, &mut args[n + 1..]);
-    let console = crate::boot::client(b().console, 10);
+    let console = crate::boot::console_client();
     let start = rt::program::Request::Start { console, timebase: b().timebase, args: &args[..n] }.encode();
     rt::send_buf(term, NO_CAP, &start.message, start.payload).map_err(|_| "start term")?;
     // Ready once its shell has greeted it (in a window: it opens its

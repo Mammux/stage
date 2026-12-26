@@ -159,6 +159,12 @@ impl<const N: usize> Supervisor<N> {
         self.kids[i].child.map_or(NO_CAP, |c| c.actor)
     }
 
+    /// Whether child `i` is up and monitored (its replacement has been
+    /// adopted, not merely started after a `#down`).
+    pub fn up(&self, i: usize) -> bool {
+        self.kids[i].child.is_some() && self.kids[i].watch != 0
+    }
+
     /// Times child `i` has been restarted.
     pub fn restarts(&self, i: usize) -> u64 {
         self.kids[i].restarts

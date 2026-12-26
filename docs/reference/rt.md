@@ -241,7 +241,8 @@ program is a conversation: a domain, its pages, an actor, setup
 messages). `rt::supervisor::start` runs it and adopts the child: it
 monitors the child's actor and publishes the child's client capability
 under its label in the name server. Every delivery goes to
-`Supervisor::handle`; a child's `#down` gives `Event::Restart(i)` and the
+`Supervisor::handle`; `Supervisor::up(i)` says whether a child is up and
+monitored; a child's `#down` gives `Event::Restart(i)` and the
 actor runs `start` for that child only (one for one). More than
 `intensity` restarts within `period` gives `Event::GaveUp`: every name is
 withdrawn and every child stopped. A child with a domain of its own gets

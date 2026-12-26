@@ -294,6 +294,12 @@ fn just_exit() -> Vec<u8> {
     b"exit\r".to_vec()
 }
 
+/// `exit` with a newline, for the care test whose host typing also uses
+/// newlines (QEMU's serial input on the test hosts accepts both).
+fn newline_exit() -> Vec<u8> {
+    b"exit\n".to_vec()
+}
+
 /// A line, then a 3000-byte burst to cause an interrupt storm, then `q`.
 fn echo_input() -> Vec<u8> {
     let mut v = b"hello stage\r".to_vec();
@@ -2014,6 +2020,15 @@ const TESTS: &[Test] = &[
         net: None,
     },
     Test {
+        args: "demo=net care",
+        secs: 60,
+        input: newline_exit,
+        expect: "console is back (restart 1)|shell is back (restart 1)|tcpip is back (restart 1)|host: supervise: console, shell and tcpip restarted; HTTP answered after the shard restart\n|supervision done",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", talk_supervise)),
+    },
+    Test {
         args: "demo=net",
         secs: 60,
         input: net_input,
@@ -2306,6 +2321,44 @@ fn main() {
             exit(2);
         }
     }
+}
+
+/// `demo=net care`: crash the console driver, the console shell and the
+/// stack's first shard from the shell, then check that the web server's
+/// worker reattached to the new shard and answers HTTP through the
+/// preserved client capability.
+fn talk_supervise(port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{Read, Write};
+    let mut out = String::from("\n");
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: supervise: {name}{}\n", if ok { "" } else { " FAILED" }));
+    type_(b"crash console\n");
+    std::thread::sleep(Duration::from_secs(3));
+    type_(b"crash shell\n");
+    std::thread::sleep(Duration::from_secs(5));
+    type_(b"crash tcpip\n");
+    let http = http_port(port);
+    let mut answered = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", http)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"GET / HTTP/1.0\r\nHost: stage\r\n\r\n");
+            let mut buf = Vec::new();
+            if s.read_to_end(&mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("200 OK") && text.contains("Stage") {
+                    answered = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    step("console, shell and tcpip restarted; HTTP answered after the shard restart", answered, &mut out);
+    if answered {
+        type_(b"echo supervision done\n");
+    }
+    out
 }
 
 /// Talk to the guest's echo service through the forwarded port: a line
