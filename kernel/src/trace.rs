@@ -13,27 +13,33 @@
 //! Interrupts reach actors as notification bits; their delivery is recorded
 //! as an event from [`IRQ`], which starts a causal chain.
 //!
-//! Rings are fixed per hart and written only by their hart (sends happen in
-//! handlers or syscalls, never inside an interrupt that could nest), so a
-//! record is a few stores. Recording is off unless enabled (boot argument
-//! `trace=on`, or the trace service's `#start`), and then only for actors
-//! in domains whose `traced` flag is set (all, by default; spawn
-//! `#trace(on)` with a domain cap changes it). When off it costs one branch
-//! per send. The trace service's `#dump` prints the rings over the UART; so
-//! does a kernel panic. `cargo xtask trace` turns the dump into a graph.
+//! Each hart writes its own log in fixed-size chunks, so a long run keeps
+//! every event: wrapping allocates another chunk instead of overwriting
+//! the oldest. Sends happen in handlers or syscalls, never inside an
+//! interrupt that could nest, so a record is a few stores. Recording is
+//! off unless enabled (boot argument `trace=on`, or the trace service's
+//! `#start`), and then only for actors in domains whose `traced` flag is
+//! set (all, by default) and, if any, the selected actors of the trace
+//! service's filter. When off it costs one branch per send. The trace
+//! service's `#dump` prints the logs over the UART; so does a kernel
+//! panic. `cargo xtask trace` turns the dump into a graph.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 
-use spin::Once;
+use spin::{Mutex, Once};
 
 use crate::actor::ActorId;
 use crate::sched::{self, Hart};
 
-/// Events kept per hart; older ones are overwritten.
+/// Events kept in each chunk of a hart's log. Older chunks are kept when
+/// the log grows past this.
 pub const RING: usize = 4096;
+/// At most this many actors in a trace filter.
+pub const FILTER_MAX: usize = 16;
 /// The pseudo-sender of notification deliveries (interrupts and alarms).
 pub const IRQ: u64 = u64::MAX;
 
@@ -57,14 +63,116 @@ pub struct Event {
     pub data0: u64,
 }
 
-struct Ring {
-    head: AtomicUsize,
+/// A fixed chunk of events. Chunks are allocated once and reused after
+/// `#start` or `#dump` empties a log, so resetting never frees memory a
+/// reader might still follow.
+struct Chunk {
     events: UnsafeCell<Box<[Event]>>,
+    next: AtomicPtr<Chunk>,
 }
 
-// SAFETY: only the owning hart writes its ring; dumps read it while
-// recording is paused.
+impl Chunk {
+    fn new() -> *mut Chunk {
+        Box::into_raw(Box::new(Chunk {
+            events: UnsafeCell::new(alloc::vec![Event::default(); RING].into_boxed_slice()),
+            next: AtomicPtr::new(ptr::null_mut()),
+        }))
+    }
+}
+
+struct Ring {
+    head: AtomicUsize,
+    first: AtomicPtr<Chunk>,
+}
+
+// SAFETY: only the owning hart writes its log and adds chunks (chunk
+// pointers are never freed or moved); dumps and snapshots read chunks
+// whose next pointer was published before head moved past them, and a
+// slot being written can only read as torn.
 unsafe impl Sync for Ring {}
+
+impl Ring {
+    fn new() -> Ring {
+        Ring { head: AtomicUsize::new(0), first: AtomicPtr::new(Chunk::new()) }
+    }
+
+    /// The chunk holding event `idx`, allocating chunks up to it if this
+    /// run is longer than any before. Only the owning hart calls this.
+    fn chunk_for(&self, idx: usize) -> &Chunk {
+        let mut p = self.first.load(Relaxed);
+        for _ in 0..idx {
+            let next = unsafe { (*p).next.load(Relaxed) };
+            p = if next.is_null() {
+                let c = Chunk::new();
+                unsafe { (*p).next.store(c, Release) };
+                c
+            } else {
+                next
+            };
+        }
+        unsafe { &*p }
+    }
+
+    /// Visit events `from..to` in order. A missing chunk ends the walk.
+    fn visit(&self, from: usize, to: usize, mut f: impl FnMut(Event)) {
+        let mut base = 0usize;
+        let mut p = self.first.load(Acquire);
+        while base < to && !p.is_null() {
+            let end = base + RING;
+            let lo = from.max(base);
+            let hi = to.min(end);
+            if lo < hi {
+                // SAFETY: recording may run on the owning hart; as in the
+                // fixed ring a slot being written reads as torn.
+                let events = unsafe { &*(*p).events.get() };
+                for i in lo..hi {
+                    f(unsafe { ptr::read_volatile(&events[i - base]) });
+                }
+            }
+            base = end;
+            p = unsafe { (*p).next.load(Acquire) };
+        }
+    }
+}
+
+struct Filter {
+    ids: [u64; FILTER_MAX],
+    len: usize,
+}
+
+impl Filter {
+    const fn new() -> Filter {
+        Filter { ids: [0; FILTER_MAX], len: 0 }
+    }
+
+    fn add(&mut self, actor: u64) -> usize {
+        if actor != 0 && !self.ids[..self.len].contains(&actor) && self.len < FILTER_MAX {
+            self.ids[self.len] = actor;
+            self.len += 1;
+        }
+        self.len
+    }
+
+    fn remove(&mut self, actor: u64) -> usize {
+        if let Some(i) = self.ids[..self.len].iter().position(|&a| a == actor) {
+            self.ids[i..self.len].rotate_left(1);
+            self.len -= 1;
+        }
+        self.len
+    }
+
+    fn clear(&mut self) -> usize {
+        self.len = 0;
+        0
+    }
+
+    fn matches(&self, e: &Event) -> bool {
+        self.ids[..self.len].iter().any(|&a| a != 0 && (a == e.sender || a == e.target || a == e.reply))
+    }
+}
+
+static FILTER: Mutex<Filter> = Mutex::new(Filter::new());
+static FILTER_LEN: AtomicUsize = AtomicUsize::new(0);
 
 /// What the hart is running now: the seq of the message being handled and
 /// the handler's actor, or 0.
@@ -81,12 +189,7 @@ pub static ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Allocate the rings, one per hart. Tracing is enabled at boot if `on`.
 pub fn init(harts: usize, on: bool) {
-    RINGS.call_once(|| {
-        (0..harts)
-            .map(|_| Ring { head: AtomicUsize::new(0), events: UnsafeCell::new(alloc::vec![Event::default(); RING].into_boxed_slice()) })
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-    });
+    RINGS.call_once(|| (0..harts).map(|_| Ring::new()).collect::<Vec<_>>().into_boxed_slice());
     ENABLED.store(on, SeqCst);
 }
 
@@ -141,6 +244,9 @@ pub fn send(hart: &Hart, seq: u64, target: ActorId, reply: Option<ActorId>, tag:
         answers,
         data0,
     };
+    if FILTER_LEN.load(Relaxed) != 0 && !FILTER.lock().matches(&e) {
+        return;
+    }
     push(hart, e);
 }
 
@@ -150,6 +256,9 @@ pub fn notify(hart: &Hart, seq: u64, target: ActorId, bits: u64) {
         return;
     }
     let e = Event { seq, cause: 0, sender: IRQ, target: who(target), reply: 0, tag: abi::tag!("notify"), answers: 0, data0: bits };
+    if FILTER_LEN.load(Relaxed) != 0 && !FILTER.lock().matches(&e) {
+        return;
+    }
     push(hart, e);
 }
 
@@ -157,35 +266,39 @@ fn push(hart: &Hart, e: Event) {
     let Some(rings) = RINGS.get() else { return };
     let r = &rings[hart.id];
     let i = r.head.load(Relaxed);
-    // SAFETY: only this hart writes its ring.
-    unsafe { (*r.events.get())[i % RING] = e };
+    let chunk = r.chunk_for(i / RING);
+    // SAFETY: only this hart writes its log; chunks are never freed.
+    unsafe { (*chunk.events.get())[i % RING] = e };
     r.head.store(i + 1, Release);
 }
 
-/// Print every ring over the UART, oldest event first, and empty them.
+/// Empty every log, keeping its chunks for reuse.
+fn clear() {
+    if let Some(rings) = RINGS.get() {
+        for r in rings.iter() {
+            r.head.store(0, Release);
+        }
+    }
+}
+
+/// Print every log over the UART, oldest event first, and empty them.
 /// Recording is paused meanwhile. Returns the number of events printed.
 pub fn dump() -> usize {
     let was = ENABLED.swap(false, SeqCst);
     let Some(rings) = RINGS.get() else { return 0 };
     let mut n = 0;
     crate::kprintln!("TRACE BEGIN {} hart(s)", rings.len());
-    for (h, r) in rings.iter().enumerate() {
+    for r in rings.iter() {
         let head = r.head.load(Acquire);
-        let start = head.saturating_sub(RING);
         // SAFETY: recording is paused; at worst a hart that was mid-record
         // finishes one store.
-        let events = unsafe { &*r.events.get() };
-        for i in start..head {
-            let e = events[i % RING];
+        r.visit(0, head, |e| {
             crate::kprintln!(
                 "TRACE {:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
                 e.seq, e.cause, e.sender, e.target, e.reply, e.tag, e.answers, e.data0
             );
             n += 1;
-        }
-        if head > RING {
-            crate::kprintln!("TRACE LOST hart {} {}", h, head - RING);
-        }
+        });
         r.head.store(0, Release);
     }
     names();
@@ -226,20 +339,17 @@ fn flows(cursors: &mut Vec<usize>) -> Vec<abi::snapshot::Flow> {
         if head < *cursor {
             *cursor = 0;
         }
-        let events = r.events.get();
-        for i in (*cursor).max(head.saturating_sub(RING))..head {
-            // SAFETY: the ring is never freed; a slot its hart is writing
-            // now reads as a torn event, which only miscounts one flow.
-            let e = unsafe { core::ptr::read_volatile(&(&*events)[i % RING]) };
+        let from_i = *cursor;
+        r.visit(from_i, head, |e| {
             if e.seq == 0 && e.target == 0 {
-                continue;
+                return;
             }
             let (from, to) = (dom(e.sender), dom(e.target));
             match out.iter_mut().find(|f| f.from == from && f.to == to) {
                 Some(f) => f.count += 1,
                 None => out.push(Flow { from, to, count: 1 }),
             }
-        }
+        });
         *cursor = head;
     }
     out.sort_unstable_by(|a, b| b.count.cmp(&a.count).then(a.from.cmp(&b.from)).then(a.to.cmp(&b.to)));
@@ -322,14 +432,18 @@ fn snapshot(first: usize, record: bool, cursors: &mut Vec<usize>) -> alloc::boxe
     buf.into_boxed_slice()
 }
 
-/// Behaviour of the trace service: `#start` (empty the rings and record),
-/// `#stop`, `#dump` (print the rings and empty them; answers `#ok(events)`)
-/// and `#snapshot(first, record)` (the system monitor's view, answered
-/// `#snapshot` with an `abi::snapshot` payload).
+/// Behaviour of the trace service: `#start` (empty the logs and record),
+/// `#stop`, `#dump` (print the logs and empty them; answers `#ok(events)`),
+/// `#filter(actor, add)` (add or remove an actor in the filter; actor 0
+/// clears it; answers `#ok(count)`) and `#snapshot(first, record)` (the
+/// system monitor's view, answered `#snapshot` with an `abi::snapshot`
+/// payload).
 ///
-/// Only `#snapshot` is open to a badged capability: the root actor gives
-/// the monitor app one, so it can watch the system without stopping,
-/// dumping or clearing the trace.
+/// A filter selects events where a chosen actor is the sender, target or
+/// reply target; an empty filter records all actors. Only `#snapshot` is
+/// open to a badged capability: the root actor gives the monitor app one,
+/// so it can watch the system without stopping, dumping or clearing the
+/// trace.
 pub fn behaviour() -> impl FnMut(&mut crate::actor::Ctx, crate::actor::Envelope) + Send {
     use abi::{tag, Error, Message};
     let mut cursors: Vec<usize> = Vec::new();
@@ -346,12 +460,10 @@ pub fn behaviour() -> impl FnMut(&mut crate::actor::Ctx, crate::actor::Envelope)
         }
         let n = match env.msg.tag {
             t if t == tag!("start") => {
-                if let Some(rings) = RINGS.get() {
-                    for r in rings.iter() {
-                        r.head.store(0, Release);
-                    }
-                }
+                let was = ENABLED.swap(false, SeqCst);
+                clear();
                 ENABLED.store(true, SeqCst);
+                let _ = was;
                 0
             }
             t if t == tag!("stop") => {
@@ -359,6 +471,20 @@ pub fn behaviour() -> impl FnMut(&mut crate::actor::Ctx, crate::actor::Envelope)
                 0
             }
             t if t == tag!("dump") => dump(),
+            t if t == tag!("filter") => {
+                let actor = env.msg.data[0];
+                let add = env.msg.data[1] != 0;
+                let mut f = FILTER.lock();
+                let n = if actor == 0 {
+                    f.clear()
+                } else if add {
+                    f.add(actor)
+                } else {
+                    f.remove(actor)
+                };
+                FILTER_LEN.store(n, Release);
+                n
+            }
             _ => return,
         };
         let _ = cx.reply(&mut env, Message::with(tag!("ok"), [n as u64]));

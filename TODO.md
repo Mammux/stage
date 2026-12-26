@@ -48,11 +48,6 @@ when a change leaves something out or an idea for later comes up.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 
-## Trace
-
-* No per-actor trace filters, and the oldest events are overwritten when
-  a ring wraps.
-
 ## Storage
 
 * Compaction moves one file at a time into a free run; a file larger

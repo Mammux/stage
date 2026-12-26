@@ -68,15 +68,17 @@ disabled when it fires and enabled again by `#ack`; `#mask` and
 
 ## Trace service
 
-`#start`, `#stop` and `#dump` (print every ring over the UART), and
-`#snapshot(first, record)` for the system monitor: answered `#snapshot`
-with a payload in the `abi::snapshot` layout (harts, domains from number
-`first` on, and in the first part the messages between domains since the
-last snapshot); `record` (1) turns recording on if it is off. Only
-`#snapshot` works through a badged capability: the others answer
-`#error(BadCap)` there, so the root actor can give the monitor app a
-capability (badge `abi::snapshot::OBSERVER`) that watches without
-stopping, dumping or clearing the trace. See
+`#start`, `#stop` and `#dump` (print every log over the UART),
+`#filter(actor, add)` (add or remove an actor in the per-actor filter;
+actor 0 clears it; answered `#ok(count)`), and `#snapshot(first, record)`
+for the system monitor: answered `#snapshot` with a payload in the
+`abi::snapshot` layout (harts, domains from number `first` on, and in
+the first part the messages between domains since the last snapshot);
+`record` (1) turns recording on if it is off. Only `#snapshot` works
+through a badged capability: the others answer `#error(BadCap)` there,
+so the root actor can give the monitor app a capability (badge
+`abi::snapshot::OBSERVER`) that watches without stopping, dumping,
+filtering or clearing the trace. See
 [subsystems/trace.md](../subsystems/trace.md).
 
 ## Notices from the kernel

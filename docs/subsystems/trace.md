@@ -7,8 +7,9 @@ How to use the trace is in [guide/tracing.md](../guide/tracing.md).
 
 Every send is recorded as the paper's event
 `[seq, cause, sender, target, reply, tag]`, plus the request a reply
-answers and the first data word, in a ring of 4,096 events per hart that
-only that hart writes.
+answers and the first data word, in a log of 4,096-event chunks per hart
+that only that hart writes. When a chunk fills, another is allocated, so
+a long run keeps every event instead of overwriting the oldest.
 
 * `seq` is the envelope's `(hart << 56) | counter`, so there is no global
   clock.
@@ -24,9 +25,14 @@ only that hart writes.
 
 Recording is off until the trace service's `#start` or the boot argument
 `trace=on`, and then covers domains whose `traced` flag is set (all, by
-default). When off, a send pays one branch: the round-trip benchmark is
-within noise of a kernel without the trace. `#dump` prints the rings over
-the UART, and a kernel panic does too.
+default). A filter selects actors: `#filter(actor, add)` adds or removes
+an actor encoded as `(domain << 32) | actor index`, `actor` 0 clears the
+filter, and an event is kept when its sender, target or reply target is
+a selected actor. An empty filter keeps every actor; the filter persists
+across `#start` and `#stop`. When off, a send pays one branch: the
+round-trip benchmark is within noise of a kernel without the trace.
+`#dump` prints the logs over the UART, and a kernel panic does too.
+`#start` and `#dump` empty the logs but keep their chunks for reuse.
 
 ## Turning a dump into graphs
 
@@ -63,8 +69,8 @@ writer and a reader tested against each other on the host:
 * **Flows.** In the part whose `first` is 0: messages from one domain to
   another (interrupts as `u32::MAX`) among the events recorded since the
   last snapshot, the busiest 24. The trace service keeps a cursor per
-  ring; a ring emptied by `#start` or `#dump` starts again from 0. The
-  rings are read while their harts write, so an event being written can
+  log; a log emptied by `#start` or `#dump` starts again from 0. The
+  logs are read while their harts write, so an event being written can
   be miscounted; the dump's rules are unchanged.
 
 Through a badged capability (the monitor app's) only `#snapshot` is
@@ -73,5 +79,8 @@ flows otherwise, and `trace off` in the admin shell still stops it.
 
 ## Limits
 
-No per-actor trace filters; the oldest events are overwritten when a ring
-wraps, so a long run keeps only its tail.
+A log grows by one 256 KiB chunk per 4,096 events on a hart while
+recording is on and is not reclaimed until the kernel restarts, so a
+long trace with a filter that matches everything can use a lot of kernel
+heap. The filter matches actor IDs only; it does not follow causal chains
+across actors.

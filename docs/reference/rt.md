@@ -21,10 +21,13 @@ in [protocols.md](protocols.md).
 * `rt::calendar::civil(unix_seconds)` breaks a time down into date, weekday
   and time of day; `now_ns(epoch_ns, timebase)` is the wall clock for a
   program given the epoch in `#clock` (`rt::program::Gui`).
-* `rt::trace::Tracer(cap).snapshot(first, record, buf)` copies one part
-  of the trace service's `#snapshot` into `buf`, to read with
+* `rt::trace::Tracer(cap).filter(actor, add)` adds or removes an actor
+  from the per-actor trace filter (actor 0 clears it), returning the
+  filter's actor count; `snapshot(first, record, buf)` copies one part of
+  the trace service's `#snapshot` into `buf`, to read with
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
-  capability the root actor gives the monitor app for it.
+  capability the root actor gives the monitor app for it (only
+  `#snapshot` works through that badged capability).
 * `rt::manifest!(workers, timer, window, shells, observe, data,
   dir("www"), service("net"), listen(7000), provide("amqp"))` declares what a disk program needs (any of them, in any
   order); the root actor grants exactly that before `#start`

@@ -14,6 +14,10 @@ crate::messages! {
         Stop("stop") {},
         /// Print the rings over the UART and empty them.
         Dump("dump") {},
+        /// Add (`add` 1) or remove (`add` 0) an actor (`(domain << 32) |
+        /// actor index`, as in a dump) from the trace filter; actor 0
+        /// clears the filter. Answers `#ok(count)` with the filter size.
+        Filter("filter") { word actor @ 0, word add @ 1 },
         /// Harts, domains from number `first` on, and (when `first` is 0)
         /// the flows between domains since the last snapshot. `record` (1)
         /// turns recording on if it is off; it never turns it off.
@@ -24,7 +28,8 @@ crate::messages! {
 crate::messages! {
     /// Answers from the trace service.
     pub reply enum TraceReply {
-        /// `#dump`: the events printed (0 for `#start` and `#stop`).
+        /// `#dump`: the events printed; `#filter`: the filter size (0
+        /// for `#start` and `#stop`).
         Ok("ok") { word events @ 0 },
         /// `#snapshot`: an `abi::snapshot` payload.
         Snapshot("snapshot") {},
@@ -43,6 +48,8 @@ mod tests {
     fn requests_keep_the_kernel_layouts() {
         let w = TraceRequest::Snapshot { first: 26, record: 1 }.encode();
         assert_eq!((w.message.tag, &w.message.data[..2]), (tag!("snapshot"), &[26, 1][..]));
+        let w = TraceRequest::Filter { actor: (3 << 32) | 7, add: 1 }.encode();
+        assert_eq!((w.message.tag, &w.message.data[..2]), (tag!("filter"), &[(3 << 32) | 7, 1][..]));
         assert_eq!(TraceRequest::Dump.encode().message.tag, tag!("dump"));
     }
 }

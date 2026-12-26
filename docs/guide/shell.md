@@ -35,6 +35,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `spin` | starts a helper that never returns; the kernel kills it after its slice | |
 | `names` | lists the name server's entries | admin |
 | `trace on\|off\|dump` | drives the event trace ([tracing.md](tracing.md)) | admin |
+| `trace filter [dD.aI\|-dD.aI\|clear]` | keeps only events involving the selected actors (empty filter: all) | admin |
 | `ping [address]` | ICMP echo, to the gateway 10.0.2.2 by default | network |
 | `netstat` | frames, connections, retransmissions and rings, summed over the stack shards | network |
 | `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
