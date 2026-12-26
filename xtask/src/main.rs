@@ -2006,7 +2006,7 @@ const TESTS: &[Test] = &[
         args: "demo=net",
         secs: 60,
         input: net_input,
-        expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed|bytes, routed to its own capability|1 connection(s) routed to a holder of their own, 0 route(s) in use|refused #lossy: true, answers #stats: true",
+        expect: "host: tcp echo ok|host: udp echo ok|host: program udp ok|host: program dns ok|udp answer from the host|nc: stage.test is 203.0.113.7|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed|bytes, routed to its own capability|1 connection(s) routed to a holder of their own, 0 route(s) in use|refused #lossy: true, answers #stats: true",
         ready: "stage> ",
         check: None,
         net: Some(("netloss 10\r", "netloss: dropping", net_check)),
@@ -2300,7 +2300,7 @@ fn main() {
 /// Talk to the guest's echo service through the forwarded port: a line
 /// over TCP (then close and wait for the guest to close too) and a
 /// datagram over UDP. Returns what to add to the output.
-fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+fn net_check(port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     const BULK: usize = 64 * 1024;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream, UdpSocket};
@@ -2355,6 +2355,52 @@ fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
         Ok(got) if got == msg => report.push_str("host: udp echo ok\n"),
         Ok(got) => report.push_str(&format!("host: udp echo returned {:?}\n", String::from_utf8_lossy(&got))),
         Err(e) => report.push_str(&format!("host: udp echo failed: {e}\n")),
+    }
+    // A program's UDP socket: `run nc -u` sends to a host socket, which
+    // answers, and `nc` prints the answer.
+    let program_udp = (|| -> std::io::Result<Vec<u8>> {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let host_port = s.local_addr()?.port();
+        type_(format!("run nc -u 10.0.2.2 {host_port} hello from the program\r").as_bytes());
+        let mut buf = [0u8; 256];
+        let (n, from) = s.recv_from(&mut buf)?;
+        s.send_to(b"udp answer from the host", from)?;
+        Ok(buf[..n].to_vec())
+    })();
+    match program_udp {
+        Ok(got) if got == b"hello from the program" => report.push_str("host: program udp ok\n"),
+        Ok(got) => report.push_str(&format!("host: program udp returned {:?}\n", String::from_utf8_lossy(&got))),
+        Err(e) => report.push_str(&format!("host: program udp failed: {e}\n")),
+    }
+    // A program's DNS resolver: answer its A query from a host socket.
+    let program_dns = (|| -> std::io::Result<()> {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let host_port = s.local_addr()?.port();
+        type_(format!("run nc resolve 10.0.2.2 {host_port} stage.test\r").as_bytes());
+        let mut q = [0u8; 512];
+        let (n, from) = s.recv_from(&mut q)?;
+        let q = &q[..n];
+        let mut at = 12;
+        while at < q.len() && q[at] != 0 {
+            at += 1 + q[at] as usize;
+        }
+        let question = q.get(12..at + 5).ok_or_else(|| std::io::Error::other("malformed DNS question"))?;
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&q[..2]);
+        reply.extend_from_slice(&0x8180u16.to_be_bytes()); // response, no error
+        reply.extend_from_slice(&1u16.to_be_bytes()); // one question
+        reply.extend_from_slice(&1u16.to_be_bytes()); // one answer
+        reply.extend_from_slice(&[0; 4]); // authority, additional
+        reply.extend_from_slice(question);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        s.send_to(&reply, from)?;
+        Ok(())
+    })();
+    match program_dns {
+        Ok(()) => report.push_str("host: program dns ok\n"),
+        Err(e) => report.push_str(&format!("host: program dns failed: {e}\n")),
     }
     report
 }

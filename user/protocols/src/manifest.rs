@@ -22,7 +22,7 @@
 //!
 //! | name  | the program gets                                                |
 //! |-------|-----------------------------------------------------------------|
-//! | `net` | the TCP/IP stack, for `#connect` and `#ping` only (`rt::net`)   |
+//! | `net` | the TCP/IP stack: `#connect`, `#ping`, bound UDP and DNS (`rt::net`) |
 //! | `amqp`| a session of the AMQP broker `amqpd` (`rt::amqp`), if it runs  |
 //!
 //! A service a program provides ([`PROVIDED`]) comes from the last

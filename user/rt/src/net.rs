@@ -2,11 +2,11 @@
 //! whose manifest lists `service("net")`.
 //!
 //! The root actor grants such a program a client capability to the
-//! stack that may only `#connect` and `#ping` (tcpip's `PROGRAM_BADGE`),
-//! and a capability to the program itself (badge
-//! `protocols::program::SERVICE_EVENTS`) for its connections' events;
-//! [`Caps::net`](crate::program::Caps::net) puts them together as a
-//! [`Net`].
+//! stack that may `#connect`, `#ping`, open bound UDP sockets and resolve
+//! DNS names (tcpip's `PROGRAM_BADGE`), and a capability to the program
+//! itself (badge `protocols::program::SERVICE_EVENTS`) for its
+//! connections' and datagrams' events; [`Caps::net`](crate::program::Caps::net)
+//! puts them together as a [`Net`].
 //!
 //! * [`Net::ping`] asks for one ICMP echo.
 //! * [`Net::connect`] opens a TCP connection from an ephemeral port and
@@ -16,6 +16,14 @@
 //!   stack lets a program have 16 connections open at once.
 //! * [`Conn::write`] queues bytes (`Full` past 16 KiB waiting: wait for
 //!   [`Inbox::sent`]), [`Conn::close`] sends FIN.
+//! * [`Net::udp`] binds a UDP socket to an ephemeral port and
+//!   [`Net::udp_on`] to a chosen one; [`Udp::send`] sends a datagram and
+//!   [`Udp::close`] releases the port. Datagrams arrive in the handler as
+//!   `#datagram`; [`datagram`] borrows one and a [`UdpInbox`] keeps the
+//!   latest for a task.
+//! * [`Net::resolve`] asks the stack's DNS server (10.0.2.3 on QEMU's
+//!   user network) for the IPv4 address of a host name;
+//!   [`Net::resolve_at`] asks another server.
 //!
 //! Flow control is the stack's credit (`docs/subsystems/network.md`): the
 //! stack sends a connection's bytes only while the program has room for
@@ -110,6 +118,158 @@ impl Net {
         }
         let cap = crate::keep(d.caps[0])?;
         Ok(Conn { cap, badge: d.data[3], ip: d.data[1] as u32, port: d.data[2] as u16 })
+    }
+
+    /// Bind a UDP socket to an ephemeral port (49152 and up).
+    pub async fn udp(&self) -> Result<Udp, Error> {
+        self.udp_on(0).await
+    }
+
+    /// Bind a UDP socket to `port` (0 picks an ephemeral one, returned
+    /// in [`Udp::port`]). A program may bind ports 1024 and up.
+    pub async fn udp_on(&self, port: u16) -> Result<Udp, Error> {
+        let mut m = Message::with(tag!("bind"), [port as u64]);
+        m.caps[0] = self.events;
+        let d = crate::exec::call(self.stack, &m).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        let bound = if d.data[0] != 0 { d.data[0] as u16 } else { port };
+        Ok(Udp { stack: self.stack, port: bound })
+    }
+
+    /// Resolve an IPv4 address through the stack's DNS server (10.0.2.3
+    /// on QEMU's user network). `Dead` if there is no A record or no
+    /// answer within 3 s; `BadAddr` for an invalid host name; `Full`
+    /// with four questions already in flight.
+    pub async fn resolve(&self, name: &str) -> Result<u32, Error> {
+        self.resolve_at(0, 0, name).await
+    }
+
+    /// Like [`resolve`](Self::resolve), through the DNS server at
+    /// `server:port` (`0` for the stack's default server and port 53).
+    pub async fn resolve_at(&self, server: u32, port: u16, name: &str) -> Result<u32, Error> {
+        let m = Message::with(tag!("resolve"), [server as u64, port as u64]);
+        let d = crate::exec::call_buf(self.stack, &m, name.as_bytes()).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadAddr);
+        }
+        Ok(d.data[0] as u32)
+    }
+}
+
+/// A bound UDP socket: its local port and the stack capability it was
+/// bound through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Udp {
+    pub stack: CapSlot,
+    pub port: u16,
+}
+
+impl Udp {
+    /// Send one datagram to `ip:port`. The payload is at most 1472 bytes
+    /// (longer data is cut there, as on any IPv4 datagram without
+    /// fragments).
+    pub async fn send(&self, ip: u32, port: u16, data: &[u8]) -> Result<(), Error> {
+        let m = Message::with(tag!("sendto"), [ip as u64, port as u64, self.port as u64]);
+        crate::exec::call_buf(self.stack, &m, data).await?;
+        Ok(())
+    }
+
+    /// Release the local port.
+    pub async fn close(self) -> Result<(), Error> {
+        crate::exec::call(self.stack, &Message::with(tag!("unbind"), [self.port as u64])).await?;
+        Ok(())
+    }
+}
+
+/// A received UDP datagram, borrowed from the delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Datagram<'a> {
+    pub ip: u32,
+    pub port: u16,
+    pub local_port: u16,
+    pub data: &'a [u8],
+}
+
+/// The datagram `d` is, if it is one delivered to this program's events
+/// capability.
+pub fn datagram(d: &Delivery) -> Option<Datagram<'_>> {
+    if d.badge != SERVICE_EVENTS || d.tag != tag!("datagram") {
+        return None;
+    }
+    Some(Datagram {
+        ip: d.data[0] as u32,
+        port: d.data[1] as u16,
+        local_port: d.data[2] as u16,
+        // SAFETY: the payload belongs to this delivery.
+        data: unsafe { d.payload() },
+    })
+}
+
+/// The latest datagram for one UDP socket, kept for a task. Call
+/// [`take`](Self::take) in the handler and wake the task; [`read`](Self::read)
+/// copies it out. Up to `N` bytes of a datagram are kept (choose at least
+/// 1472 to keep every datagram whole).
+pub struct UdpInbox<const N: usize> {
+    local: u16,
+    from: u32,
+    from_port: u16,
+    len: usize,
+    buf: [u8; N],
+    ready: bool,
+    pub lost: u64,
+}
+
+impl<const N: usize> UdpInbox<N> {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> UdpInbox<N> {
+        UdpInbox { local: 0, from: 0, from_port: 0, len: 0, buf: [0; N], ready: false, lost: 0 }
+    }
+
+    /// Take datagrams for `udp`'s local port from now on (and forget any
+    /// earlier socket's).
+    pub fn attach(&mut self, udp: Udp) {
+        *self = UdpInbox { local: udp.port, ..UdpInbox::new() };
+    }
+
+    /// In the handler: keep `d` if it is a datagram for this inbox's
+    /// socket. True if it was one (wake the task that reads the inbox
+    /// then). A newer datagram replaces one not yet read.
+    pub fn take(&mut self, d: &Delivery) -> bool {
+        let Some(g) = datagram(d) else { return false };
+        if g.local_port != self.local {
+            return false;
+        }
+        if self.ready {
+            self.lost += 1;
+        }
+        let n = g.data.len().min(N);
+        self.buf[..n].copy_from_slice(&g.data[..n]);
+        self.len = n;
+        self.from = g.ip;
+        self.from_port = g.port;
+        self.ready = true;
+        self.lost += (g.data.len() - n) as u64;
+        true
+    }
+
+    /// Whether a datagram waits.
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Copy the waiting datagram into `out`; its source address and port
+    /// and how many bytes were copied (`None` if none waits).
+    pub fn read(&mut self, out: &mut [u8]) -> Option<(u32, u16, usize)> {
+        if !self.ready {
+            return None;
+        }
+        let n = out.len().min(self.len);
+        out[..n].copy_from_slice(&self.buf[..n]);
+        self.ready = false;
+        self.len = 0;
+        Some((self.from, self.from_port, n))
     }
 }
 

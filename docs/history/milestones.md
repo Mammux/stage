@@ -76,6 +76,7 @@ build log next to this file if the work had steps worth recording).
 | Docs | TODO and history hygiene: the keyboard layout note now says US and Norwegian, and rows that followed "Decisions worth remembering" are back in the milestone table | | |
 | Kernel | Cap-table growth charged to the domain's kernel-memory quota: growth reserves the slots and free list, a failed charge gives `Full`, and `demo=banker` part 5 checks filling a table under a 512-byte quota, one `#exhausted(kmem)` and reusing a freed slot without another charge | | |
 | Storage | Compaction: `#create` runs through the table-change queue and, when no other writer is live, packs live files toward the start of the disk one file per copy-on-write table commit, allowing a file larger than the largest free run; `demo=shell disk=keep` now starts from a fragmented disk and copies 1 MiB into it | | |
+| Net | Program UDP and DNS: `service("net")` programs may bind, unbind and send UDP with owned ports and receive datagrams (`rt::net::Udp`, `UdpInbox`, `datagram`); `#resolve` asks a DNS server for an IPv4 A record with a 3 s timeout (`Net::resolve`, `resolve_at`); `nc -u` and `nc resolve`; `demo=net` checks a program's UDP datagram and a host DNS answer | | |
 
 ## Decisions worth remembering
 

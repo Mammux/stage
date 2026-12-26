@@ -86,10 +86,11 @@ when a change leaves something out or an idea for later comes up.
 
 ## Network
 
-* For programs (`service("net")`): no UDP or DNS. Listening only with
-  `listen(PORT)` in the manifest, one port, from 1024, not a system
-  service's; any program may ask for any such port (first come, first
-  served).
+* Program DNS resolves IPv4 A records only, through a server named in
+  the request (`10.0.2.3:53` by default); no IPv6, search domains or
+  DHCP-supplied server. Listening only with `listen(PORT)` in the
+  manifest, one port, from 1024, not a system service's; any program may
+  ask for any such port (first come, first served).
 * A dead program's idle connection lasts until the peer next sends: the
   stack notices the holder is gone only when an event to it fails.
 * Active open (`#connect`) only on shard 0.

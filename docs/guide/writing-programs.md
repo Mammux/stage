@@ -167,9 +167,10 @@ timer. Collect both with `rt::program::Workers::take` in the handler.
 ## Using the network
 
 With `service("net")` in its manifest, a program gets a client of the
-TCP/IP stack that may open connections out and ping, nothing else: it
-cannot listen on a port (unless it also has `listen(PORT)`), bind UDP or
-change the stack. `caps.net()` gives an `rt::net::Net`:
+TCP/IP stack that may open connections out, ping, bind UDP sockets and
+resolve DNS names: it cannot listen on a TCP port (unless it also has
+`listen(PORT)`), bind a UDP port below 1024 or change the stack.
+`caps.net()` gives an `rt::net::Net`:
 
 * `net.ping(ip).await` is the round trip in microseconds, or `None`
   after a second.
@@ -183,9 +184,23 @@ change the stack. `caps.net()` gives an `rt::net::Net`:
   `Executor::notify`; the task reads with `inbox.read(buf)`, which gives
   the stack room for more. The stack never sends more than the inbox has
   room for, so nothing is dropped.
+* `net.udp().await` binds a UDP socket to an ephemeral port (49152 and
+  up), `net.udp_on(port).await` to one the program chooses (1024 and up);
+  `udp.port` is the bound port, `udp.send(ip, port, bytes).await` sends
+  one datagram (at most 1472 bytes), and `udp.close().await` releases
+  the port. Datagrams arrive in the handler as `#datagram`:
+  `rt::net::datagram(d)` borrows one, or `UdpInbox::take(d)` keeps the
+  latest for a task (as an `Inbox` does for a connection). A program's
+  UDP bindings belong to its stack capability; it may send only from
+  its own bound port.
+* `net.resolve(name).await` resolves an IPv4 address through the stack's
+  DNS server (10.0.2.3 on QEMU's user network); `net.resolve_at(server,
+  port, name).await` asks another server. It returns the address, or
+  `Dead` after 3 s or when there is no A record.
 
 A program may have 16 connections open at once. One it leaves open when
 it ends is reset by the stack. `user/nc` (`run nc HOST PORT [TEXT]`,
+`run nc -u HOST PORT [TEXT]`, `run nc resolve [SERVER PORT] HOST`,
 `rt::manifest!(service("net"), listen(7000))`) is the example; from the
 guest the host is 10.0.2.2.
 
