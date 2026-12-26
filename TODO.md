@@ -127,7 +127,10 @@ when a change leaves something out or an idea for later comes up.
 * One-way sends have no backpressure across a link: a send the bridge
   has no room for is dropped and counted. Streams must take credit from
   their receiver.
-* No reconnection: link again by hand.
+* Reconnection covers outbound links after a successful session; an
+  initial failure is not retried, an inbound link waits for the peer to
+  reconnect, and there is no manual disconnect short of stopping the
+  instance.
 * A capability that comes home arrives as a proxy for a proxy, not as
   itself (`Yours`).
 * No three-party handoff: a capability from B that A passes to C still

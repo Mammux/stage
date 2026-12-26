@@ -39,7 +39,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `netstat` | frames, connections, retransmissions and rings, summed over the stack shards | network |
 | `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
 | `push <text>` | sends an event to every `/events` subscriber of the web server | admin |
-| `links` | this instance's name and its links to other instances: up, linking or lost (and why), with counters | console or admin |
+| `links` | this instance's name and its links to other instances: up (with session number), linking, retrying or lost (and why), with counters | console or admin |
 | `link connect [IP:]PORT` | links to the instance there (default IP 10.0.2.2, the host) and says with whom | console or admin |
 | `link tamper NAME` | test hook: the next frame to NAME goes out with a bit flipped, so NAME ends the link | console or admin |
 | `exit` | ends the shell (and a remote session) | |

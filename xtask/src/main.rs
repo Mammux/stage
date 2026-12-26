@@ -448,8 +448,19 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     typed(&mut peer, "link tamper gamma\r");
     let _ = wait(&gamma_out, "link: lost beta", Duration::from_secs(15));
     let _ = wait(&peer_out, "link: lost gamma", Duration::from_secs(15));
+    // The outbound side (gamma) reconnects by itself as a new session;
+    // the inbound side (beta) takes over the session number.
+    let _ = wait(&gamma_out, "link: reconnected to beta (session 2)", Duration::from_secs(15));
+    let _ = wait(&peer_out, "link: reconnected to gamma (session 2)", Duration::from_secs(15));
     typed(&mut peer, "links\r");
-    let _ = wait(&peer_out, "lost    from", Duration::from_secs(10));
+    let links_t = Instant::now();
+    while links_t.elapsed() < Duration::from_secs(10) {
+        let listed = String::from_utf8_lossy(&peer_out.lock().unwrap()).lines().any(|l| l.contains("links:   gamma") && l.contains(" up ") && l.contains("session 2"));
+        if listed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     for c in [&mut gamma, &mut impostor] {
         let _ = c.kill();
         let _ = c.wait();
@@ -520,7 +531,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("burn on beta for gamma ended when the link was lost", peer_text.contains("relay: gamma's program ended: ") && lost.contains("broken"));
     check("an impostor with gamma's name and another key is refused", peer_text.contains("refused gamma: its key is not the one in peers") && impostor_text.contains("link: refused by the peer"));
     check("a tampered frame fails its check and ends the link", gamma_text.contains("failed its check") && gamma_text.contains("link: lost beta") && peer_text.contains("link: lost gamma"));
-    check("beta's links then lists gamma lost", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" lost ")));
+    check("the tampered link reconnected as session 2 and beta's links lists it up", gamma_text.contains("link: reconnected to beta (session 2)") && peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" up ") && l.contains("session 2")));
     check("beta's shell listed alpha's disk with ls alpha:", peer_text.contains("  readme "));
     check("beta's shell read alpha's readme with cat alpha:readme", peer_text.contains("Stage disk image: programs"));
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));

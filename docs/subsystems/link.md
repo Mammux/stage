@@ -128,14 +128,30 @@ a capability that comes home arrives as a proxy for a proxy).
   one-way messages must take credit from its receiver: `demo=link` sends
   5,000 in windows of 200, each window closed by an ask.
 
-## Link loss
+## Link loss and reconnection
 
 A `Ping` goes out every second. The link is lost when the connection
-closes, a frame does not decode, or nothing arrives for 5 s. Then every
-question breaks (`#broken(Dropped)`), every proxy is killed (sends to it
-fail with `Dead`), every export is dropped, and later requests to the
-control capability are answered `#error(Dead)`. There is no reconnection:
-make a new bridge.
+closes, a frame does not decode or fails its seal, or nothing arrives for
+5 s. Then every question breaks (`#broken(Dropped)`), every proxy is
+killed (sends to it fail with `Dead`), every export is dropped, and later
+requests to the control capability are answered `#error(Dead)`.
+
+An outbound link (`link=connect` or `link connect`) that had been up is
+reconnected automatically by root after it is lost. Root keeps the link's
+row and address, shows it as `retrying` in `links` with the reason and
+seconds until the next attempt, and tries in the background with backoff
+of 1, 2, 4, 8, 16, then 30 s. Each attempt starts a fresh bridge and
+handshake, with fresh ephemeral X25519 keys, fresh export and import ids,
+and fresh proxies; the old session's proxies stay dead and the peer's
+programs under the old link stay ended. When the new session comes up its
+number is the old one plus one (`session N` in `links`), and root
+re-registers the peer's `fs` under `fs@NAME` (and its runner); `NAME:`
+names work again, while capabilities held from the old session do not.
+An inbound link (`ACCEPT`) has no address to dial, so it stays `lost`
+until the peer reconnects; when a new inbound link comes up with the
+name of an older lost or retrying row, root takes over that row's session
+number and removes the old row. A link that has never been up, an
+inbound link, and `demo=link`'s one-shot checks are not retried.
 
 ## Keys
 

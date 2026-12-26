@@ -109,11 +109,17 @@ can link to several (up to 8 links). Two links to the same name, or a
 link to an instance's own name, are refused. The other instances' file
 systems are read-only from here, so `write alpha:x` and `rm alpha:x`
 answer "not permitted". When a link goes (end the other QEMU with
-Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail; link
-again with `link connect`. A program an instance runs for another one
-(`alpha:run`) has only a console and a budget, and ends with the link
-([shell.md](shell.md)). Named instances boot from the build's disk
-image without keeping writes, so several can run at once.
+Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail. An
+outbound link (`link connect`, or `link=connect:PORT` at boot) then
+reconnects by itself with backoff; `links` shows it `retrying` and, when
+the peer is back, up as a new session (`session 2`, ...), after which
+`alpha:` names work again. Capabilities kept from the old session stay
+dead, and programs run for the peer end with the old link. An instance
+started with `link=listen` waits for the peer to reconnect. A program an
+instance runs for another one (`alpha:run`) has only a console and a
+budget, and ends with the link ([shell.md](shell.md)). Named instances
+boot from the build's disk image without keeping writes, so several can
+run at once.
 
 **Keys.** The build makes a link key for alpha, beta, gamma and delta in
 `target/link/NAME.seed`; `cargo xtask run` with another `name=` has the

@@ -17,7 +17,11 @@
 //! `Hello`: the shell's `NAME:` names (`ls beta:`, `cat beta:FILE`,
 //! `cp beta:A B`) use it. A link to a name already linked, or to our own
 //! name, is closed. When a link is lost, root unregisters `fs@NAME` and
-//! ends the bridge's domain. `#links` lists the table for the shell.
+//! ends the bridge's domain. An outbound link that was up reconnects
+//! after loss as a new session (a new bridge and handshake, with backoff
+//! 1, 2, 4, 8, 16, then 30 s); an inbound link takes over the old lost
+//! row's session when its peer comes back. `#links` lists the table for
+//! the shell, with the session number of each up link.
 //!
 //! With `demo=link` (the kernel adds `LINK_CHECKS` to the boot word) the
 //! connecting end instead checks, through the bridge and the peer's (see
@@ -85,6 +89,8 @@ enum State {
     Free,
     Connecting,
     Up,
+    /// An outbound link waiting for its next reconnect attempt.
+    Retrying,
     Lost,
 }
 
@@ -108,9 +114,18 @@ struct Link {
     /// The guest domain the peer's programs run under (`run.rs`), made
     /// at its first `#run`.
     guest: CapSlot,
+    /// Outbound links reconnect after a successful session is lost.
+    auto: bool,
+    /// Failed reconnect attempts since the last up link, and the
+    /// generation of the timer that will try next.
+    retries: u32,
+    retry_gen: u32,
+    retry_at: u64,
+    /// Successful sessions on this link slot (1 for the first up).
+    session: u32,
 }
 
-const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP };
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP, auto: false, retries: 0, retry_gen: 0, retry_at: 0, session: 0 };
 
 /// Badge of the runner capability root offers each link's peer as `run`
 /// (`RUNNER | generation << 8 | slot`): requests through it are the
@@ -225,6 +240,10 @@ pub fn deliver(d: &'static Delivery) -> bool {
         return true;
     }
     if d.kind == kind::REPLY || d.kind == kind::BROKEN {
+        if d.tag == tag!("linkretry") {
+            retry_link_timer(d);
+            return true;
+        }
         let Some(i) = links().table.iter().position(|l| l.lost_badge != 0 && l.lost_badge == d.badge) else { return false };
         // SAFETY: the payload belongs to this delivery.
         lost(i, unsafe { d.payload() });
@@ -351,6 +370,7 @@ async fn connect(ip: u32, port: u16, cont: CapSlot) {
         return answer(cont, false, b"no room for another link");
     };
     (links().table[i].ip, links().table[i].port) = (ip, port);
+    links().table[i].auto = true;
     establish(i, CONNECT, addr(ip, port), NO_CAP, cont, true).await;
 }
 
@@ -402,6 +422,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
             let me = &b().name[..b().name_len];
             let twice = links().table.iter().enumerate().any(|(j, o)| j != i && o.state == State::Up && &o.name[..o.name_len] == name);
             if name == me || twice {
+                links().table[i].auto = false;
                 let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} is {}", text(name), if twice { "linked already" } else { "this instance's own name" }));
                 let _ = call(links().table[i].ctl, &Request::Close.encode().message).await;
                 None
@@ -416,23 +437,56 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     };
     let Some((name, n)) = up else {
         let len = w.len;
-        let l = &mut links().table[i];
-        l.set_why(&why[..len]);
-        println!("link: no link {} {}:{}: {}", if l.inbound { "from" } else { "to" }, Ip(l.ip), l.port, text(&why[..len]));
+        let (ip, port, inbound, retry) = {
+            let l = &mut links().table[i];
+            l.set_why(&why[..len]);
+            (l.ip, l.port, l.inbound, l.auto && !l.inbound && l.session > 0)
+        };
+        if retry {
+            println!("link: reconnecting to {}:{} failed ({}); will try again", Ip(ip), port, text(&why[..len]));
+        } else {
+            println!("link: no link {} {}:{}: {}", if inbound { "from" } else { "to" }, Ip(ip), port, text(&why[..len]));
+        }
         end(i);
+        if retry {
+            schedule_retry(i);
+        }
         answer(cont, false, &why[..len]);
         return None;
     };
+    // A new inbound connection for a peer whose old link is gone takes
+    // over its history: the session number continues rather than the old
+    // lost row and the new one both staying in the table.
+    let mut prior_session = 0u32;
+    {
+        let t = &mut links().table;
+        for j in 0..MAX_LINKS {
+            if j != i && matches!(t[j].state, State::Lost | State::Retrying) && t[j].name_len == n && &t[j].name[..n] == &name[..n] {
+                prior_session = prior_session.max(t[j].session);
+                t[j] = NO_LINK;
+            }
+        }
+    }
     let ctl = links().table[i].ctl;
+    let session;
     {
         let l = &mut links().table[i];
         l.name[..n].copy_from_slice(&name[..n]);
         l.name_len = n;
+        l.session = (prior_session.max(l.session)) + 1;
+        session = l.session;
+        l.retries = 0;
+        l.retry_at = 0;
+        l.retry_gen = l.retry_gen.wrapping_add(1);
         l.state = State::Up;
         l.lost_badge = rt::send(ctl, rt::abi::REPLY_NEW, &Request::WaitLost.encode().message).unwrap_or(0);
     }
     let peer = &links().table[i].name[..n];
-    println!("link: up with {}", text(peer));
+    if session > 1 {
+        println!("link: reconnected to {} (session {})", text(peer), session);
+    } else {
+        println!("link: up with {}", text(peer));
+    }
     let mut label = [0u8; 19];
     if share {
         match share_peer_fs(ctl, peer, &mut label).await {
@@ -453,18 +507,87 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     Some(ctl)
 }
 
-/// Link `i` is lost (its bridge answered `WaitLost`), or could not be
-/// made: unregister its file system and end the bridge's domain.
+/// Link `i` is lost (its bridge answered `WaitLost`): unregister its file
+/// system, end the bridge's domain, and for an outbound link that had been
+/// up, schedule a reconnect as a new session.
 fn lost(i: usize, why: &[u8]) {
     let l = &mut links().table[i];
     l.lost_badge = 0;
     l.set_why(why);
+    let retry = l.auto && !l.inbound && l.session > 0;
     println!("link: lost {} ({})", l.name(), text(why));
     if let Some(names) = b().names() {
         let mut label = [0u8; 19];
         let _ = rt::nameserver::unregister(names.register, fs_label(&l.name[..l.name_len], &mut label));
     }
     end(i);
+    if retry {
+        schedule_retry(i);
+    }
+}
+
+/// Backoff before the next reconnect attempt: 1, 2, 4, 8, 16, then 30 s.
+fn retry_delay(retries: u32) -> u64 {
+    match retries {
+        0 => 1000,
+        1 => 2000,
+        2 => 4000,
+        3 => 8000,
+        4 => 16000,
+        _ => 30000,
+    }
+}
+
+/// Put link `i` in [`State::Retrying`] and ask the kernel timer for the
+/// next attempt. `retry_gen` makes an old timer harmless if the link is
+/// closed, replaced, or reconnected before it fires.
+fn schedule_retry(i: usize) {
+    let delay = retry_delay(links().table[i].retries);
+    let gen = {
+        let l = &mut links().table[i];
+        l.retry_gen = l.retry_gen.wrapping_add(1);
+        l.retry_at = ms() + delay;
+        l.state = State::Retrying;
+        l.retry_gen
+    };
+    let ticks = delay * b().timebase / 1000;
+    let m = Message::with(tag!("after"), [ticks, tag!("linkretry"), i as u64, gen as u64]);
+    if rt::send(TIMER, rt::abi::REPLY_NEW, &m).is_err() {
+        let l = &mut links().table[i];
+        l.auto = false;
+        l.retry_at = 0;
+        l.state = State::Lost;
+        println!("link: no timer to reconnect to {}", l.name());
+    } else {
+        println!("link: retrying {} in {} s", links().table[i].name(), delay / 1000);
+    }
+}
+
+fn retry_link_timer(d: &Delivery) {
+    let i = d.data[0] as usize;
+    let gen = d.data[1] as u32;
+    if i >= MAX_LINKS {
+        return;
+    }
+    let (ip, port) = {
+        let l = &mut links().table[i];
+        if l.state != State::Retrying || l.retry_gen != gen || !l.auto || l.inbound {
+            return;
+        }
+        l.retry_at = 0;
+        l.retries = l.retries.saturating_add(1);
+        l.state = State::Connecting;
+        (l.ip, l.port)
+    };
+    println!("link: reconnecting to {}:{}", Ip(ip), port);
+    if cx().spawn(retry_link(i, ip, port)).is_err() {
+        println!("link: busy, will retry {}:{} later", Ip(ip), port);
+        schedule_retry(i);
+    }
+}
+
+async fn retry_link(i: usize, ip: u32, port: u16) {
+    let _ = establish(i, CONNECT, addr(ip, port), NO_CAP, NO_CAP, true).await;
 }
 
 fn end(i: usize) {
@@ -676,10 +799,14 @@ async fn list(cont: CapSlot) {
         let name = if l.name_len > 0 { l.name() } else { "?" };
         let _ = match l.state {
             State::Up => match Bridge::stats(l.ctl).await {
-                Ok(s) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, {} frames in, {} out, {} import(s), {} export(s)\n", name, dir, Ip(l.ip), l.port, s.frames_in, s.frames_out, s.imports, s.exports)),
-                Err(_) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+                Ok(s) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, {} frames in, {} out, {} import(s), {} export(s), session {}\n", name, dir, Ip(l.ip), l.port, s.frames_in, s.frames_out, s.imports, s.exports, l.session)),
+                Err(_) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, session {}\n", name, dir, Ip(l.ip), l.port, l.session)),
             },
             State::Connecting => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} linking {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+            State::Retrying => {
+                let left = (l.retry_at.saturating_sub(ms()) + 999) / 1000;
+                core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} retrying {} {}:{} in {} s: {}\n", name, dir, Ip(l.ip), l.port, left, text(&l.why[..l.why_len])))
+            }
             _ => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} lost    {} {}:{}: {}\n", name, dir, Ip(l.ip), l.port, text(&l.why[..l.why_len]))),
         };
     }
