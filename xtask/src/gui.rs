@@ -608,6 +608,20 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
+    // ANSI escapes and scrollback: `spew ansi` clears and positions the
+    // cursor, erases a line, writes 30 lines, then leaves a marker on row
+    // 2. PageUp reaches the lines scrolled off the top; PageDown returns.
+    q.type_text("run spew ansi\n")?;
+    let marker = |i: &Image| text(i).contains("ansi: escapes ok") && text(i).contains("ansi line 28");
+    let img = q.wait_screen(20, marker)?;
+    r.check("ANSI escapes write the marker and 30 lines scroll the terminal", marker(&img));
+    q.key("pgup")?;
+    let history_view = |i: &Image| text(i).contains("ansi line 0") && !text(i).contains("ansi line 28");
+    let img = q.wait_screen(10, history_view)?;
+    r.check("PageUp scrolls into the terminal's history", history_view(&img));
+    q.key("pgdn")?;
+    let img = q.wait_screen(10, marker)?;
+    r.check("PageDown returns to the live grid", marker(&img));
     if layout == keymap::Layout::No {
         let want = abi::boot::NORWEGIAN_TEXT;
         q.type_text(&format!("echo {want}\n"))?;

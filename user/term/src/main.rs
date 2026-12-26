@@ -16,10 +16,16 @@
 //! What the shell and the programs it runs `#write` goes into a grid of
 //! cells, a character a cell: UTF-8 text (a malformed sequence shows as
 //! U+FFFD), carriage return, newline (also returning to the first column,
-//! as a serial console would), backspace and tab; escape sequences are
-//! skipped. The grid scrolls at the bottom. Keys are turned into
-//! characters in the compositor's layout, dead keys included
-//! (`rt::keymap::Keys`), and sent to the shell as UTF-8 in `#bytes`.
+//! as a serial console would), backspace and tab. Basic ANSI CSI escape
+//! sequences are understood: cursor movement and position (`A` `B` `C`
+//! `D` `E` `F` `G` `H` `f`), erase display and line (`J` `K`), save and
+//! restore (`s` `u`); SGR (`m`) is ignored (one foreground colour). The
+//! grid scrolls at the bottom, and lines scrolled off the top are kept in
+//! a 200-line history: PageUp/PageDown move the view by a page, Up/Down
+//! by a line, and Ctrl+Home/End to the top or bottom; typing returns to
+//! the live grid. Keys are turned into characters in the compositor's
+//! layout, dead keys included (`rt::keymap::Keys`), and sent to the shell
+//! as UTF-8 in `#bytes`.
 //! The close box types `exit` into the shell; when the shell reports
 //! `#done`, the terminal shows `[shell exited]` and stops sending, and the
 //! close box then closes the window and ends the program.
@@ -41,7 +47,7 @@ use core::fmt::Write as _;
 use rt::abi::{tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
 use rt::console;
 use rt::display::{events_cap, reopen, Display, Event, ListWindow, Queue, Surface, Window, BORDER, TITLE_H};
-use rt::keymap::Keys;
+use rt::keymap::{Keys, CTRL};
 use rt::exec::{call, Executor};
 use rt::gfx::{rgb, Draw, Rect, CHAR_H, CHAR_W};
 use rt::program::{Gui, Shells, Started, TERMINAL_BYE as BYE, TERMINAL_TTY as TTY};
@@ -52,6 +58,15 @@ const EVENTS: u64 = 1 << 63 | 0xe7;
 /// The largest grid; a smaller screen gets fewer cells (`#start`).
 const COLS: usize = 80;
 const ROWS: usize = 24;
+/// Lines kept above the grid after they scroll off the top.
+const HISTORY: usize = 200;
+/// Linux input key codes for the scrollback keys.
+const KEY_PAGEUP: u64 = 104;
+const KEY_PAGEDOWN: u64 = 109;
+const KEY_HOME: u64 = 102;
+const KEY_END: u64 = 107;
+const KEY_UP: u64 = 103;
+const KEY_DOWN: u64 = 108;
 /// Space around the grid, in pixels.
 const PAD: i32 = 4;
 /// Colours (`cargo xtask test` reads the screen with the same ones).
@@ -76,12 +91,25 @@ struct Term {
     window: Option<Window>,
     /// A character a cell.
     grid: [[char; COLS]; ROWS],
+    /// Lines that scrolled off the top of the grid, as a ring buffer.
+    history: [[char; COLS]; HISTORY],
+    hist_len: usize,
+    hist_next: usize,
+    /// How many lines the view is scrolled back from the live grid.
+    scroll: usize,
     /// The grid in use: at most `COLS` × `ROWS`, fewer on a small screen.
     cols: usize,
     rows: usize,
     row: usize,
     col: usize,
     escape: Escape,
+    /// CSI parameters being collected, and the `?`/`>`/`<`/`=` prefix.
+    csi: [u16; 8],
+    csi_n: usize,
+    csi_cur: u16,
+    csi_has: bool,
+    csi_prefix: u8,
+    saved: Option<(usize, usize)>,
     /// Key presses to characters, in the compositor's layout.
     keys: Keys,
     /// A UTF-8 sequence begun in one write and not yet ended.
@@ -109,11 +137,21 @@ static mut T: Term = Term {
     list: None,
     window: None,
     grid: [[' '; COLS]; ROWS],
+    history: [[' '; COLS]; HISTORY],
+    hist_len: 0,
+    hist_next: 0,
+    scroll: 0,
     cols: COLS,
     rows: ROWS,
     row: 0,
     col: 0,
     escape: Escape::None,
+    csi: [0; 8],
+    csi_n: 0,
+    csi_cur: 0,
+    csi_has: false,
+    csi_prefix: 0,
+    saved: None,
     keys: Keys::new(),
     partial: [0; 4],
     partial_len: 0,
@@ -159,6 +197,46 @@ impl Term {
         self.stale[1] |= 1 << r;
     }
 
+    fn history_push(&mut self, line: [char; COLS]) {
+        self.history[self.hist_next] = line;
+        self.hist_next = (self.hist_next + 1) % HISTORY;
+        if self.hist_len < HISTORY {
+            self.hist_len += 1;
+        }
+        if self.scroll > 0 {
+            self.scroll = (self.scroll + 1).min(self.hist_len);
+        }
+    }
+
+    /// The line in the scrolled-back history at index `i` (0 = oldest
+    /// line still kept).
+    fn history_line(&self, i: usize) -> &[char; COLS] {
+        let oldest = (self.hist_next + HISTORY - self.hist_len) % HISTORY;
+        &self.history[(oldest + i) % HISTORY]
+    }
+
+    /// The text of visible row `r` in the current view: the live grid at
+    /// `scroll` 0, or lines reached through the history above it.
+    fn view_line(&self, r: usize, out: &mut [char; COLS]) {
+        let base = self.hist_len.saturating_sub(self.scroll);
+        let idx = base + r;
+        if idx < self.hist_len {
+            *out = *self.history_line(idx);
+        } else {
+            let grid_row = idx - self.hist_len;
+            *out = if grid_row < self.rows { self.grid[grid_row] } else { [' '; COLS] };
+        }
+    }
+
+    fn scroll_by(&mut self, lines: usize, up: bool) {
+        let next = if up { (self.scroll + lines).min(self.hist_len) } else { self.scroll.saturating_sub(lines) };
+        if next != self.scroll {
+            self.scroll = next;
+            self.stale = [ALL, ALL];
+            changed();
+        }
+    }
+
     fn newline(&mut self) {
         self.col = 0;
         if self.row + 1 < self.rows {
@@ -167,6 +245,8 @@ impl Term {
             self.touch(self.row);
             return;
         }
+        let top = self.grid[0];
+        self.history_push(top);
         self.grid.copy_within(1..self.rows, 0);
         self.grid[self.rows - 1] = [' '; COLS];
         self.stale = [ALL, ALL];
@@ -202,6 +282,150 @@ impl Term {
         }
     }
 
+    fn csi_begin(&mut self) {
+        self.csi = [0; 8];
+        self.csi_n = 0;
+        self.csi_cur = 0;
+        self.csi_has = false;
+        self.csi_prefix = 0;
+    }
+
+    fn csi_param(&mut self, b: u8) {
+        self.csi_cur = self.csi_cur.saturating_mul(10).saturating_add((b - b'0') as u16).min(9999);
+        self.csi_has = true;
+    }
+
+    fn csi_sep(&mut self) {
+        if self.csi_n < self.csi.len() {
+            self.csi[self.csi_n] = self.csi_cur;
+            self.csi_n += 1;
+        }
+        self.csi_cur = 0;
+        self.csi_has = false;
+    }
+
+    fn csi_finish(&mut self) {
+        if self.csi_n < self.csi.len() && (self.csi_has || self.csi_n > 0) {
+            self.csi[self.csi_n] = self.csi_cur;
+            self.csi_n += 1;
+        }
+    }
+
+    /// A CSI parameter with a default for 0 or absent.
+    fn arg(&self, i: usize, default: usize) -> usize {
+        match self.csi.get(i).copied().unwrap_or(0) {
+            0 => default,
+            v => v as usize,
+        }
+    }
+
+    fn goto(&mut self, row: usize, col: usize) {
+        let row = row.min(self.rows.saturating_sub(1));
+        let col = col.min(self.cols.saturating_sub(1));
+        if row != self.row || col != self.col {
+            self.touch(self.row);
+            self.row = row;
+            self.col = col;
+            self.touch(self.row);
+        }
+    }
+
+    fn blank(&mut self, row: usize, from: usize, to: usize) {
+        let from = from.min(COLS);
+        let to = to.min(COLS).max(from);
+        for c in from..to {
+            self.grid[row][c] = ' ';
+        }
+        self.touch(row);
+    }
+
+    /// Run a finished CSI sequence (`final_byte` is its last byte).
+    fn csi_command(&mut self, final_byte: u8) {
+        if self.csi_prefix == b'?' {
+            // Private modes such as cursor visibility: nothing to do.
+            return;
+        }
+        match final_byte {
+            b'A' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row.saturating_sub(n), self.col);
+            }
+            b'B' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row.saturating_add(n), self.col);
+            }
+            b'C' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row, self.col.saturating_add(n));
+            }
+            b'D' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row, self.col.saturating_sub(n));
+            }
+            b'E' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row.saturating_add(n), 0);
+            }
+            b'F' => {
+                let n = self.arg(0, 1);
+                self.goto(self.row.saturating_sub(n), 0);
+            }
+            b'G' => {
+                let c = self.arg(0, 1).saturating_sub(1);
+                self.goto(self.row, c);
+            }
+            b'H' | b'f' => {
+                let r = self.arg(0, 1).saturating_sub(1);
+                let c = self.arg(1, 1).saturating_sub(1);
+                self.goto(r, c);
+            }
+            b'J' => {
+                let mode = self.csi.first().copied().unwrap_or(0);
+                match mode {
+                    0 => {
+                        self.blank(self.row, self.col, self.cols);
+                        for r in self.row + 1..self.rows {
+                            self.blank(r, 0, self.cols);
+                        }
+                    }
+                    1 => {
+                        for r in 0..self.row {
+                            self.blank(r, 0, self.cols);
+                        }
+                        self.blank(self.row, 0, self.col + 1);
+                    }
+                    _ => {
+                        for r in 0..self.rows {
+                            self.blank(r, 0, self.cols);
+                        }
+                        if mode == 3 {
+                            self.hist_len = 0;
+                            self.hist_next = 0;
+                            self.scroll = 0;
+                            self.stale = [ALL, ALL];
+                        }
+                    }
+                }
+            }
+            b'K' => {
+                let mode = self.csi.first().copied().unwrap_or(0);
+                match mode {
+                    0 => self.blank(self.row, self.col, self.cols),
+                    1 => self.blank(self.row, 0, self.col + 1),
+                    _ => self.blank(self.row, 0, self.cols),
+                }
+            }
+            b's' => self.saved = Some((self.row, self.col)),
+            b'u' => {
+                if let Some((row, col)) = self.saved {
+                    self.goto(row, col);
+                }
+            }
+            // SGR (`m`) and unknown final bytes are ignored.
+            _ => {}
+        }
+    }
+
     /// Text from the shell or a program it runs.
     fn write(&mut self, bytes: &[u8]) {
         for &b in bytes {
@@ -212,10 +436,22 @@ impl Term {
             }
             match (self.escape, b) {
                 (Escape::None, 0x1b) => self.escape = Escape::Started,
-                (Escape::Started, b'[') => self.escape = Escape::Sequence,
+                (Escape::Started, b'[') => {
+                    self.escape = Escape::Sequence;
+                    self.csi_begin();
+                }
                 (Escape::Started, _) => self.escape = Escape::None,
-                // Parameters and intermediates until the final byte.
-                (Escape::Sequence, 0x20..=0x3f) => {}
+                (Escape::Sequence, b'0'..=b'9') => self.csi_param(b),
+                (Escape::Sequence, b';') => self.csi_sep(),
+                (Escape::Sequence, b'<'..=b'?') if self.csi_n == 0 && !self.csi_has => {
+                    self.csi_prefix = b;
+                }
+                (Escape::Sequence, 0x20..=0x2f) => {}
+                (Escape::Sequence, 0x40..=0x7e) => {
+                    self.csi_finish();
+                    self.escape = Escape::None;
+                    self.csi_command(b);
+                }
                 (Escape::Sequence, _) => self.escape = Escape::None,
                 (Escape::None, b'\r') => {
                     self.col = 0;
@@ -232,6 +468,7 @@ impl Term {
                         self.put(' ');
                     }
                 }
+                (Escape::None, 0x07) => {}
                 (Escape::None, 0x20..=0x7e) => self.put(b as char),
                 (Escape::None, 0x80..=0xff) => self.utf8(b),
                 _ => {}
@@ -264,13 +501,15 @@ fn draw_on<D: Draw>(c: &mut D, k: u32) -> Rect {
         if stale != ALL {
             d = d.union(&c.fill(row_rect(r), BACKGROUND));
         }
-        let len = t.grid[r][..t.cols].iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
+        let mut row = [' '; COLS];
+        t.view_line(r, &mut row);
+        let len = row[..t.cols].iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
         if len > 0 {
             let mut line = [0u8; COLS * 4];
-            let n = encode(&t.grid[r][..len], &mut line);
+            let n = encode(&row[..len], &mut line);
             c.text(PAD, y, &line[..n], FOREGROUND, None);
         }
-        if r == t.row && !t.exited {
+        if r == t.row && !t.exited && t.scroll == 0 {
             // The cursor: a block, outlined when the window has no focus.
             let cell = Rect::new(PAD + t.col.min(t.cols - 1) as i32 * CHAR_W, y, CHAR_W, CHAR_H);
             if t.focused {
@@ -453,10 +692,45 @@ fn event(e: Event) {
     let t = t();
     match e {
         Event::Key { code, down, modifiers } if down != 0 => {
-            let mut buf = [0u8; 8];
-            let n = t.keys.press(code, modifiers).encode(&mut buf);
-            if n > 0 {
-                typed(&buf[..n]);
+            let page = t.rows.max(1);
+            let scrolled = match code {
+                KEY_PAGEUP => {
+                    t.scroll_by(page, true);
+                    true
+                }
+                KEY_PAGEDOWN => {
+                    t.scroll_by(page, false);
+                    true
+                }
+                KEY_UP => {
+                    t.scroll_by(1, true);
+                    true
+                }
+                KEY_DOWN => {
+                    t.scroll_by(1, false);
+                    true
+                }
+                KEY_HOME if modifiers & CTRL != 0 => {
+                    t.scroll_by(t.hist_len, true);
+                    true
+                }
+                KEY_END if modifiers & CTRL != 0 => {
+                    t.scroll_by(t.hist_len, false);
+                    true
+                }
+                _ => false,
+            };
+            if !scrolled {
+                if t.scroll != 0 {
+                    t.scroll = 0;
+                    t.stale = [ALL, ALL];
+                    changed();
+                }
+                let mut buf = [0u8; 8];
+                let n = t.keys.press(code, modifiers).encode(&mut buf);
+                if n > 0 {
+                    typed(&buf[..n]);
+                }
             }
         }
         Event::Focus { on } => {
@@ -490,14 +764,16 @@ fn encode(chars: &[char], out: &mut [u8]) -> usize {
     n
 }
 
-/// `#screen`: the grid as UTF-8 text, one line per row, trailing spaces
-/// cut; at most a payload's worth, whole rows.
+/// `#screen`: the visible grid as UTF-8 text, one line per row, trailing
+/// spaces cut; at most a payload's worth, whole rows.
 fn screen(d: &Delivery) {
     let t = t();
     static mut OUT: [u8; PAYLOAD_MAX] = [0; PAYLOAD_MAX];
     let out = unsafe { &mut *core::ptr::addr_of_mut!(OUT) };
     let mut n = 0;
-    for row in &t.grid[..t.rows] {
+    for r in 0..t.rows {
+        let mut row = [' '; COLS];
+        t.view_line(r, &mut row);
         let row = &row[..t.cols];
         let len = row.iter().rposition(|&ch| ch != ' ').map_or(0, |i| i + 1);
         let mut line = [0u8; COLS * 4 + 1];

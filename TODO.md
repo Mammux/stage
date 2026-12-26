@@ -70,8 +70,9 @@ when a change leaves something out or an idea for later comes up.
   resizing, and no alpha between windows.
 * Only the US and Norwegian keyboard layouts (with AltGr and dead keys).
 * An app without event credit loses key events (they are counted).
-* The terminal knows no escape sequences (they are skipped) and has no
-  scrollback.
+* The terminal has basic CSI cursor/erase sequences and 200 lines of
+  scrollback, but no SGR colours or styles, alternate screen, wide
+  characters or mouse reporting.
 * After a compositor restart, windows reopen where the new compositor
   places them, not where they were, and the focus starts empty.
 * The display mode is read once at boot: resizing QEMU's window later

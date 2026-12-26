@@ -2,11 +2,19 @@
 //! 1 MiB to its console, 2 KiB at a time, waiting for `#flush` every
 //! 16 KiB so a terminal that buffers (an SSH session) is never
 //! overrun; then `spew: done` and `#exited(0)`.
+//!
+//! `run spew ansi` instead writes a short ANSI escape and scrollback
+//! exercise for `demo=term`: clear and cursor position, erase line, 30
+//! numbered lines (more than the terminal's 24 rows), then a marker on
+//! row 2 with the cursor left at the bottom for the shell's prompt.
 #![no_std]
 #![no_main]
 
+use core::fmt::Write as _;
+
 use rt::program::Started;
 use rt::abi::{Delivery, PAYLOAD_MAX};
+use rt::console::Console;
 use rt::exec::Executor;
 
 const TOTAL: usize = 1 << 20;
@@ -50,12 +58,28 @@ async fn spew(start: Started) {
     let _ = start.exit(0);
 }
 
+async fn spew_ansi(mut console: Console, start: Started) {
+    // Clear the screen and hide the cursor, if the terminal knows how.
+    let _ = console.write(b"\x1b[2J\x1b[H\x1b[?25l");
+    let _ = console.write(b"\x1b[3;5Hansii: positioned\x1b[4;5Hansii: erased\x1b[2K\x1b[1;1Hansii: escapes ok\x1b[K\r\n");
+    for i in 0..30u32 {
+        let _ = write!(console, "ansi line {i}\r\n");
+    }
+    let _ = console.write(b"\x1b[2;1Hansii: escapes ok\x1b[K\x1b[999;1H\x1b[?25h");
+    let _ = console.flush().await;
+    let _ = start.exit(0);
+}
+
 fn handle(_state: usize, d: &'static Delivery) {
     if exec().deliver(d) {
         return;
     }
     let Some(Ok(start)) = Started::from(d).map(Started::keep) else { return };
-    let _ = exec().spawn(spew(start));
+    if start.args.words().any(|w| w == "ansi") {
+        let _ = exec().spawn(spew_ansi(start.console, start));
+    } else {
+        let _ = exec().spawn(spew(start));
+    }
 }
 
 rt::entry!(_start, handle);

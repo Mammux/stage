@@ -169,8 +169,14 @@ terminal's capability as the shell's `console`, `tty` and `report`
   (they get the `tty`), goes into the grid, a character a cell: UTF-8
   text (a malformed sequence shows as U+FFFD, a character the font
   lacks as `?`), carriage return, newline (which also returns to the
-  first column), backspace and tab; escape sequences are skipped. The grid scrolls at the bottom.
-  `#flush` is answered at once.
+  first column), backspace and tab. Basic ANSI CSI sequences move and
+  position the cursor (`A` `B` `C` `D` `E` `F` `G` `H` `f`), erase the
+  display or line (`J` `K`) and save or restore (`s` `u`); SGR (`m`) is
+  ignored (one foreground colour). The grid scrolls at the bottom,
+  keeping 200 lines scrolled off the top: PageUp/PageDown move the view
+  by a page, Up/Down by a line, and Ctrl+Home/End go to the top or
+  bottom; typing returns to the live grid, whose cursor is hidden while
+  the view is scrolled back. `#flush` is answered at once.
 * **Drawing.** The surface has two frames, and each keeps a mask of the
   rows changed since it was last drawn, so a present redraws only those
   rows (all of them after a scroll). The cursor is a block, outlined
@@ -515,10 +521,11 @@ show the cursor plane.
   what it received.
 * `demo=term`: one terminal, loaded from the disk, on a 480 × 360
   screen, too small for 80 × 24 cells (the root actor gives it 75 × 24).
-  The host types `ls`, `run hello`, `run term 40 12 &` (a second
-  terminal: it types `exit` into that one and clicks its close box),
-  `run term &` (a third, which must shrink to 75 × 24 to fit; closed
-  the same way) and
+  The host types `ls`, `run hello`, `run spew ansi` (ANSI clear, cursor
+  and erase sequences plus PageUp/PageDown through the scrollback),
+  `run term 40 12 &` (a second terminal: it types `exit` into that one
+  and clicks its close box), `run term &` (a third, which must shrink to
+  75 × 24 to fit; closed the same way) and
   `exit` into it through
   QMP and reads each answer back off the screendump,
   matching every 6 × 13 cell against the guest's font
