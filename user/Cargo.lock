@@ -541,6 +541,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-checksum"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+ "stage-sshcrypto",
+]
+
+[[package]]
 name = "stage-clock"
 version = "0.1.0"
 dependencies = [

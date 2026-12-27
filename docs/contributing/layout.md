@@ -64,7 +64,8 @@ www/          files the web server serves (copied onto the disk)
 ui/           the GUI toolkit (stage-ui): tree.rs (widgets, layout, input), paint.rs
               (drawing through rt::gfx::Draw, theme), host.rs (App, the window, app!)
 rt/           the runtime: system calls, entry!, println!, respond, exec.rs
-              (executor, ask, call, Reply, within), actor.rs (actor!), team.rs
+              (executor, ask, call, Reply, within), actor.rs (actor! and
+              pure_actor!), team.rs
               (supervised actors in a program's domain), names.rs, caretaker.rs, supervisor.rs,
               nameserver.rs, proxy.rs, gfx.rs (drawing, antialiased discs and
               capsules) and font.rs (generated), utf8.rs, keymap.rs (keyboard
