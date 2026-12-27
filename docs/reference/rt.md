@@ -21,10 +21,13 @@ in [protocols.md](protocols.md).
 * `rt::calendar::civil(unix_seconds)` breaks a time down into date, weekday
   and time of day; `now_ns(epoch_ns, timebase)` is the wall clock for a
   program given the epoch in `#clock` (`rt::program::Gui`).
-* `rt::trace::Tracer(cap).snapshot(first, record, buf)` copies one part
-  of the trace service's `#snapshot` into `buf`, to read with
+* `rt::trace::Tracer(cap).filter(actor, add)` adds or removes an actor
+  from the per-actor trace filter (actor 0 clears it), returning the
+  filter's actor count; `snapshot(first, record, buf)` copies one part of
+  the trace service's `#snapshot` into `buf`, to read with
   `abi::snapshot::Reader` (the system monitor); `Gui::tracer` is the
-  capability the root actor gives the monitor app for it.
+  capability the root actor gives the monitor app for it (only
+  `#snapshot` works through that badged capability).
 * `rt::manifest!(workers, timer, window, shells, observe, data,
   dir("www"), service("net"), listen(7000), provide("amqp"))` declares what a disk program needs (any of them, in any
   order); the root actor grants exactly that before `#start`
@@ -284,7 +287,8 @@ program is a conversation: a domain, its pages, an actor, setup
 messages). `rt::supervisor::start` runs it and adopts the child: it
 monitors the child's actor and publishes the child's client capability
 under its label in the name server. Every delivery goes to
-`Supervisor::handle`; a child's `#down` gives `Event::Restart(i)` and the
+`Supervisor::handle`; `Supervisor::up(i)` says whether a child is up and
+monitored; a child's `#down` gives `Event::Restart(i)` and the
 actor runs `start` for that child only (one for one). More than
 `intensity` restarts within `period` gives `Event::GaveUp`: every name is
 withdrawn and every child stopped. A child with a domain of its own gets
@@ -415,8 +419,14 @@ the registry, the peer's. What a lookup returns is a proxy: use it like
 the real capability. Asks are answered, or break with `#broken` if the
 link is lost; sends to a proxy of a lost link fail with `Dead`.
 
-Two differences from a local capability: a one-way send the link has no
-room for is dropped (an ask gets `#error(Full)`), so a stream should
-close every window of sends with an ask; and buffer capabilities are
-refused. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
+Two differences from a local capability: a raw one-way send the link's
+128 KiB data queue has no room for is dropped (an ask gets
+`#error(Full)`; control frames use a separate queue and are never
+blocked by data backpressure), and buffer capabilities are refused.
+`rt::bridge::Push::new(proxy)` is a credit-aware one-way sender:
+`push.send(&msg, payload).await` sends pushes up to 512 messages or
+96 KiB, then asks a reserved-tag barrier through the same proxy that the
+peer bridge answers in frame order after handing earlier frames on;
+`push.flush().await` sends the final barrier. A failed flush means the
+link died. `rt::bridge::Proxy` and `bridge_proxy_entry!` are the proxies
 themselves, used only by the bridge.

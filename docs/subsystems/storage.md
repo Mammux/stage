@@ -28,8 +28,20 @@ are in [guide/shell.md](../guide/shell.md).
   whole tree is one table, making or removing a directory is as atomic as
   writing a file.
   The design document proposed a log-structured file system; this
-  copy-on-write layout has the same property and needs no cleaner, at the
-  price of fragmentation (a file needs one free run as long as itself).
+  copy-on-write layout has the same property and does not need a cleaner.
+* **Compaction.** Each file is still one contiguous run, so removing or
+  replacing files can fragment free space. When no other writer is live,
+  `#create` compacts before it reserves the largest free run: live files
+  are walked in offset order, and each file that has a gap before it is
+  moved into a free run below it (or, when the gap is smaller than the
+  file, into another free run such as the tail, so its old run merges
+  with the gap). Each move copies the file in 2 KiB pieces, flushes, and
+  writes the alternate table slot; its destination is disjoint from every
+  live file, so the table in force always names intact data and a crash
+  during compaction leaves an earlier layout with the same contents. Only
+  the entry's offset changes, not its slot or generation, so open files
+  read on. A file larger than every free run cannot move; the walk skips
+  it and packs what follows.
 
 ## The block driver
 
@@ -73,19 +85,22 @@ up again with `wait` and sends it to the new driver.
   read. `#list(skip)` with a path answers that directory's entry count,
   the free bytes, and from the `skip`th entry on as many `name size`
   (file) and `name/ entries` (directory) lines as fit in one message.
-* **Writing.** `#create(name)` answers `#writer(room)` with a *handle*
-  capability for a new version of the file, which reserves the largest
-  free run. Through the handle: `#write` (up to 2 KiB, wait for `#ok`
-  before the next), `#commit` (write the rest, flush, write the
-  directory, flush; the name now means the new version) or `#abort`.
+* **Writing.** `#create(name)` queues behind table changes; when there
+  are no other live writers it compacts first, then answers
+  `#writer(room)` with a *handle* capability for a new version of the
+  file, reserving the largest free run. Through the handle: `#write` (up
+  to 2 KiB, wait for `#ok` before the next), `#commit` (write the rest,
+  flush, write the directory, flush; the name now means the new version)
+  or `#abort`.
   `#remove(name)` deletes a file or an empty directory, or with
   `recursive` a directory and everything under it in one commit.
   `#rename(split)` moves `paths[..split]` to `paths[split..]` in one
   commit: a file there is replaced, a directory there is not, and a
   directory cannot move into itself; open files read on, since the entry
-  keeps its slot. `#mkdir(path)` makes a directory. Commits, removes,
-  renames and new directories run one at a time, in order; four files can be written at once, and a writer idle for 30 s
-  can lose its place.
+  keeps its slot. `#mkdir(path)` makes a directory. Creates, commits,
+  removes, renames and new directories run one at a time, in order; four
+  files can be written at once, and a writer idle for 30 s can lose its
+  place.
 * **Write rights are a capability.** Only a file system capability whose
   badge has `abi::fs::WRITE` may `#create`, `#remove`, `#rename` or `#mkdir`. Root gives one to
   the console shell (through its caretaker, so `revoke` takes writing away

@@ -30,17 +30,19 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `rm [-r] <path>` | removes a file or an empty directory; with `-r`, a directory and everything in it, in one step | writable file system |
 | `revoke` | revokes the shell's file system capability; `ls` then fails with `Dead` | console or admin |
 | `crash` | makes a helper actor in the shell's domain fault; the shell survives | |
-| `crash blk\|fs\|net\|web\|web1..web3` | makes that service fault; its supervisor restarts it and the command answers once it is back | console or admin |
+| `crash blk\|fs\|console\|shell\|net\|web\|web1..web3\|tcpip\|tcpip1..tcpip3\|echod` | makes that service fault; its supervisor restarts it and the command answers once it is back. Restarting `shell` prints a fresh prompt; restarting `tcpip` or `tcpip1..3` loses that shard's connections but re-registers the built-in listeners | console or admin |
 | `crash ssh` | kills the oldest logged-in SSH connection's domain | console or admin |
 | `spin` | starts a helper that never returns; the kernel kills it after its slice | |
 | `names` | lists the name server's entries | admin |
 | `trace on\|off\|dump` | drives the event trace ([tracing.md](tracing.md)) | admin |
+| `trace filter [dD.aI\|-dD.aI\|clear]` | keeps only events involving the selected actors (empty filter: all) | admin |
 | `ping [address]` | ICMP echo, to the gateway 10.0.2.2 by default | network |
 | `netstat` | frames, connections, retransmissions and rings, summed over the stack shards | network |
 | `netloss <n>` | the stack drops every `n`th TCP data segment it sends | admin |
 | `push <text>` | sends an event to every `/events` subscriber of the web server | admin |
-| `links` | this instance's name and its links to other instances: up, linking or lost (and why), with counters | console or admin |
-| `link connect [IP:]PORT` | links to the instance there (default IP 10.0.2.2, the host) and says with whom | console or admin |
+| `links` | this instance's name and its links to other instances: up (with session number), linking, retrying or lost (and why), with counters | console or admin |
+| `link connect [IP:]PORT` | links to the instance there (default IP 10.0.2.2, the host) and says with whom; an outbound link that cannot connect yet keeps retrying in the background | console or admin |
+| `link close NAME` | closes the link to NAME and stops retrying it; `links` then shows it lost with "closed by this side" | console or admin |
 | `link tamper NAME` | test hook: the next frame to NAME goes out with a bit flipped, so NAME ends the link | console or admin |
 | `exit` | ends the shell (and a remote session) | |
 
@@ -78,9 +80,11 @@ need the `names` capability (the console shell has it).
 shell's. `beta:run hello` has beta load `hello` from its own disk and
 run it there, writing to this terminal, and waits for it as `run` does.
 A program run for another instance gets only a console (nothing else of
-that instance's), at most 10 s of CPU, 4 MiB of pages and 256 KiB of
-kernel memory, and ends if the link goes; the shell then says why
-(`run: it used its CPU budget (10 s)`, or `run: no answer (#broken)`).
+that instance's), that peer's budgets from its `peers` entry (by default
+10 s of CPU, 4 MiB of pages and 256 KiB of kernel memory), and ends if
+the link goes; the shell then says why (`run: it used its CPU budget
+(10 s)`, or `run: no answer (#broken)`). A peer marked `no-run` refuses
+the run with `run: the peer may not run programs here`.
 Each instance runs one program at a time for each linked instance.
 
 ## Programs on the disk
@@ -92,7 +96,7 @@ Each instance runs one program at a time for each linked instance.
 | `primes N` | prints the first N primes, in short rounds so it never nears the slice |
 | `pprimes N [WORKERS] [quiet] [crash\|hang]` | the same primes found by WORKERS worker actors (1 to 8, one per hart by default) that run on several harts at once; `quiet` prints only the Nth prime and the time it took; `crash` and `hang` make one worker fault or never answer, to show it restarted with nothing lost |
 | `notes [add TEXT \| www]` | keeps notes in a directory of its own, `data/notes` (its manifest asks for `data` and a read-only `www`): `notes` prints them, `notes add TEXT` adds one, `notes www` lists `www` and shows that writing there is refused |
-| `nc HOST PORT [TEXT]` | a small netcat (its manifest asks for `service("net")`): pings HOST, connects to HOST:PORT, sends TEXT and a newline, prints what comes back until the peer closes. `nc check` shows that the stack refuses `#listen` and `#lossy` through its capability; `nc crash HOST PORT` dies with the connection open, which the stack then resets. The host is 10.0.2.2 |
+| `nc HOST PORT [TEXT]` | a small netcat (its manifest asks for `service("net")`): pings HOST (an address or a DNS name), connects to HOST:PORT, sends TEXT and a newline, prints what comes back until the peer closes. `nc -u HOST PORT [TEXT]` sends one UDP datagram and prints its reply; `nc resolve [SERVER PORT] HOST` resolves an IPv4 address (default server 10.0.2.3); `nc check` shows that the stack refuses `#listen` and `#lossy` through its capability; `nc crash HOST PORT` dies with the connection open, which the stack then resets. The host is 10.0.2.2 |
 | `nc -l` | listens on TCP port 7000 (its manifest also asks for `listen(7000)`), greets the one connection it takes and prints what comes back. From the host: `nc localhost 5561` |
 | `amqpd` | the AMQP 0-9-1 broker on port 5672 (manifest `listen(5672)` and `provide("amqp")`); start it with `run amqpd &` ([guide](amqp.md)) |
 | `amqpcat sub\|pub\|get ...` | a client of `amqpd` (its manifest asks for `service("amqp")`): `sub QUEUE N [crash]` consumes N messages, `pub QUEUE N TEXT` publishes TEXT N times (`#SIZE`: SIZE bytes), `get QUEUE` takes one. Not run without `amqpd` |
@@ -101,7 +105,7 @@ Each instance runs one program at a time for each linked instance.
 | `clock` | an analog clock in a window, with the date as its title; run it from the terminal window with `run clock &`, close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `monitor` | the system monitor: harts, the busiest domains (actors, mailboxes, CPU, budgets, pages, what each program was granted) and the messages between them, once a second; run it from the terminal window with `run monitor &` (`beta:run monitor &` watches a linked instance), close it with its close box. Elsewhere it has no display, says so and exits with code 1 |
 | `editor FILE` | edit a UTF-8 file in `data/editor`; run `run editor FILE &` from a terminal window |
-| `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. The close box types `exit`, and once the shell has exited it closes the window |
+| `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. PageUp/PageDown scroll back through 200 lines of history; basic ANSI cursor and erase sequences, SGR colours and styles, the alternate screen and cursor visibility work. The close box types `exit`, and once the shell has exited it closes the window |
 
 `ls` shows everything else on the disk: the web server's directory
 `www`, `authorized_keys`, and whatever you have written.
@@ -136,7 +140,10 @@ The disk is 16 MiB with up to 511 files and directories. A name is 1 to
 the working directory, or from the top if it starts with `/`. The shell
 works out `.` and `..` itself. `ls` shows a directory as `name/` with
 how many entries it has. A write becomes visible only when it is complete: a crash or
-a killed QEMU leaves the old file intact. A file needs one free run of
-disk as long as itself, so after many writes a large file may not fit
-even when `ls` shows enough free space. See
+a killed QEMU leaves the old file intact. A file is one contiguous run
+while it is written, but when no other file is being written the file
+system compacts live files toward the start of the disk before reserving
+space, so free space merges and a file may be larger than any run that
+was free before. A file larger than every free run cannot move, so in
+that case free space can stay fragmented. See
 [subsystems/storage.md](../subsystems/storage.md).

@@ -14,9 +14,13 @@ stage> trace off
 stage> trace dump
 ```
 
-`trace dump` prints every hart's ring on the console once the console
+`trace dump` prints every hart's log on the console once the console
 has written everything else. Boot with `trace=on` to record from the
-start. Each hart keeps its last 4,096 events.
+start. Logs grow in 4,096-event chunks, so a long run keeps every event.
+`trace filter dD.aI` records only events where that actor is the sender,
+target or reply target (`-dD.aI` removes it; `trace filter clear` clears
+the filter). Actor numbers are the `dD.aI` labels in dumps and
+`[dD.aI]` debug lines.
 
 ## Live, in a window
 

@@ -53,8 +53,15 @@
 //!   `#error(Full)` at once when 8 opens already wait. The holder is
 //!   watched, so when its actor dies the connection is reset at once.
 //! - `#bind(port)` with caps [listener]: UDP datagrams to `port` arrive as
-//!   `#datagram(ip, src_port, dst_port)` with the data as payload.
-//!   `#sendto(ip, dst_port, src_port)` with a payload sends one.
+//!   `#datagram(ip, src_port, dst_port)` with the data as payload;
+//!   port 0 picks an ephemeral port (49152 and up) and the answer is
+//!   `#ok(port)`. `#unbind(port)` releases one. `#sendto(ip, dst_port,
+//!   src_port)` with a payload sends one; with a continuation it answers
+//!   `#ok` or `#error`.
+//! - `#resolve(ip, port)` with a host name payload: `#ok(ip)` with the
+//!   first IPv4 address the DNS server at `ip:port` answers, or
+//!   `#error(Dead)` when there is no answer or no A record, and
+//!   `#error(Full)` with four questions already in flight.
 //! - `#ping(ip)` with a continuation: an ICMP echo request; the answer is
 //!   `#pong(seq, rtt_us)` or, after a second, `#timeout(seq)`.
 //! - `#stats` with a continuation: `#netstats(frames_in, frames_out,
@@ -78,11 +85,15 @@
 //!   ask for statistics; anything else is refused with `BadCap`.
 //! - A client capability with the `PROGRAM_BADGE` bit (what the root
 //!   actor grants a program whose manifest lists `service("net")`) may
-//!   only `#connect` and `#ping`, and have `tcp::OWNER_CONNS` connections
-//!   open at once (`Full` past that; up to `tcp::MAX_OWNERS` such
-//!   clients). A connection whose holder has died is reset at once (the
-//!   stack watches the program's actor; an event that fails with `Dead`
-//!   still catches a holder it could not watch). With
+//!   `#connect`, `#ping`, `#bind`, `#unbind`, `#sendto` and `#resolve`,
+//!   and have `tcp::OWNER_CONNS` connections open at once (`Full` past
+//!   that; up to `tcp::MAX_OWNERS` such clients). A connection whose
+//!   holder has died is reset at once (the stack watches the program's
+//!   actor; an event that fails with `Dead` still catches a holder it
+//!   could not watch). A program's UDP bindings belong to its badge: it
+//!   may send only from its own bound port, binds ports 1024 and up (or 0
+//!   for an ephemeral one), and a dead program's binding is taken over by
+//!   the next `#bind` or datagram that finds it gone. With
 //!   `LISTEN_BADGE` too (manifest `listen PORT`), it may also `#listen`
 //!   and give `#credit` on the port in badge bits 32 to 47; the
 //!   connections it accepts count against the same limit, and a dead
@@ -107,6 +118,12 @@ const PROTO_UDP: u8 = 17;
 
 const FRAME_MAX: usize = 1514;
 const LISTENERS: usize = 8;
+/// The DNS server on QEMU's user network, and the local port our
+/// resolver sends from (kept out of program binds).
+const DNS_SERVER: u32 = 0x0a00_0203;
+const DNS_LOCAL: u16 = 53053;
+const DNS_PENDING: usize = 4;
+const DNS_TIMEOUT_MS: u64 = 3000;
 
 /// The badge bit of a statistics-only client capability (SSH design,
 /// step 2): `#ping`, `#stats` and the other `*stats` only. Root mints it
@@ -125,12 +142,38 @@ pub const PROGRAM_BADGE: u64 = 1 << 60;
 /// LISTEN_BADGE | port << 32 | n`.
 pub const LISTEN_BADGE: u64 = 1 << 59;
 
-/// Whether a program client with badge `b` may send `d`: `#connect` and
-/// `#ping`, and with `LISTEN_BADGE`, `#listen` and `#credit` on its port.
+/// Whether a program client with badge `b` may send `d`: `#connect`,
+/// `#ping`, the program's own UDP operations and `#resolve`, and with
+/// `LISTEN_BADGE`, `#listen` and `#credit` on its port.
 fn program_may(b: u64, d: &Delivery) -> bool {
     let port = b >> 32 & 0xffff;
-    d.tag == tag!("connect") || d.tag == tag!("ping") || (b & LISTEN_BADGE != 0 && (d.tag == tag!("listen") || d.tag == tag!("credit")) && d.data[0] == port)
+    [tag!("connect"), tag!("ping"), tag!("bind"), tag!("unbind"), tag!("sendto"), tag!("resolve")].contains(&d.tag)
+        || (b & LISTEN_BADGE != 0 && (d.tag == tag!("listen") || d.tag == tag!("credit")) && d.data[0] == port)
 }
+
+fn program_badge(b: u64) -> bool {
+    b & (tcp::CONN_BADGE | PROGRAM_BADGE) == PROGRAM_BADGE
+}
+
+#[derive(Clone, Copy)]
+struct UdpBind {
+    port: u16,
+    cap: CapSlot,
+    /// The program client badge that owns it, or 0 for the system's own.
+    owner: u64,
+}
+
+const NO_UDP_BIND: UdpBind = UdpBind { port: 0, cap: NO_CAP, owner: 0 };
+
+#[derive(Clone, Copy)]
+struct DnsQuery {
+    id: u16,
+    reply: CapSlot,
+    server: u32,
+    server_port: u16,
+}
+
+const NO_DNS_QUERY: DnsQuery = DnsQuery { id: 0, reply: NO_CAP, server: 0, server_port: 0 };
 
 struct Pending {
     next_hop: u32,
@@ -157,7 +200,10 @@ pub(crate) struct Stack {
     arp: [(u32, [u8; 6]); 8],
     arp_next: usize,
     pending: Pending,
-    udp_bind: [(u16, CapSlot); LISTENERS],
+    udp_bind: [UdpBind; LISTENERS],
+    udp_next: u16,
+    dns: [DnsQuery; DNS_PENDING],
+    dns_seq: u16,
     tcp: tcp::Tcp,
     ping: Option<Ping>,
     ping_seq: u16,
@@ -203,7 +249,10 @@ static mut S: Stack = Stack {
     arp: [(0, [0; 6]); 8],
     arp_next: 0,
     pending: Pending { next_hop: 0, len: 0, frame: [0; FRAME_MAX] },
-    udp_bind: [(0, NO_CAP); LISTENERS],
+    udp_bind: [NO_UDP_BIND; LISTENERS],
+    udp_next: 49152,
+    dns: [NO_DNS_QUERY; DNS_PENDING],
+    dns_seq: 1,
     tcp: tcp::Tcp::new(),
     ping: None,
     ping_seq: 0,
@@ -555,12 +604,20 @@ impl Stack {
             return;
         }
         let (sport, dport) = (be16(b, 0), be16(b, 2));
-        let Some(&(_, listener)) = self.udp_bind.iter().find(|l| l.0 == dport && l.1 != NO_CAP) else {
+        if dport == DNS_LOCAL {
+            self.dns_input(src, sport, &b[8..]);
+            return;
+        }
+        let Some(i) = self.udp_bind.iter().position(|l| l.port == dport && l.cap != NO_CAP) else {
             return;
         };
         self.datagrams += 1;
+        let listener = self.udp_bind[i].cap;
         let m = Message::with(tag!("datagram"), [src as u64, sport as u64, dport as u64]);
-        let _ = rt::send_buf(listener, NO_CAP, &m, &b[8..]);
+        if rt::send_buf(listener, NO_CAP, &m, &b[8..]) == Err(Error::Dead) && self.udp_bind[i].owner != 0 {
+            let old = core::mem::replace(&mut self.udp_bind[i], NO_UDP_BIND);
+            let _ = rt::drop_cap(old.cap);
+        }
     }
 
     fn udp_send(&mut self, dst: u32, dport: u16, sport: u16, data: &[u8]) {
@@ -577,6 +634,139 @@ impl Stack {
         put16(&mut b, 6, sum);
         self.datagrams += 1;
         self.ip_send(dst, PROTO_UDP, &b[..n]);
+    }
+
+    /// Forget program bindings whose program has died.
+    fn reap_udp(&mut self) {
+        for i in 0..self.udp_bind.len() {
+            let b = self.udp_bind[i];
+            if b.cap != NO_CAP && b.owner != 0 {
+                let m = Message::with(tag!("udp_listener"), [b.port as u64]);
+                if rt::send(b.cap, NO_CAP, &m) == Err(Error::Dead) {
+                    let old = core::mem::replace(&mut self.udp_bind[i], NO_UDP_BIND);
+                    let _ = rt::drop_cap(old.cap);
+                }
+            }
+        }
+    }
+
+    fn udp_bind(&mut self, port: u16, cap: CapSlot, owner: u64) -> Result<u16, Error> {
+        if cap == NO_CAP {
+            return Err(Error::BadCap);
+        }
+        if owner != 0 && (port == DNS_LOCAL || (port != 0 && port < 1024)) {
+            return Err(Error::BadCap);
+        }
+        if owner != 0 {
+            self.reap_udp();
+        }
+        let port = if port == 0 {
+            let start = if self.udp_next >= 49152 { self.udp_next } else { 49152 };
+            let mut p = start;
+            loop {
+                if p != DNS_LOCAL && !self.udp_bind.iter().any(|b| b.cap != NO_CAP && b.port == p) {
+                    self.udp_next = if p == u16::MAX { 49152 } else { p + 1 };
+                    break p;
+                }
+                p = if p == u16::MAX { 49152 } else { p + 1 };
+                if p == start {
+                    return Err(Error::Full);
+                }
+            }
+        } else {
+            port
+        };
+        if let Some(i) = self.udp_bind.iter().position(|b| b.cap != NO_CAP && b.port == port) {
+            let old = self.udp_bind[i];
+            if old.owner == 0 {
+                return Err(Error::Full);
+            }
+            let notice = Message::with(tag!("udp_listener"), [port as u64]);
+            if rt::send(old.cap, NO_CAP, &notice) != Err(Error::Dead) {
+                return Err(Error::Full);
+            }
+            let old = core::mem::replace(&mut self.udp_bind[i], NO_UDP_BIND);
+            let _ = rt::drop_cap(old.cap);
+        }
+        let Some(slot) = self.udp_bind.iter_mut().find(|b| b.cap == NO_CAP) else {
+            return Err(Error::Full);
+        };
+        *slot = UdpBind { port, cap: rt::keep(cap)?, owner };
+        Ok(port)
+    }
+
+    fn udp_unbind(&mut self, port: u16, owner: u64) -> Result<(), Error> {
+        let Some(i) = self.udp_bind.iter().position(|b| b.cap != NO_CAP && b.port == port) else {
+            return Err(Error::BadCap);
+        };
+        if self.udp_bind[i].owner != owner {
+            return Err(Error::BadCap);
+        }
+        let old = core::mem::replace(&mut self.udp_bind[i], NO_UDP_BIND);
+        let _ = rt::drop_cap(old.cap);
+        Ok(())
+    }
+
+    fn udp_send_from(&mut self, owner: u64, dst: u32, dport: u16, sport: u16, data: &[u8]) -> Result<(), Error> {
+        if owner != 0 && !self.udp_bind.iter().any(|b| b.cap != NO_CAP && b.owner == owner && b.port == sport) {
+            return Err(Error::BadCap);
+        }
+        self.udp_send(dst, dport, sport, data);
+        Ok(())
+    }
+
+    // ---- DNS ------------------------------------------------------------
+
+    fn dns_resolve(&mut self, mut server: u32, mut server_port: u16, name: &[u8], reply: CapSlot) {
+        if server == 0 {
+            server = DNS_SERVER;
+        }
+        if server_port == 0 {
+            server_port = 53;
+        }
+        if reply == NO_CAP || name.is_empty() || name.len() > 253 {
+            if reply != NO_CAP {
+                answer(reply, Err(Error::BadAddr));
+            }
+            return;
+        }
+        let mut query = [0u8; 300];
+        let Some(slot) = self.dns.iter().position(|q| q.reply == NO_CAP) else {
+            answer(reply, Err(Error::Full));
+            return;
+        };
+        let mut id = self.dns_seq;
+        while id == 0 || self.dns.iter().any(|q| q.reply != NO_CAP && q.id == id) {
+            id = id.wrapping_add(1);
+        }
+        self.dns_seq = id.wrapping_add(1);
+        let Some(n) = dns_query(id, name, &mut query) else {
+            answer(reply, Err(Error::BadAddr));
+            return;
+        };
+        let Ok(reply) = rt::keep(reply) else { return };
+        self.dns[slot] = DnsQuery { id, reply, server, server_port };
+        self.udp_send(server, server_port, DNS_LOCAL, &query[..n]);
+        self.after(DNS_TIMEOUT_MS, tag!("dnsto"), id as u64, 0);
+    }
+
+    fn dns_input(&mut self, src: u32, sport: u16, data: &[u8]) {
+        let Some(id) = dns_response_id(data) else { return };
+        let Some(i) = self.dns.iter().position(|q| q.reply != NO_CAP && q.id == id && q.server == src && q.server_port == sport) else {
+            return;
+        };
+        let q = core::mem::replace(&mut self.dns[i], NO_DNS_QUERY);
+        let m = match dns_answer(data) {
+            Some(ip) => Message::with(tag!("ok"), [ip as u64]),
+            None => Message::with(tag!("error"), [Error::Dead.code() as u64]),
+        };
+        let _ = rt::send(q.reply, NO_CAP, &m);
+    }
+
+    fn dns_timeout(&mut self, id: u64) {
+        let Some(i) = self.dns.iter().position(|q| q.reply != NO_CAP && q.id as u64 == id) else { return };
+        let q = core::mem::replace(&mut self.dns[i], NO_DNS_QUERY);
+        let _ = rt::send(q.reply, NO_CAP, &Message::with(tag!("error"), [Error::Dead.code() as u64]));
     }
 
         fn stats(&self) -> Message {
@@ -596,10 +786,99 @@ impl Stack {
     }
 }
 
-fn keep_listener(table: &mut [(u16, CapSlot); LISTENERS], port: u16, cap: CapSlot) -> Result<(), Error> {
-    let slot = table.iter_mut().find(|l| l.1 == NO_CAP).ok_or(Error::Full)?;
-    *slot = (port, rt::keep(cap)?);
-    Ok(())
+/// Build a recursive DNS query for an IPv4 address from `name`.
+fn dns_query(id: u16, name: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.len() < 16 || name.is_empty() {
+        return None;
+    }
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    if name.is_empty() {
+        return None;
+    }
+    out[..12].fill(0);
+    put16(out, 0, id);
+    put16(out, 2, 0x0100);
+    put16(out, 4, 1);
+    let mut at = 12usize;
+    for label in name.split(|&b| b == b'.') {
+        if label.is_empty()
+            || label.len() > 63
+            || !label.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        if at + 1 + label.len() > 267 || at + 1 + label.len() + 5 > out.len() {
+            return None;
+        }
+        out[at] = label.len() as u8;
+        at += 1;
+        out[at..at + label.len()].copy_from_slice(label);
+        at += label.len();
+    }
+    out[at] = 0;
+    at += 1;
+    put16(out, at, 1); // A
+    put16(out, at + 2, 1); // IN
+    Some(at + 4)
+}
+
+fn dns_response_id(b: &[u8]) -> Option<u16> {
+    (b.len() >= 12 && b[2] & 0x80 != 0).then(|| be16(b, 0))
+}
+
+fn dns_skip_name(b: &[u8], mut at: usize) -> Option<usize> {
+    for _ in 0..128 {
+        let len = *b.get(at)? as usize;
+        if len == 0 {
+            return Some(at + 1);
+        }
+        if len & 0xc0 == 0xc0 {
+            return (at + 2 <= b.len()).then_some(at + 2);
+        }
+        if len & 0xc0 != 0 || len > 63 {
+            return None;
+        }
+        at += 1 + len;
+        if at > b.len() {
+            return None;
+        }
+    }
+    None
+}
+
+/// The first IPv4 address in a DNS answer, if it succeeded.
+fn dns_answer(b: &[u8]) -> Option<u32> {
+    if b.len() < 12 || b[2] & 0x80 == 0 || b[3] & 0x0f != 0 {
+        return None;
+    }
+    let qd = be16(b, 4) as usize;
+    let an = be16(b, 6) as usize;
+    let mut at = 12;
+    for _ in 0..qd {
+        at = dns_skip_name(b, at)?;
+        at = at.checked_add(4)?;
+        if at > b.len() {
+            return None;
+        }
+    }
+    for _ in 0..an {
+        at = dns_skip_name(b, at)?;
+        if at + 10 > b.len() {
+            return None;
+        }
+        let typ = be16(b, at);
+        let class = be16(b, at + 2);
+        let len = be16(b, at + 8) as usize;
+        at += 10;
+        if at + len > b.len() {
+            return None;
+        }
+        if typ == 1 && class == 1 && len == 4 {
+            return Some(be32(b, at));
+        }
+        at += len;
+    }
+    None
 }
 
 fn answer(reply: CapSlot, r: Result<(), Error>) {
@@ -611,6 +890,10 @@ fn answer(reply: CapSlot, r: Result<(), Error>) {
 }
 
 fn stack(state: usize, d: &Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        println!("tcpip: crashing on request");
+        rt::crash();
+    }
     handle(state, d);
     // Servers whose rings got completions in this run get a wake-up.
     let s = unsafe { &mut *core::ptr::addr_of_mut!(S) };
@@ -698,6 +981,7 @@ fn handle(_state: usize, d: &Delivery) {
         }
         t if t == tag!("credit") => s.tcp_credit(d.data[0] as u16, d.data[1]),
         t if t == tag!("pingto") => s.ping_timeout(d.data[0]),
+        t if t == tag!("dnsto") => s.dns_timeout(d.data[0]),
         t if t == tag!("fring_attach") => {
             // A (re)started driver: its capability comes along.
             if d.caps[1] != NO_CAP {
@@ -774,14 +1058,33 @@ fn handle(_state: usize, d: &Delivery) {
             }
         }
         t if t == tag!("bind") => {
-            let r = keep_listener(&mut s.udp_bind, d.data[0] as u16, d.caps[0]);
-            if r.is_ok() {
-                println!("tcpip: udp port {} has a listener", d.data[0]);
+            let owner = program_badge(d.badge).then_some(d.badge).unwrap_or(0);
+            match s.udp_bind(d.data[0] as u16, d.caps[0], owner) {
+                Ok(port) => {
+                    println!("tcpip: udp port {} has a listener", port);
+                    if d.reply != NO_CAP {
+                        let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ok"), [port as u64]));
+                    }
+                }
+                Err(e) => answer(d.reply, Err(e)),
             }
-            answer(d.reply, r);
+        }
+        t if t == tag!("unbind") => {
+            let owner = program_badge(d.badge).then_some(d.badge).unwrap_or(0);
+            let r = s.udp_unbind(d.data[0] as u16, owner);
+            if d.reply != NO_CAP {
+                answer(d.reply, r);
+            }
         }
         t if t == tag!("sendto") => {
-            s.udp_send(d.data[0] as u32, d.data[1] as u16, d.data[2] as u16, unsafe { d.payload() });
+            let owner = program_badge(d.badge).then_some(d.badge).unwrap_or(0);
+            let r = s.udp_send_from(owner, d.data[0] as u32, d.data[1] as u16, d.data[2] as u16, unsafe { d.payload() });
+            if d.reply != NO_CAP {
+                answer(d.reply, r);
+            }
+        }
+        t if t == tag!("resolve") => {
+            s.dns_resolve(d.data[0] as u32, d.data[1] as u16, unsafe { d.payload() }, d.reply);
         }
         t if t == tag!("lossy") => {
             s.tcp.lossy = d.data[0];

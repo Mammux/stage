@@ -116,33 +116,68 @@ a capability that comes home arrives as a proxy for a proxy).
   them. A local target that answers `Full` makes the bridge wait for
   `#writable` with the frame still in its receive buffer, so it reads
   nothing more, gives no TCP window back, and the peer stops.
-* **Into the bridge.** A request the link has no room for (transmit
-  buffer 64 KiB, or no question slot) is answered `#error(Full)`, as a
-  caretaker in front of a full actor would. One-way sends have no
-  continuation, so they are dropped and counted (`refused` in
-  `#linkstats`).
+* **Separate queues.** The bridge fills two transmit queues: a 64 KiB
+  control queue for everything except `Deliver` (`Credit`, `Answer`,
+  `Broken`, `Drop`, `Ping`, `Pong`, `Bye`) and a 128 KiB data queue for
+  `Deliver` frames. Controls have priority and are never blocked by data
+  waiting for peer credit, so neither side can deadlock under
+  bidirectional one-way load. Frames are sealed one at a time in wire
+  order just before they are handed to the stack.
+* **Into the bridge.** A request the data queue has no room for, or a
+  request with no question slot, is answered `#error(Full)`, as a
+  caretaker in front of a full actor would; the fit check uses the
+  frame's exact length. One-way sends have no continuation, so they are
+  dropped and counted (`refused` in `#linkstats`).
 * **Why one-way sends can be refused.** A proxy is a forwarding hop: it
   must consume each message in its handler, so it cannot push back on a
   sender that does not wait for answers. Across a link, unlike within one
   machine, the far side's mailbox cannot refuse the send. A stream of
-  one-way messages must take credit from its receiver: `demo=link` sends
-  5,000 in windows of 200, each window closed by an ask.
+  one-way messages can use `rt::bridge::Push`: it sends up to 512
+  messages or 96 KiB, then sends a barrier ask (reserved tag
+  `link_barrier`) through the same proxy. The peer's bridge answers the
+  barrier in frame order, after every earlier `Deliver` has been handed
+  to its target, without delivering the barrier itself; when the answer
+  returns, `Push` starts the next window. `demo=link` sends 5,000
+  messages through `Push`, all counted. Raw one-way sends that outrun
+  the 128 KiB data queue are still refused and counted.
 
-## Link loss
+## Link loss and reconnection
 
 A `Ping` goes out every second. The link is lost when the connection
-closes, a frame does not decode, or nothing arrives for 5 s. Then every
-question breaks (`#broken(Dropped)`), every proxy is killed (sends to it
-fail with `Dead`), every export is dropped, and later requests to the
-control capability are answered `#error(Dead)`. There is no reconnection:
-make a new bridge.
+closes, a frame does not decode or fails its seal, or nothing arrives for
+5 s. Then every question breaks (`#broken(Dropped)`), every proxy is
+killed (sends to it fail with `Dead`), every export is dropped, and later
+requests to the control capability are answered `#error(Dead)`.
+
+An outbound link (`link=connect` or `link connect`) is retried by root
+from its first failed attempt, and reconnected after loss once it was
+up. Root keeps the link's row and address, shows it as `retrying` in
+`links` with the reason and seconds until the next attempt, and tries in
+the background with backoff of 1, 2, 4, 8, 16, then 30 s. The first
+command still answers with the initial failure (e.g. "could not
+connect"); root logs that it will retry and does so in the background.
+Each attempt starts a fresh bridge and handshake, with fresh ephemeral
+X25519 keys, fresh export and import ids, and fresh proxies; the old
+session's proxies stay dead and the peer's programs under the old link
+stay ended. When the new session comes up its number is the old one plus
+one (`session N` in `links`), and root re-registers the peer's `fs`
+under `fs@NAME` (and its runner); `NAME:` names work again, while
+capabilities held from the old session do not. `link close NAME` closes
+an up link (`Bye`) or forgets a retrying/lost one, stops retrying it,
+and leaves the row `lost` with "closed by this side". An inbound link
+(`ACCEPT`) has no address to dial, so it stays `lost` until the peer
+reconnects; when a new inbound link comes up with the name of an older
+lost or retrying row, root takes over that row's session number and
+removes the old row. Inbound links and `demo=link`'s one-shot checks are
+not retried.
 
 ## Keys
 
 * **Seeds.** `kernel/build_keys.rs` makes `target/link/NAME.seed` for
   alpha, beta, gamma, delta and the names in `STAGE_LINK_NAMES` (xtask
   sets it for `run --args name=X`), and `untrusted/mallory.seed` for the
-  tests, then writes the disk's `peers`: `NAME HEX` for every seed in
+  tests, then writes the disk's `peers`: `NAME HEX` plus the default
+  policy (`run cpu_ms=10000 pages=1024 kmem=262144`) for every seed in
   `target/link/`. xtask adds `linkkey=HEX` to the boot arguments of a
   named instance; the kernel puts it in the secrets page (bytes 32..64,
   the name at 64..80) and prints `linkkey=...` in its log.
@@ -150,8 +185,13 @@ make a new bridge.
   seed, then the link seed. A capability badged `LINK_ONLY` (bit 40) may
   only `#linkpublic` and `#linksign`; no other may use the link key.
   Each bridge gets one, and a capability to the entropy actor.
-* **Trust.** Root reads `peers` once and passes it to each bridge
-  (`Trust`, 48-byte entries) before `Names` starts the link.
+* **Trust and policy.** Root reads `peers` once and passes the pinned
+  names and keys to each bridge (`Trust`, 48-byte entries) before `Names`
+  starts the link; the wire format does not change. Root keeps each
+  entry's policy (`run`/`no-run`, `cpu_ms=N`, `pages=N`, `kmem=N`,
+  defaulting to `run`, 10 s, 1,024 pages and 256 KiB for old
+  `NAME HEX` lines) and applies it when the peer's name is known. The
+  generated file writes the defaults explicitly.
 
 ## Root's side
 
@@ -170,8 +210,9 @@ Root keeps a table of up to 8 links (`user/root/src/link.rs`):
   link that never came up is ended the same way, with the bridge's
   reason (`WaitLost`'s payload).
 * `#links` answers with the table as text, `#linktamper(name)` sends the
-  bridge `Tamper` (a test hook); both, and `#linkto`, are for the console
-  and admin badges only.
+  bridge `Tamper` (a test hook), and `#linkclose(name)` handles
+  `link close NAME`; all of these, and `#linkto`, are for the console and
+  admin badges only.
 * `lecho` (an echo, call-back and counting service) starts with the
   first link. With `demo=link` (the kernel adds `LINK_CHECKS` to the
   boot word), the connecting end runs the checks
@@ -220,12 +261,15 @@ in root's domain, state = the link's slot) that the program writes to:
 
 The relay is also the **banker** of its link's programs (the kernel's
 `#exhausted` carries no badge, so the actor it reaches tells the link):
-each program's domain has 10 s of CPU, 1,024 pages (4 MiB) and 256 KiB of
-kernel memory, and on `#exhausted` the relay kills it and answers the
-peer `#failed("it used its CPU budget (10 s)")` or the like. When the
-link is lost, root tells the relay and kills the guest domain, so the
-peer's programs end with the link. One program runs at a time for each
-link.
+each program's domain gets its peer's budgets from `peers` (by default
+10 s of CPU, 1,024 pages / 4 MiB and 256 KiB of kernel memory), and on
+`#exhausted` the relay kills it and answers the peer `#failed` with the
+actual limit (`"it used its CPU budget (10 s)"`, or the configured value
+such as `(500 ms)`). The `run` right is checked on every runner request:
+a peer marked `no-run` gets `#failed("the peer may not run programs
+here")` and no program is loaded. When the link is lost, root tells the
+relay and kills the guest domain, so the peer's programs end with the
+link. One program runs at a time for each link.
 
 **Graphical programs.** A `#runon` from the terminal window's shell
 (`ROOT_DESKTOP`) also carries a display labelled `HOST:PROGRAM` in the
@@ -234,9 +278,11 @@ which means nothing to a peer). The peer's root gives it to the program
 in `#display`, with its own memory actor, `#own` and `#clock`, before the
 relay's `#start`; without it a graphical program has no display, as
 from the console shell. The program draws through list windows, whose
-commands, presents and events are ordinary proxied messages
-([gui.md](gui.md#list-windows-and-remote-windows)); a bridge proxy
-refuses the surface buffer a surface window would need. The terminal
+commands and presents are ordinary proxied asks
+([gui.md](gui.md#list-windows-and-remote-windows)); the compositor marks
+their display labels remote and delivers their events with
+`rt::bridge::Push`, a barrier per burst. A bridge proxy refuses the
+surface buffer a surface window would need. The terminal
 (`beta:run term &`) also asks the peer's root for a shell, which gets
 the `user` profile under the link's guest domain.
 

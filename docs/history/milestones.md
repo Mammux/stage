@@ -75,10 +75,20 @@ build log next to this file if the work had steps worth recording).
 | AMQP | `amqpd`, an AMQP 0-9-1 broker in memory (`run amqpd &`, port 5672): the `stage-amqp` crate (codec, topic matching, a shared store of 2 KiB chunks with a loom-checked free list, the broker core), a domain of a main actor, a broker actor and 16 connection actors; direct, fanout and topic exchanges, prefetch as credit, acknowledgements, `mandatory`, confirms, heartbeats, PLAIN users from `data/amqpd/users`. Manifest `listen(PORT)` (tcpip `LISTEN_BADGE`, unrouted events held) and `provide NAME`; Stage-native clients through `service("amqp")`: 16 session actors, `rt::amqp`, `amqpcat`; tcpip sends window updates without waiting for the delayed ACK; `demo=net amqp` (seven steps) | | |
 | Docs | TODO and history hygiene: the keyboard layout note now says US and Norwegian, and rows that followed "Decisions worth remembering" are back in the milestone table | | |
 | Kernel | Cap-table growth charged to the domain's kernel-memory quota: growth reserves the slots and free list, a failed charge gives `Full`, and `demo=banker` part 5 checks filling a table under a 512-byte quota, one `#exhausted(kmem)` and reusing a freed slot without another charge | | |
+| Storage | Compaction: `#create` runs through the table-change queue and, when no other writer is live, packs live files toward the start of the disk one file per copy-on-write table commit, allowing a file larger than the largest free run; `demo=shell disk=keep` now starts from a fragmented disk and copies 1 MiB into it | | |
+| Net | Program UDP and DNS: `service("net")` programs may bind, unbind and send UDP with owned ports and receive datagrams (`rt::net::Udp`, `UdpInbox`, `datagram`); `#resolve` asks a DNS server for an IPv4 A record with a 3 s timeout (`Net::resolve`, `resolve_at`); `nc -u` and `nc resolve`; `demo=net` checks a program's UDP datagram and a host DNS answer | | |
+| Link | Reconnection: an outbound link that was up retries after loss with 1/2/4/8/16/30 s backoff as a new bridge and handshake session, showing `retrying` and then `session N`; old proxies stay dead and peer programs end with the old session; inbound links take over the old session number when the peer returns; `demo=link` checks a tampered link reconnects as session 2 | | |
+| GUI | Terminal scrollback and basic ANSI escapes: 200-line history with PageUp/PageDown, Up/Down and Ctrl+Home/End; CSI cursor movement, positioning, erase (`J`/`K`) and save/restore (`s`/`u`); `spew ansi` and `demo=term` check the marker and scrollback | | |
+| Trace | Per-actor trace filters (`#filter` and shell `trace filter dD.aI|-dD.aI|clear`) and chunked per-hart logs that keep events when a ring fills instead of overwriting the oldest | | |
+| Services | Supervision of the console driver, shell, network stack shards, echo service and link listener: caretakers connect console and shell across restarts, each stack shard has a badge-preserving proxy that root retargets, and a shard restart reattaches its ring and restarts the built-in services that listen on it; `crash console`, `crash shell`, `crash tcpip`, `crash tcpip1..3` and `crash echod` | | |
+| Link | Per-peer policy in `peers` (`run`/`no-run`, `cpu_ms=`, `pages=`, `kmem=`), enforced by root's runner and relay with the actual limit in budget errors; separate control/data bridge transmit queues with exact frame-size admission, so `Credit`/answers are never blocked by `Deliver` data, and `demo=link` bursts 5,000 one-way sends in windows of 500 without loss | | |
 | Net | Dead network holders are watched eagerly: the stack monitors a program's actor for `#connect` and `#listen` and the holder of a system active open, and resets the connection on `#down`; `nc crash`'s connection ends as soon as `nc` dies, without waiting for the host | | |
 | AMQP | Broker restart frees the store chunks the old broker held (`Broker::clear`), resets connection and session actors on `#wire`, and frees in-flight publishes on the broken teardown path; host test `clear_frees_every_message` | | |
 | Storage | `#dir` through a caretaker returns another forward badge of the same caretaker, so revoking the caretaker revokes the directory capability with it; `demo=revoke` checks it | | |
 | Kernel | Per-hart kernel stack guard pages: `KSTACKS` is placed in its own 2 MiB-aligned `.bss.stacks` section, the boot table splits the kernel image at 2 MiB (4 KiB pages around the stacks), and the guard page below each hart's stack is unmapped | | |
+| Link | Link control polish: outbound connections retry from the first failed attempt, `link close NAME` stops retries and closes an up link by `Bye`; `rt::bridge::Push` sends reliable one-way streams using a reserved `link_barrier` ask answered in frame order by the peer bridge; `demo=link` uses it for 5,000 sends | | |
+| GUI | Terminal SGR and modes: per-cell colours and styles (16/256/24-bit foreground and background, bold, dim, underline, reverse), the alternate screen (`?1049h`/`?1049l`, `?47`, `?1047`) and cursor visibility (`?25h`/`?25l`); `spew ansi` exercises them and `demo=term` checks the coloured pixels and that the alternate screen left the main screen intact | | |
+| GUI | Remote-window events use `rt::bridge::Push`: remote display labels are marked by `#label(id, remote)`, the compositor queues window events inside the 32-event credit and a drain task sends each burst with a barrier; `demo=rwindow` checks close boxes and typing over the link | | |
 | Pure actors | `rt::pure_actor!` (stateless `&self` methods on a zero-sized type, no capabilities in arguments or answers, same client and `serve` as `actor!`) and the `checksum` disk program, a pure actor that answers SHA-256 and SHA-512 digests of a short message | | |
 
 ## Decisions worth remembering
@@ -109,16 +119,17 @@ build log next to this file if the work had steps worth recording).
 * **One-way sends across a link can be refused** (link, 2026-12-13). A
   proxy is a forwarding hop that must consume each message, so a sender
   that never waits cannot be slowed down end to end. The bridge answers
-  an ask it has no room for with `#error(Full)` and drops a one-way send
-  (counted as `refused`); streams take credit from their receiver. The
-  design doc's "backpressure end to end, never drops" goal was revised
-  to this.
+  an ask it has no room for with `#error(Full)` and drops a raw one-way
+  send (counted as `refused`); streams take credit from their receiver,
+  and `rt::bridge::Push` supplies barrier windows through a reserved
+  `link_barrier` ask. The design doc's "backpressure end to end, never
+  drops" goal was revised to this.
 * **Running programs across links** (2026-12-15, Magnus's choices). A
   binary from a pinned peer is trusted as a local file is: capabilities,
-  not where a binary came from, bound what a program can do. Any pinned
-  peer may run programs here, with only a console, fixed budgets (10 s
-  of CPU, 4 MiB, 256 KiB of kernel memory) and an end when the link
-  goes. Unlike the design doc's first draft, the peer's runner is not
+  not where a binary came from, bound what a program can do. A peer in
+  `peers` may run programs here (the default; `no-run` refuses), with
+  only a console, budgets from its `peers` entry (default 10 s of CPU,
+  4 MiB, 256 KiB of kernel memory) and an end when the link goes. Unlike the design doc's first draft, the peer's runner is not
   registered as `run@NAME`: root keeps the proxy and the shell asks root
   (`#runon`), which also lets the console shell's program get a console
   with GRANT to pass across.

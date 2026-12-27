@@ -39,22 +39,16 @@ when a change leaves something out or an idea for later comes up.
   DMA buffers, not through shared buffers.
 * Caretakers are not transitive: capabilities that come back through a
   caretaker are not wrapped. A membrane would do it.
-* The console driver, the shell and the network stack shards are not
-  supervised; their peers hold their capabilities from boot.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 
-## Trace
-
-* No per-actor trace filters, and the oldest events are overwritten when
-  a ring wraps.
-
 ## Storage
 
-* No compaction: free space can fragment.
-* No files larger than the largest free run.
+* Compaction moves one file at a time into a free run; a file larger
+  than every free run cannot move, so free space can still stay
+  fragmented when only such files sit between small holes.
 * No appending in place.
 * At most 511 files and directories on a disk in all.
 * One disk only.
@@ -65,8 +59,9 @@ when a change leaves something out or an idea for later comes up.
   resizing, and no alpha between windows.
 * Only the US and Norwegian keyboard layouts (with AltGr and dead keys).
 * An app without event credit loses key events (they are counted).
-* The terminal knows no escape sequences (they are skipped) and has no
-  scrollback.
+* The terminal has basic CSI cursor/erase sequences, SGR colours and
+  styles, the alternate screen and 200 lines of scrollback, but no wide
+  characters or mouse reporting.
 * After a compositor restart, windows reopen where the new compositor
   places them, not where they were, and the focus starts empty.
 * The display mode is read once at boot: resizing QEMU's window later
@@ -81,15 +76,19 @@ when a change leaves something out or an idea for later comes up.
 
 ## Network
 
-* For programs (`service("net")`): no UDP or DNS. Listening only with
-  `listen(PORT)` in the manifest, one port, from 1024, not a system
-  service's; any program may ask for any such port (first come, first
-  served).
+* Program DNS resolves IPv4 A records only, through a server named in
+  the request (`10.0.2.3:53` by default); no IPv6, search domains or
+  DHCP-supplied server. Listening only with `listen(PORT)` in the
+  manifest, one port, from 1024, not a system service's; any program may
+  ask for any such port (first come, first served).
 * Active open (`#connect`) only on shard 0.
 * No IP fragments or options, and no DHCP.
 * No answering pings from the host (QEMU's user network does not pass
   them in).
-* Stack shards are not restarted.
+* Restarting a stack shard loses its connections, routed sessions, open
+  listeners and listeners' registrations; built-in services re-register,
+  but a running disk program must re-listen or reconnect itself (its
+  capability to the shard survives through the shard's proxy).
 * The stack's buffers are not charged to its clients' bankers.
 * Check the design's 2.5x speed-up at `-smp 4` on a host with 8 or more
   cores: a 4-core host shows 1.9 to 2.4x.
@@ -115,10 +114,15 @@ when a change leaves something out or an idea for later comes up.
 
 ## Links between instances
 
-* One-way sends have no backpressure across a link: a send the bridge
-  has no room for is dropped and counted. Streams must take credit from
-  their receiver.
-* No reconnection: link again by hand.
+* Raw one-way sends have no backpressure across a link: the bridge's
+  separate data queue holds 128 KiB of `Deliver` frames and controls are
+  not blocked by data backpressure, but a raw one-way send beyond that is
+  still dropped and counted. Credit-aware streams use `rt::bridge::Push`,
+  whose barrier asks wait in frame order; raw sends must not outrun that
+  window.
+* Inbound links have no address to dial, so an inbound link waits for
+  the peer to reconnect; outbound links retry from the first attempt
+  until `link close NAME`.
 * A capability that comes home arrives as a proxy for a proxy, not as
   itself (`Yours`).
 * No three-party handoff: a capability from B that A passes to C still
@@ -140,9 +144,9 @@ when a change leaves something out or an idea for later comes up.
 
 * No signed binaries: a program from a pinned peer is trusted as a local
   file is (capabilities bound what it can do).
-* Every pinned peer may run programs here, with the same fixed budgets
-  (10 s of CPU, 4 MiB of pages, 256 KiB of kernel memory) and only a
-  console: no per-peer budgets and no `run` right in `peers`.
+* The `peers` policy (`run`/`no-run`, `cpu_ms=`, `pages=`, `kmem=`) is
+  read once when the first link starts, so changing a peer's budgets
+  needs a restart; a peer's program still gets only a console.
 * One program at a time for each link, and one load at a time in all.
 * A program for a peer may write 16 KiB between flushes; more is lost
   (and reported).
@@ -155,5 +159,8 @@ when a change leaves something out or an idea for later comes up.
 * A remote terminal's shell gets no display, so `run clock &` in it says
   there is none.
 * A label has at most two list windows.
-* Events to a remote window are one-way sends inside the 32-event
-  credit, so a bridge with a full transmit buffer could drop one.
+* Events to a remote window go through `rt::bridge::Push` inside the
+  32-event credit and are flushed with a barrier at each burst; a link
+  with other one-way traffic filling its data queue can still refuse a
+  raw send elsewhere, but window events are not dropped by their own
+  stream.

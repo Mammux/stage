@@ -14,9 +14,9 @@
 //!
 //! Commands: `help`, `echo <text>`, `time`, `crash [service]`, `spin`,
 //! `ls [HOST:]`, `run <program> [&]`, `write <file> <text>`, `cat <file>`,
-//! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump`,
+//! `cp <from> <to>`, `sum <file>`, `rm <file>`, `revoke`, `names`, `trace on|off|dump|filter`,
 //! `ping [address]`, `netstat`, `netloss <n>`, `push <text>`, `mem`,
-//! `links`, `link connect [IP:]PORT`, `exit`. `links` and `link` ask the
+//! `links`, `link connect [IP:]PORT`, `link close NAME`, `exit`. `links` and `link` ask the
 //! root actor, which keeps the links to other instances.
 //! `push` asks every web server worker to send `text` as an event to its
 //! `/events` subscribers.
@@ -251,6 +251,19 @@ async fn trace_dump() {
     // Let the console catch up first.
     flush().await;
     trace(tag!("dump")).await;
+}
+
+async fn trace_filter(actor: u64, add: bool) {
+    let m = Message::with(tag!("filter"), [actor, add as u64]);
+    if let Some(d) = call(cap(tag!("tracer")), &m).await.ok() {
+        if actor == 0 {
+            say!("trace: filter cleared");
+        } else if add {
+            say!("trace: filtering {} actor(s)", d.data[0]);
+        } else {
+            say!("trace: filter has {} actor(s)", d.data[0]);
+        }
+    }
 }
 
 /// The file system, through the caretaker root put in front of it
@@ -675,6 +688,17 @@ async fn link_tamper(name: [u8; 128], len: usize) {
     }
 }
 
+/// `link close NAME`: close the link to NAME and stop retrying it.
+async fn link_close(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linkclose")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            say!("link: {}", d.payload_str(&mut [0; 128], "no answer"))
+        }
+        Err(_) => say!("link: no answer"),
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -945,19 +969,32 @@ fn run(cmd: &str) {
     }
     match word {
         "help" => {
-            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|net|web|web1..3|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
-            say!("links: links, link connect [IP:]PORT; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
+            say!("links: links, link connect [IP:]PORT, link close NAME; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" if !s.disk => say!("{}: no disk", word),
         "pwd" => say!("/{}", core::str::from_utf8(&s.cwd[..s.cwd_len]).unwrap_or("?")),
-        "trace" => match rest.trim() {
-            "on" => return start(trace(tag!("start")), After::Prompt),
-            "off" => return start(trace(tag!("stop")), After::Prompt),
-            "" | "dump" => return start(trace_dump(), After::Prompt),
-            _ => say!("usage: trace on|off|dump"),
-        },
+        "trace" if rest.trim() == "on" => return start(trace(tag!("start")), After::Prompt),
+        "trace" if rest.trim() == "off" => return start(trace(tag!("stop")), After::Prompt),
+        "trace" if matches!(rest.trim(), "" | "dump") => return start(trace_dump(), After::Prompt),
+        "trace" if rest.trim() == "filter" || rest.trim().starts_with("filter ") => {
+            let arg = rest.trim().strip_prefix("filter").unwrap_or("").trim();
+            if arg == "clear" {
+                return start(trace_filter(0, false), After::Prompt);
+            }
+            let (add, spec) = match arg.strip_prefix('-') {
+                Some(s) => (false, s),
+                None => (true, arg),
+            };
+            let Some(actor) = parse_actor(spec) else {
+                say!("usage: trace filter dD.aI | -dD.aI | clear");
+                return prompt();
+            };
+            return start(trace_filter(actor, add), After::Prompt);
+        }
+        "trace" => say!("usage: trace on|off|dump|filter [dD.aI|-dD.aI|clear]"),
         "write" | "cat" | "rm" | "cp" | "sum" | "mkdir" | "rmdir" | "mv" if rest.trim().is_empty() => {
             say!("usage: write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>")
         }
@@ -1023,6 +1060,13 @@ fn run(cmd: &str) {
             let n = name.len().min(16);
             buf[..n].copy_from_slice(&name[..n]);
             return start(link_tamper(buf, n), After::Prompt);
+        }
+        "link" if rest.trim().starts_with("close ") => {
+            let name = rest.trim()["close ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_close(buf, n), After::Prompt);
         }
         "link" => {
             let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");
@@ -1106,7 +1150,7 @@ fn run(cmd: &str) {
             say!("crash: spawning a helper in this domain and asking it to fault");
             return start(crash(), After::Prompt);
         }
-        "crash" if !s.disk => say!("crash: no supervised services without a disk"),
+        "crash" if !s.disk && !s.network => say!("crash: no supervised services without a disk or network"),
         "crash" => {
             let name = rest.trim().as_bytes();
             let mut buf = [0u8; 128];
@@ -1237,6 +1281,10 @@ fn shell(state: usize, d: &'static Delivery) {
 }
 
 fn handle(_state: usize, d: &'static Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        rt::println!("shell: crashing on request");
+        rt::crash();
+    }
     let s = sh();
     if s.exec.deliver(d) || s.bg.deliver(d) {
         return;
@@ -1289,6 +1337,15 @@ fn typed(b: u8) {
     } else {
         input(b);
     }
+}
+
+/// `dD.aI`, the actor notation in trace dumps, as `(D << 32) | I`.
+fn parse_actor(s: &str) -> Option<u64> {
+    let rest = s.strip_prefix('d')?;
+    let (d, a) = rest.split_once(".a")?;
+    let d = d.parse::<u64>().ok()?;
+    let a = a.parse::<u64>().ok()?;
+    (d < 1 << 32 && a < 1 << 32).then_some((d << 32) | a)
 }
 
 fn parse_ip(s: &str) -> Option<u32> {

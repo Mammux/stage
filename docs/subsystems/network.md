@@ -51,7 +51,11 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
 
 * **Below TCP:** ARP with an eight-entry cache and one packet held while
   an address resolves; IPv4 without options or fragments; ICMP echo both
-  ways; UDP (`#bind`, `#sendto`, `#datagram`).
+  ways; UDP (`#bind`, `#unbind`, `#sendto`, `#datagram`), with ephemeral
+  ports from 49152; DNS A queries (`#resolve`) sent over UDP to the
+  server at `ip:port`, defaulting to QEMU's 10.0.2.3:53, with four
+  questions in flight, a 3 s timeout and name-compression pointers in
+  answers.
 * **TCP** (`user/tcpip/src/tcp.rs`): `#listen`, and `#connect` on shard 0
   (below). Connections are
   found through an open-addressing hash table (32,768 slots) over 16,384
@@ -94,14 +98,18 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   (`STATS_BADGE`) may only `#ping` and ask for statistics.
 * **Program clients.** A client capability with badge bit 60
   (`PROGRAM_BADGE`), which root grants a disk program whose manifest
-  lists `service("net")`, may only `#connect` and `#ping`. Each such
-  badge may have 16 connections open at once (32 programs at once);
-  past that `#connect` answers `Full`. With `LISTEN_BADGE` (bit 59) and
-  a port in bits 32 to 47 as well (manifest `listen(PORT)`), it may also
-  `#listen` and `#credit` on that port. Such a program listener's
-  connections send no events until they are `#route`d (the stack holds
-  them, and takes no window credit for them), so the program can hand
-  each to an actor of its own (`amqpd`).
+  lists `service("net")`, may `#connect`, `#ping`, `#bind`, `#unbind`,
+  `#sendto` and `#resolve`. Each such badge may have 16 connections open
+  at once (32 programs at once); past that `#connect` answers `Full`. A
+  program's UDP bindings belong to its badge: it may bind ports 1024 and
+  up (or 0 for an ephemeral one), send only from its own bound port, and
+  a dead program's binding is taken over by the next bind or datagram
+  that finds it gone. With `LISTEN_BADGE` (bit 59) and a port in bits 32
+  to 47 as well (manifest `listen(PORT)`), it may also `#listen` and
+  `#credit` on that port. Such a program listener's connections send no
+  events until they are `#route`d (the stack holds them, and takes no
+  window credit for them), so the program can hand each to an actor of
+  its own (`amqpd`).
 * **Dead holders.** The stack watches a program's actor (through the
   spawn actor) when it opens connections or listens, and watches the
   holder of an active open; when a `#down` arrives it resets the
@@ -142,6 +150,15 @@ completion queue of 2,048 entries, and receive and transmit arenas of
   asks its shard for `#ring_detach(80)` before starting a new worker. A
   driver that dies loses no connection: the new driver attaches new
   frame rings to the same shards and TCP resends what was in flight.
+* **Shard restarts.** Each shard is supervised in a fresh domain and
+  keeps its own tables, so a shard restart loses that shard's connections,
+  routed sessions and listener registrations. Root retargets the shard's
+  badge-preserving proxy, so existing client capabilities (shell,
+  programs, the link bridge) reach the new shard with their original
+  badges. Root restarts the built-in services bound to that shard: its
+  web worker, and for shard 0 `echod`, `telnetd`, `sshd` and the
+  instance's link listener (existing links are marked lost; outbound ones
+  reconnect).
 
 ## Not done
 

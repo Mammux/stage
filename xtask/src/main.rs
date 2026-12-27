@@ -294,6 +294,12 @@ fn just_exit() -> Vec<u8> {
     b"exit\r".to_vec()
 }
 
+/// `exit` with a newline, for the care test whose host typing also uses
+/// newlines (QEMU's serial input on the test hosts accepts both).
+fn newline_exit() -> Vec<u8> {
+    b"exit\n".to_vec()
+}
+
 /// A line, then a 3000-byte burst to cause an interrupt storm, then `q`.
 fn echo_input() -> Vec<u8> {
     let mut v = b"hello stage\r".to_vec();
@@ -356,11 +362,12 @@ fn check_pprimes(out: &str) -> Result<String, String> {
     Ok(format!("pprimes: 5,000 primes as primes prints them with 1, the default and 4 workers, and with a worker that crashes or hangs and is restarted; 100,000 primes with {}", times.join(", with ")))
 }
 
-/// Direction 13, first boot on a fresh copy of the disk: write a file,
-/// replace it, write and remove another, copy 1 MiB.
+/// Direction 13, first boot on a fresh copy of the disk: copy 1 MiB from
+/// the fragmented disk (compaction makes room for it), write a file, replace
+/// it, write and remove another.
 /// Then directories: make two, write and copy into them, move around with
 /// `cd`, and try what must fail.
-const STORAGE_1: &str = "ls\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rcp www/large.txt big\rls\r\
+const STORAGE_1: &str = "ls\rcp www/large.txt big\rwrite notes.txt hello from the first boot\rcat notes.txt\rwrite notes.txt hello again from the first boot\rwrite scratch short-lived\rrm scratch\rls\r\
 mkdir docs\rmkdir docs/old\rcd docs\rpwd\rwrite plan written inside a directory\rcp ../readme old/readme\rcd old\rpwd\rcat ../plan\rls ..\rcd /\rls docs\r\
 mkdir docs\rrm docs\rcat docs\rcat readme/x\rcd readme\rcd nowhere\rls www\rexit\r";
 /// Second boot: read it all back, then start another 1 MiB copy, during
@@ -453,8 +460,19 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     typed(&mut peer, "link tamper gamma\r");
     let _ = wait(&gamma_out, "link: lost beta", Duration::from_secs(15));
     let _ = wait(&peer_out, "link: lost gamma", Duration::from_secs(15));
+    // The outbound side (gamma) reconnects by itself as a new session;
+    // the inbound side (beta) takes over the session number.
+    let _ = wait(&gamma_out, "link: reconnected to beta (session 2)", Duration::from_secs(15));
+    let _ = wait(&peer_out, "link: reconnected to gamma (session 2)", Duration::from_secs(15));
     typed(&mut peer, "links\r");
-    let _ = wait(&peer_out, "lost    from", Duration::from_secs(10));
+    let links_t = Instant::now();
+    while links_t.elapsed() < Duration::from_secs(10) {
+        let listed = String::from_utf8_lossy(&peer_out.lock().unwrap()).lines().any(|l| l.contains("links:   gamma") && l.contains(" up ") && l.contains("session 2"));
+        if listed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     for c in [&mut gamma, &mut impostor] {
         let _ = c.kill();
         let _ = c.wait();
@@ -525,7 +543,7 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     check("burn on beta for gamma ended when the link was lost", peer_text.contains("relay: gamma's program ended: ") && lost.contains("broken"));
     check("an impostor with gamma's name and another key is refused", peer_text.contains("refused gamma: its key is not the one in peers") && impostor_text.contains("link: refused by the peer"));
     check("a tampered frame fails its check and ends the link", gamma_text.contains("failed its check") && gamma_text.contains("link: lost beta") && peer_text.contains("link: lost gamma"));
-    check("beta's links then lists gamma lost", peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" lost ")));
+    check("the tampered link reconnected as session 2 and beta's links lists it up", gamma_text.contains("link: reconnected to beta (session 2)") && peer_text.lines().any(|l| l.contains("links:   gamma") && l.contains(" up ") && l.contains("session 2")));
     check("beta's shell listed alpha's disk with ls alpha:", peer_text.contains("  readme "));
     check("beta's shell read alpha's readme with cat alpha:readme", peer_text.contains("Stage disk image: programs"));
     let (theirs, copied) = (sum("alpha:readme"), sum("copied"));
@@ -630,9 +648,69 @@ fn after_sum_copied(peer: &str) -> Option<&str> {
 
 const PEER_SHELL: &str = "ls alpha:\rcat alpha:readme\rwrite alpha:fromb written from the other instance\rcp alpha:readme copied\rsum alpha:readme\rsum copied\rrun alpha:hello\r";
 
+/// Add dummy 512 KiB files between free runs under 1 MiB, so a 1 MiB copy
+/// needs compaction before `#create` can reserve a run for it; returns the
+/// largest free run and total free bytes before compaction.
+fn fragment_storage_disk(disk: &Path) -> (u64, u64) {
+    use abi::disk;
+    let mut img = std::fs::read(disk).expect("read the disk image");
+    let sup = disk::parse_super(&img[..disk::SECTOR]).expect("valid superblock");
+    let a = disk::DIR_SLOT[0] as usize * disk::SECTOR;
+    let b = disk::DIR_SLOT[1] as usize * disk::SECTOR;
+    let (slot, h) = disk::current(&img[a..a + disk::DIR_BYTES], &img[b..b + disk::DIR_BYTES]).expect("valid directory");
+    let at = disk::DIR_SLOT[slot] as usize * disk::SECTOR;
+    let mut entries: Vec<disk::Entry> = (0..h.count as usize).map(|i| disk::entry(&img[at..at + disk::DIR_BYTES], i)).collect();
+    let span = |e: &disk::Entry| e.len.div_ceil(disk::SECTOR as u64).max(1) * disk::SECTOR as u64;
+    let end = entries.iter().filter(|e| !e.is_dir()).map(|e| (e.offset + span(e)) / disk::SECTOR as u64).max().unwrap_or(sup.data_start);
+    let free = sup.sectors - end;
+    let file_secs = 1024u64;
+    let mut layout = None;
+    let mut n = 1u64;
+    while entries.len() + n as usize + 1 < disk::MAX_ENTRIES {
+        if let Some(rem) = free.checked_sub(n * file_secs) {
+            let base = rem / (n + 1);
+            let extra = rem % (n + 1);
+            if (0..=n).all(|i| (file_secs..2048).contains(&(base + u64::from(i < extra)))) {
+                layout = Some((n, base, extra));
+                break;
+            }
+        }
+        n += 1;
+    }
+    let (n, base, extra) = layout.expect("space for a fragmented test layout");
+    let mut next_id = entries.iter().map(|e| e.id).max().unwrap_or(0) + 1;
+    let mut cur = end;
+    let mut largest_gap = 0u64;
+    for i in 0..=n {
+        let gap = base + u64::from(i < extra);
+        largest_gap = largest_gap.max(gap * disk::SECTOR as u64);
+        cur += gap;
+        if i == n {
+            break;
+        }
+        let off = cur * disk::SECTOR as u64;
+        let len = file_secs * disk::SECTOR as u64 - 128;
+        let start = off as usize;
+        img[start..start + len as usize].fill(b'A' + i as u8);
+        let name = format!("frag{i:02}");
+        entries.push(disk::Entry::new(name.as_bytes(), disk::ROOT, next_id, disk::FILE, off, len));
+        next_id += 1;
+        cur += file_secs;
+    }
+    assert_eq!(cur, sup.sectors);
+    let total_free = free * disk::SECTOR as u64;
+    assert!(largest_gap < 1_048_576 && total_free > 1_048_576 * 2);
+    let next = 1 - slot;
+    let at = disk::DIR_SLOT[next] as usize * disk::SECTOR;
+    let _ = disk::write_dir(&mut img[at..at + disk::DIR_BYTES], h.seq + 1, &entries);
+    std::fs::write(disk, img).expect("write the fragmented disk image");
+    (largest_gap, total_free)
+}
+
 fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let disk = root().join(format!("target/storage-test-{smp}.img"));
     std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
+    let (largest_gap, total_free) = fragment_storage_disk(&disk);
     let limit = Duration::from_secs(t.secs);
     let run = |input: &str, stop| run_until(qemu(k, smp, boot, free_port(), None, Some(&disk)), limit, input.as_bytes(), t.ready, None, stop);
     let (ok1, out1) = run(STORAGE_1, None);
@@ -646,6 +724,7 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let dir = |out: &str| out.lines().find(|l| l.contains("fs: ") && l.contains(" in slot ")).and_then(|l| l.split_once(" table ").map(|(_, r)| r.to_string()));
     let mut report = String::new();
     let mut check = |what: &str, ok: bool| report.push_str(&format!("host: storage: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("the disk started fragmented, with no 1 MiB free run and more than 2 MiB free", largest_gap < 1_048_576 && total_free > 2 * 1_048_576);
     check("the second boot reads notes.txt as the first boot left it", out2.contains("hello again from the first boot"));
     let (orig, copy) = (sum(&out2, "www/large.txt"), sum(&out2, "big"));
     check("the 1 MiB copy reads back the same after a reboot", orig.is_some() && orig == copy);
@@ -1954,10 +2033,19 @@ const TESTS: &[Test] = &[
         net: None,
     },
     Test {
+        args: "demo=net care",
+        secs: 60,
+        input: newline_exit,
+        expect: "console is back (restart 1)|shell is back (restart 1)|tcpip is back (restart 1)|host: supervise: console, shell and tcpip restarted; HTTP answered after the shard restart\n|supervision done",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", talk_supervise)),
+    },
+    Test {
         args: "demo=net",
         secs: 60,
         input: net_input,
-        expect: "host: tcp echo ok|host: udp echo ok|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed|bytes, routed to its own capability|1 connection(s) routed to a holder of their own, 0 route(s) in use|refused #lossy: true, answers #stats: true",
+        expect: "host: tcp echo ok|host: udp echo ok|host: program udp ok|host: program dns ok|udp answer from the host|nc: stage.test is 203.0.113.7|ping: reply from 10.0.2.2|1 tcp connection(s) accepted, 1 closed|bytes, routed to its own capability|1 connection(s) routed to a holder of their own, 0 route(s) in use|refused #lossy: true, answers #stats: true",
         ready: "stage> ",
         check: None,
         net: Some(("netloss 10\r", "netloss: dropping", net_check)),
@@ -2248,10 +2336,48 @@ fn main() {
     }
 }
 
+/// `demo=net care`: crash the console driver, the console shell and the
+/// stack's first shard from the shell, then check that the web server's
+/// worker reattached to the new shard and answers HTTP through the
+/// preserved client capability.
+fn talk_supervise(port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
+    use std::io::{Read, Write};
+    let mut out = String::from("\n");
+    let step = |name: &str, ok: bool, out: &mut String| out.push_str(&format!("host: supervise: {name}{}\n", if ok { "" } else { " FAILED" }));
+    type_(b"crash console\n");
+    std::thread::sleep(Duration::from_secs(3));
+    type_(b"crash shell\n");
+    std::thread::sleep(Duration::from_secs(5));
+    type_(b"crash tcpip\n");
+    let http = http_port(port);
+    let mut answered = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", http)) {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"GET / HTTP/1.0\r\nHost: stage\r\n\r\n");
+            let mut buf = Vec::new();
+            if s.read_to_end(&mut buf).is_ok() {
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("200 OK") && text.contains("Stage") {
+                    answered = true;
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    step("console, shell and tcpip restarted; HTTP answered after the shard restart", answered, &mut out);
+    if answered {
+        type_(b"echo supervision done\n");
+    }
+    out
+}
+
 /// Talk to the guest's echo service through the forwarded port: a line
 /// over TCP (then close and wait for the guest to close too) and a
 /// datagram over UDP. Returns what to add to the output.
-fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
+fn net_check(port: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     const BULK: usize = 64 * 1024;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpStream, UdpSocket};
@@ -2306,6 +2432,52 @@ fn net_check(port: u16, _type: &mut dyn FnMut(&[u8])) -> String {
         Ok(got) if got == msg => report.push_str("host: udp echo ok\n"),
         Ok(got) => report.push_str(&format!("host: udp echo returned {:?}\n", String::from_utf8_lossy(&got))),
         Err(e) => report.push_str(&format!("host: udp echo failed: {e}\n")),
+    }
+    // A program's UDP socket: `run nc -u` sends to a host socket, which
+    // answers, and `nc` prints the answer.
+    let program_udp = (|| -> std::io::Result<Vec<u8>> {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let host_port = s.local_addr()?.port();
+        type_(format!("run nc -u 10.0.2.2 {host_port} hello from the program\r").as_bytes());
+        let mut buf = [0u8; 256];
+        let (n, from) = s.recv_from(&mut buf)?;
+        s.send_to(b"udp answer from the host", from)?;
+        Ok(buf[..n].to_vec())
+    })();
+    match program_udp {
+        Ok(got) if got == b"hello from the program" => report.push_str("host: program udp ok\n"),
+        Ok(got) => report.push_str(&format!("host: program udp returned {:?}\n", String::from_utf8_lossy(&got))),
+        Err(e) => report.push_str(&format!("host: program udp failed: {e}\n")),
+    }
+    // A program's DNS resolver: answer its A query from a host socket.
+    let program_dns = (|| -> std::io::Result<()> {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let host_port = s.local_addr()?.port();
+        type_(format!("run nc resolve 10.0.2.2 {host_port} stage.test\r").as_bytes());
+        let mut q = [0u8; 512];
+        let (n, from) = s.recv_from(&mut q)?;
+        let q = &q[..n];
+        let mut at = 12;
+        while at < q.len() && q[at] != 0 {
+            at += 1 + q[at] as usize;
+        }
+        let question = q.get(12..at + 5).ok_or_else(|| std::io::Error::other("malformed DNS question"))?;
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&q[..2]);
+        reply.extend_from_slice(&0x8180u16.to_be_bytes()); // response, no error
+        reply.extend_from_slice(&1u16.to_be_bytes()); // one question
+        reply.extend_from_slice(&1u16.to_be_bytes()); // one answer
+        reply.extend_from_slice(&[0; 4]); // authority, additional
+        reply.extend_from_slice(question);
+        reply.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+        s.send_to(&reply, from)?;
+        Ok(())
+    })();
+    match program_dns {
+        Ok(()) => report.push_str("host: program dns ok\n"),
+        Err(e) => report.push_str(&format!("host: program dns failed: {e}\n")),
     }
     report
 }

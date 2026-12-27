@@ -55,6 +55,7 @@
 #![no_main]
 
 use rt::abi::{rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX};
+use rt::bridge::Push;
 use rt::display::theme::*;
 use rt::display::{Event, Request, Response, ALT, ALTGR, BORDER, CTRL, EVENT_CREDIT, LAYOUT_SHIFT, SHIFT, TITLE_H, TITLE_MAX};
 use rt::protocols::input::{self, BUTTON_LEFT, POINTER_RANGE};
@@ -88,6 +89,22 @@ pub const RENDER_BUDGET: i64 = 24 * 1024;
 
 /// The `#draw` payload each window has waiting or being drawn.
 static mut DRAWS: [[u8; PAYLOAD_MAX]; MAX_WINDOWS] = [[0; PAYLOAD_MAX]; MAX_WINDOWS];
+
+/// One event waiting to go to a remote window's app.
+#[derive(Clone, Copy)]
+struct Pending {
+    tag: u64,
+    data: [u64; 3],
+}
+
+/// Events waiting per window (at most `EVENT_CREDIT` are ever out).
+const EVENT_QUEUE: usize = EVENT_CREDIT as usize;
+static mut EVENT_Q: [[Pending; EVENT_QUEUE]; MAX_WINDOWS] = [[Pending { tag: 0, data: [0; 3] }; EVENT_QUEUE]; MAX_WINDOWS];
+/// The `Push` stream of each remote window, kept between drains.
+static mut PUSHES: [Option<Push>; MAX_WINDOWS] = [const { None }; MAX_WINDOWS];
+/// A drain task is running, and the next window it looks at.
+static mut EVENT_DRAIN: bool = false;
+static mut EVENT_NEXT: usize = 0;
 
 /// A `#draw` being drawn: the window, the next command's offset, the
 /// target it draws on, and the first row not yet drawn of a command
@@ -147,6 +164,11 @@ struct Win {
     /// length (in `DRAWS`).
     draw: CapSlot,
     draw_len: usize,
+    /// A remote window (opened through a remote display label): its
+    /// events go through `Push`, queued in `EVENT_Q`.
+    remote: bool,
+    out_head: u8,
+    out_len: u8,
 }
 
 const NO_WIN: Win = Win {
@@ -173,6 +195,9 @@ const NO_WIN: Win = Win {
     watch: NO_CAP,
     draw: NO_CAP,
     draw_len: 0,
+    remote: false,
+    out_head: 0,
+    out_len: 0,
     list: false,
 };
 
@@ -192,6 +217,8 @@ struct Comp {
     /// Labels the root actor revoked (step 5): their windows closed and
     /// they open no more.
     revoked: u32,
+    /// Labels for programs on linked instances (remote windows).
+    remote_labels: u32,
     /// Each window slot's generation, bumped when its window closes: a
     /// window actor's state carries the generation it was made for, so an
     /// actor whose window is gone cannot reach the slot's next window.
@@ -248,6 +275,7 @@ static mut C: Comp = Comp {
     labels: [[0; LABEL_MAX]; MAX_LABELS],
     label_len: [0; MAX_LABELS],
     revoked: 0,
+    remote_labels: 0,
     gens: [0; MAX_WINDOWS],
     damage: Rect::EMPTY,
     composing: false,
@@ -274,13 +302,13 @@ static mut C: Comp = Comp {
     sync: NO_CAP,
 };
 
-static mut EXEC: Executor<8, 96> = Executor::new();
+static mut EXEC: Executor<8, 256> = Executor::new();
 
 fn c() -> &'static mut Comp {
     unsafe { &mut *core::ptr::addr_of_mut!(C) }
 }
 
-fn exec() -> &'static mut Executor<8, 96> {
+fn exec() -> &'static mut Executor<8, 256> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
 }
 
@@ -487,6 +515,8 @@ impl Comp {
                 let _ = rt::drop_cap(k);
             }
         }
+        // SAFETY: only the core actor touches PUSHES.
+        unsafe { (&mut *core::ptr::addr_of_mut!(PUSHES))[i] = None };
         self.wins[i] = NO_WIN;
         self.gens[i] = self.gens[i].wrapping_add(1);
         if self.job.is_some_and(|j| j.win == i) {
@@ -591,7 +621,8 @@ impl Comp {
         self.render_kick();
     }
 
-    /// Send an event to window `i`'s app, if it has credit.
+    /// Send an event to window `i`'s app, if it has credit. Remote
+    /// windows queue it for the `Push` drain task instead.
     fn event(&mut self, i: usize, e: Event) -> bool {
         let w = &mut self.wins[i];
         if w.state != State::Live || w.events == NO_CAP {
@@ -601,11 +632,41 @@ impl Comp {
             w.dropped += 1;
             return false;
         }
+        if w.remote && w.list {
+            if w.out_len as usize >= EVENT_QUEUE {
+                w.dropped += 1;
+                return false;
+            }
+            let m = e.encode().message;
+            let p = Pending { tag: m.tag, data: [m.data[0], m.data[1], m.data[2]] };
+            let tail = (w.out_head as usize + w.out_len as usize) % EVENT_QUEUE;
+            // SAFETY: only the core actor touches EVENT_Q, one handler at
+            // a time.
+            unsafe { (&mut *core::ptr::addr_of_mut!(EVENT_Q))[i][tail] = p };
+            w.out_len += 1;
+            w.credit -= 1;
+            self.kick_events();
+            return true;
+        }
         if rt::send(w.events, NO_CAP, &e.encode().message).is_ok() {
             w.credit -= 1;
             return true;
         }
         false
+    }
+
+    /// Ask the core to start the remote-event drain task if it is not
+    /// already running.
+    fn kick_events(&mut self) {
+        // SAFETY: only the core actor touches EVENT_DRAIN.
+        let drain = unsafe { &mut *core::ptr::addr_of_mut!(EVENT_DRAIN) };
+        if *drain {
+            return;
+        }
+        *drain = true;
+        if rt::send(self.core, NO_CAP, &Message::new(tag!("drain"))).is_err() {
+            *drain = false;
+        }
     }
 
     /// Pointer motion for window `i` at `x, y` in its surface: now, or
@@ -792,6 +853,7 @@ fn open_list(d: &Delivery, width: u64, height: u64, layers: u64) {
         x,
         y,
         credit: EVENT_CREDIT,
+        remote: c.remote_labels & (1 << label) != 0,
         ..NO_WIN
     };
     let task = async move {
@@ -842,6 +904,72 @@ fn opened_or_not(i: usize, k: CapSlot, x: i32, y: i32, r: Result<CapSlot, Error>
             }
             c.wins[i] = NO_WIN;
             error(k, e);
+        }
+    }
+}
+
+/// Send remote windows' queued events, one `Push` stream per window. A
+/// burst ends with a barrier when the window's queue is empty, so its
+/// events have reached the peer's bridge in order.
+async fn drain_events() {
+    loop {
+        // Find the next remote window with an event waiting.
+        let found = {
+            let c = c();
+            let start = unsafe { *core::ptr::addr_of!(EVENT_NEXT) };
+            (0..MAX_WINDOWS)
+                .map(|k| (start + k) % MAX_WINDOWS)
+                .find(|&i| {
+                    let w = c.wins[i];
+                    w.state == State::Live && w.remote && w.list && w.events != NO_CAP && w.out_len > 0
+                })
+        };
+        let Some(i) = found else {
+            // SAFETY: only the core actor touches EVENT_DRAIN.
+            unsafe { *core::ptr::addr_of_mut!(EVENT_DRAIN) = false };
+            return;
+        };
+        // SAFETY: only the core actor touches EVENT_NEXT.
+        unsafe { *core::ptr::addr_of_mut!(EVENT_NEXT) = (i + 1) % MAX_WINDOWS };
+        let (gen, events_cap, p) = {
+            let c = c();
+            let w = c.wins[i];
+            let head = w.out_head as usize;
+            // SAFETY: the core actor wrote this entry before starting us.
+            let p = unsafe { (&*core::ptr::addr_of!(EVENT_Q))[i][head] };
+            c.wins[i].out_head = ((head + 1) % EVENT_QUEUE) as u8;
+            c.wins[i].out_len -= 1;
+            (c.gens[i], w.events, p)
+        };
+        let msg = Message::with(p.tag, [p.data[0], p.data[1], p.data[2], 0, 0]);
+        // SAFETY: the drain task is the only user of PUSHES.
+        let mut push = match unsafe { (&mut *core::ptr::addr_of_mut!(PUSHES))[i].take() } {
+            Some(p) => p,
+            None => Push::new(events_cap),
+        };
+        let mut ok = push.send(&msg, &[]).await.is_ok();
+        if ok {
+            // Flush once this burst has all gone out; the barrier confirms
+            // the peer's bridge handed every earlier event on.
+            let flush = {
+                let c = c();
+                c.gens[i] == gen && c.wins[i].state == State::Live && c.wins[i].out_len == 0
+            };
+            if flush {
+                ok = push.flush().await.is_ok();
+            }
+        }
+        let c = c();
+        if c.gens[i] == gen && c.wins[i].state == State::Live && c.wins[i].remote && c.wins[i].list {
+            if ok {
+                // SAFETY: the drain task is the only user of PUSHES.
+                unsafe { (&mut *core::ptr::addr_of_mut!(PUSHES))[i] = Some(push) };
+            } else {
+                c.wins[i].out_head = 0;
+                c.wins[i].out_len = 0;
+                // SAFETY: the drain task is the only user of PUSHES.
+                unsafe { (&mut *core::ptr::addr_of_mut!(PUSHES))[i] = None };
+            }
         }
     }
 }
@@ -906,6 +1034,11 @@ fn handle(_state: usize, d: &'static Delivery) {
                 let n = p.len();
                 c.labels[i][..n].copy_from_slice(p);
                 c.label_len[i] = n;
+                if d.data[1] & 1 != 0 {
+                    c.remote_labels |= 1 << i;
+                } else {
+                    c.remote_labels &= !(1 << i);
+                }
             }
             return;
         }
@@ -954,6 +1087,13 @@ fn handle(_state: usize, d: &'static Delivery) {
         t if t == tag!("compose") => return c.start(),
         t if t == tag!("band") && c.composing => return c.next_band(),
         t if t == tag!("render") => return c.render(),
+        t if t == tag!("drain") => {
+            if exec().spawn(drain_events()).is_err() {
+                // SAFETY: only the core actor touches EVENT_DRAIN.
+                unsafe { *core::ptr::addr_of_mut!(EVENT_DRAIN) = false };
+            }
+            return;
+        }
         _ => {}
     }
     if d.badge & !0xff == INPUT && ((d.badge & 0xff) as usize) < INPUTS {

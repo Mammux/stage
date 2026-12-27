@@ -14,6 +14,17 @@ use crate::exec::ask_buf;
 pub struct Tracer(pub CapSlot);
 
 impl Tracer {
+    /// Add or remove an actor (`(domain << 32) | index`) from the trace
+    /// filter; actor 0 clears it. Answers the filter's actor count.
+    pub async fn filter(self, actor: u64, add: bool) -> Result<u64, Error> {
+        let w = TraceRequest::Filter { actor, add: add as u64 }.encode();
+        let r = crate::exec::call(self.0, &w.message).await?;
+        match TraceReply::decode(&r, &[]) {
+            Ok(TraceReply::Ok { events }) => Ok(events),
+            _ => Err(Error::Dead),
+        }
+    }
+
     /// One part of a snapshot, copied into `buf` (at least
     /// `abi::PAYLOAD_MAX` bytes): domains from number `first` on, and
     /// the flows since the last snapshot when `first` is 0. `record`

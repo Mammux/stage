@@ -56,10 +56,12 @@ pinned to hart 0, so they never run at the same time and share the scene
 (windows, stacking order, damage) without locks.
 
 * **The core** is the compositor's first actor and also the display
-  actor. The root actor registers a label (`#label(id)`, the name as
-  payload, accepted only through its unbadged capability) and gives each
-  program it starts a SEND capability to the core badged `1 << 63 | id`
-  (`gui::display_for`).
+  actor. The root actor registers a label (`#label(id[, remote])`, the
+  name as payload, accepted only through its unbadged capability) and
+  gives each program it starts a SEND capability to the core badged
+  `1 << 63 | id` (`gui::display_for`). A remote label (a program on a
+  linked instance, `gui::display_for_peer`) marks its windows for
+  `rt::bridge::Push` event delivery.
 * **`#window`** brings the app's read-only surface buffer and its event
   capability. The core checks that the buffer holds the frames, spawns a
   window actor (state = the window's number), mints a SEND-only
@@ -169,12 +171,25 @@ terminal's capability as the shell's `console`, `tty` and `report`
   (they get the `tty`), goes into the grid, a character a cell: UTF-8
   text (a malformed sequence shows as U+FFFD, a character the font
   lacks as `?`), carriage return, newline (which also returns to the
-  first column), backspace and tab; escape sequences are skipped. The grid scrolls at the bottom.
-  `#flush` is answered at once.
+  first column), backspace and tab. Basic ANSI CSI sequences move and
+  position the cursor (`A` `B` `C` `D` `E` `F` `G` `H` `f`), erase the
+  display or line (`J` `K`) and save or restore (`s` `u`). SGR (`m`)
+  sets a cell's foreground and background (the 16 ANSI colours, 256
+  colours and 24-bit `38;5;n`/`38;2;r;g;b`), bold, dim, underline and
+  reverse. Private modes show or hide the cursor (`?25h`/`?25l`) and
+  switch to and from the alternate screen (`?1049h`/`?1049l`, also `?47`
+  and `?1047`), saving and restoring the main grid and cursor. The grid
+  scrolls at the bottom, keeping 200 lines scrolled off the top (the
+  alternate screen keeps no history): PageUp/PageDown move the view by
+  a page, Up/Down by a line, and Ctrl+Home/End go to the top or bottom;
+  typing returns to the live grid, whose cursor is hidden while the
+  view is scrolled back. `#flush` is answered at once.
 * **Drawing.** The surface has two frames, and each keeps a mask of the
   rows changed since it was last drawn, so a present redraws only those
-  rows (all of them after a scroll). The cursor is a block, outlined
-  while the window has no focus.
+  rows (all of them after a scroll). A redraw groups equal-styled cells
+  into runs, filling their backgrounds and underlines before drawing
+  their text; the cursor is a block, outlined while the window has no
+  focus and omitted while hidden.
 * **Input.** Keys become characters in the compositor's layout
   (`rt::keymap::Keys`), sent to the shell as UTF-8 in `#bytes`. The
   shell's line editor keeps UTF-8 and deletes a whole character on
@@ -451,10 +466,12 @@ capabilities work through bridge proxies like any other.
   ([link.md](link.md)). The clock's surface is refused by the proxy, so
   it opens a list window; the event capability crosses the other way.
   Draws, presents and window calls are asks through the bridge, so the
-  frame callback carries backpressure across the link. Events are
-  one-way sends inside the 32-event credit. When the link goes, beta
-  kills the program, and alpha's bridge drops the window capability, so
-  the compositor closes the window.
+  frame callback carries backpressure across the link. The compositor
+  queues events for a remote window inside its 32-event credit and sends
+  them through `rt::bridge::Push`; it flushes a barrier when the queue
+  empties, so an event is not lost to a full bridge transmit queue.
+  When the link goes, beta kills the program, and alpha's bridge drops
+  the window capability, so the compositor closes the window.
 * **The terminal over a link.** `beta:run term &` works the same way:
   the terminal's surface is refused, so it opens a list window of two
   layers (its two frames) and draws its rows through the same `Draw`
@@ -515,10 +532,13 @@ show the cursor plane.
   what it received.
 * `demo=term`: one terminal, loaded from the disk, on a 480 × 360
   screen, too small for 80 × 24 cells (the root actor gives it 75 × 24).
-  The host types `ls`, `run hello`, `run term 40 12 &` (a second
-  terminal: it types `exit` into that one and clicks its close box),
-  `run term &` (a third, which must shrink to 75 × 24 to fit; closed
-  the same way) and
+  The host types `ls`, `run hello`, `run spew ansi` (ANSI clear, cursor
+  and erase sequences, SGR colours and styles, the alternate screen
+  leaving the main screen intact, and PageUp/PageDown through the
+  scrollback; it checks the coloured pixels and text too),
+  `run term 40 12 &` (a second terminal: it types `exit` into that one
+  and clicks its close box), `run term &` (a third, which must shrink to
+  75 × 24 to fit; closed the same way) and
   `exit` into it through
   QMP and reads each answer back off the screendump,
   matching every 6 × 13 cell against the guest's font

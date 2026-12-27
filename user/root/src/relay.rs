@@ -31,6 +31,8 @@
 //! `#failed` with the reason. When the link is lost, root tells the
 //! relay before it kills the link's guest domain.
 
+use core::fmt::Write;
+
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::console::{Request as Console, Response as ConsoleResponse};
 use rt::domain::SpawnRequest;
@@ -44,12 +46,6 @@ const SLOTS: usize = 8;
 /// Room for what a program writes between two flushes: `primes` writes
 /// up to about 11 KiB in its first round.
 const BUF: usize = 16384;
-
-/// Budgets of a peer's program (decision 3 of the design): 10 s of CPU,
-/// 1,024 pages (4 MiB) and 256 KiB of kernel memory.
-pub const CPU_MS: u64 = 10_000;
-pub const PAGES: u64 = 1024;
-pub const KMEM: u64 = 256 << 10;
 
 /// Badges of the relay's capabilities: the program's console and root's
 /// `#begin` and `#ending`. The banker's notices come unbadged.
@@ -72,6 +68,10 @@ struct Slot {
     args: Args,
     name: [u8; 16],
     name_len: usize,
+    /// Budgets from this peer's `peers` policy: CPU ms, pages, kmem bytes.
+    cpu_ms: u64,
+    pages: u64,
+    kmem: u64,
     buf: [u8; BUF],
     len: usize,
     lost: u64,
@@ -85,7 +85,8 @@ struct Slot {
     payload: [u8; 128],
     plen: usize,
     /// Why it ended before answering, if root or the relay ended it.
-    why: &'static str,
+    why: [u8; 96],
+    why_len: usize,
     /// The program's `#flush` asks waiting for the buffer to empty.
     flushes: [CapSlot; 4],
 }
@@ -100,6 +101,9 @@ const FREE: Slot = Slot {
     args: Args::empty(),
     name: [0; 16],
     name_len: 0,
+    cpu_ms: 0,
+    pages: 0,
+    kmem: 0,
     buf: [0; BUF],
     len: 0,
     lost: 0,
@@ -110,7 +114,8 @@ const FREE: Slot = Slot {
     answer: Message { tag: 0, data: [0; 5], caps: [NO_CAP; 2] },
     payload: [0; 128],
     plen: 0,
-    why: "",
+    why: [0; 96],
+    why_len: 0,
     flushes: [NO_CAP; 4],
 };
 
@@ -165,6 +170,7 @@ pub fn begin(i: usize, name: &[u8], actor: CapSlot, dom: CapSlot, console: CapSl
     (s.busy, s.console, s.cont, s.dom, s.mine, s.timebase, s.args) = (true, console, cont, dom, mine, timebase, args);
     s.name_len = name.len().min(16);
     s.name[..s.name_len].copy_from_slice(&name[..s.name_len]);
+    (s.cpu_ms, s.pages, s.kmem) = crate::link::peer_budgets(i);
     // The actor has GRANT, so the relay gets a copy.
     let mut m = Message::new(tag!("begin"));
     m.caps[0] = actor;
@@ -195,6 +201,67 @@ pub fn link_lost(i: usize) {
 
 rt::entry!(relay_main, relay);
 
+struct WhyBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for WhyBuf<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn set_why(s: &mut Slot, text: &str) {
+    let n = text.len().min(s.why.len());
+    s.why[..n].copy_from_slice(&text.as_bytes()[..n]);
+    s.why_len = n;
+}
+
+fn why(s: &Slot) -> &str {
+    core::str::from_utf8(&s.why[..s.why_len]).unwrap_or("failed")
+}
+
+fn budget_why(s: &mut Slot, kind: u64) {
+    let (cpu_ms, pages, kmem) = (s.cpu_ms, s.pages, s.kmem);
+    let len = {
+        let mut w = WhyBuf { buf: &mut s.why, len: 0 };
+        match kind {
+            rt::abi::bank::CPU => {
+                if cpu_ms % 1000 == 0 {
+                    let _ = write!(w, "it used its CPU budget ({} s)", cpu_ms / 1000);
+                } else {
+                    let _ = write!(w, "it used its CPU budget ({} ms)", cpu_ms);
+                }
+            }
+            rt::abi::bank::PAGES => {
+                let bytes = pages.saturating_mul(4096);
+                if bytes % (1 << 20) == 0 {
+                    let _ = write!(w, "it used its page budget ({} MiB)", bytes >> 20);
+                } else if bytes % 1024 == 0 {
+                    let _ = write!(w, "it used its page budget ({} KiB)", bytes >> 10);
+                } else {
+                    let _ = write!(w, "it used its page budget ({} bytes)", bytes);
+                }
+            }
+            _ => {
+                if kmem % (1 << 20) == 0 {
+                    let _ = write!(w, "it used its kernel memory quota ({} MiB)", kmem >> 20);
+                } else if kmem % 1024 == 0 {
+                    let _ = write!(w, "it used its kernel memory quota ({} KiB)", kmem >> 10);
+                } else {
+                    let _ = write!(w, "it used its kernel memory quota ({} bytes)", kmem);
+                }
+            }
+        }
+        w.len
+    };
+    s.why_len = len;
+}
+
 fn relay(i: usize, d: &Delivery) {
     if i >= SLOTS || !slot(i).busy {
         return;
@@ -224,12 +291,8 @@ fn relay(i: usize, d: &Delivery) {
     if d.badge == 0 && d.tag == tag!("exhausted") {
         // The banker's notice for the program's domain, with a BANK
         // capability to it: end it.
-        if s.why.is_empty() {
-            s.why = match d.data[0] {
-                rt::abi::bank::CPU => "it used its CPU budget (10 s)",
-                rt::abi::bank::PAGES => "it used its page budget (4 MiB)",
-                _ => "it used its kernel memory quota (256 KiB)",
-            };
+        if s.why_len == 0 {
+            budget_why(s, d.data[0]);
         }
         let _ = rt::send(SPAWN, NO_CAP, &SpawnRequest::Kill { domain: d.caps[0] }.encode().message);
         return;
@@ -239,8 +302,8 @@ fn relay(i: usize, d: &Delivery) {
     }
     match d.badge {
         CTL if d.tag == tag!("ending") => {
-            if s.why.is_empty() && d.data[0] == LINK_LOST {
-                s.why = "the link was lost";
+            if s.why_len == 0 && d.data[0] == LINK_LOST {
+                set_why(s, "the link was lost");
             }
         }
         CTL if d.tag == tag!("begin") => {
@@ -251,7 +314,8 @@ fn relay(i: usize, d: &Delivery) {
             match rt::send_buf(actor, REPLY_NEW, &start.message, start.payload) {
                 Ok(badge) => s.exit = badge,
                 Err(_) => {
-                    (s.ended, s.broken, s.why) = (true, true, "could not start it");
+                    (s.ended, s.broken) = (true, true);
+                    set_why(s, "could not start it");
                 }
             }
             let _ = rt::drop_cap(actor);
@@ -320,8 +384,8 @@ fn console_gone(i: usize) {
         let _ = rt::drop_cap(core::mem::replace(&mut s.console, NO_CAP));
     }
     s.len = 0;
-    if s.why.is_empty() {
-        s.why = "its console is gone";
+    if s.why_len == 0 {
+        set_why(s, "its console is gone");
     }
     if s.ended {
         return finish(i);
@@ -340,9 +404,10 @@ fn finish(i: usize) {
     if !s.broken {
         let _ = rt::send_buf(s.cont, NO_CAP, &s.answer, &s.payload[..s.plen]);
         println!("relay: {}'s program answered #{}{}", name, tag_name(s.answer.tag), Lost(s.lost));
-    } else if !s.why.is_empty() {
-        let _ = rt::send_buf(s.cont, NO_CAP, &Message::new(tag!("failed")), s.why.as_bytes());
-        println!("relay: {}'s program ended: {}{}", name, s.why, Lost(s.lost));
+    } else if s.why_len > 0 {
+        let why = why(s);
+        let _ = rt::send_buf(s.cont, NO_CAP, &Message::new(tag!("failed")), why.as_bytes());
+        println!("relay: {}'s program ended: {}{}", name, why, Lost(s.lost));
     } else {
         // The asker hears #broken.
         let _ = rt::drop_cap(s.cont);

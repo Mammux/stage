@@ -87,7 +87,8 @@ STAGE_NET_PORT=7555 cargo xtask run --args "demo=shell name=gamma"  # terminal 3
 
 ```
 stage> link connect 5559        (or IP:PORT; prints "link: up with alpha: its files are alpha:NAME")
-stage> links                    (this instance, and each link: up, linking or lost, and why)
+stage> links                    (this instance, and each link: up, linking, retrying or lost, and why)
+stage> link close alpha         (close the link and stop retrying it)
 stage> ls alpha:
 stage> cat alpha:readme
 stage> cp alpha:readme mine
@@ -109,21 +110,42 @@ can link to several (up to 8 links). Two links to the same name, or a
 link to an instance's own name, are refused. The other instances' file
 systems are read-only from here, so `write alpha:x` and `rm alpha:x`
 answer "not permitted". When a link goes (end the other QEMU with
-Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail; link
-again with `link connect`. A program an instance runs for another one
-(`alpha:run`) has only a console and a budget, and ends with the link
-([shell.md](shell.md)). Named instances boot from the build's disk
-image without keeping writes, so several can run at once.
+Ctrl-A x), `links` shows it lost and why, and `alpha:` names fail. An
+outbound link (`link connect`, or `link=connect:PORT` at boot) then
+retries by itself from the first failure and reconnects after loss with
+backoff; `links` shows it `retrying` and, when the peer is back, up as a
+new session (`session 2`, ...), after which `alpha:` names work again.
+`link close alpha` stops the retries and closes the link. Capabilities
+kept from the old session stay dead, and programs run for the peer end
+with the old link. An instance started with `link=listen` waits for the
+peer to reconnect. A program an
+instance runs for another one (`alpha:run`) has only a console and a
+budget, and ends with the link ([shell.md](shell.md)). Named instances
+boot from the build's disk image without keeping writes, so several can
+run at once.
 
-**Keys.** The build makes a link key for alpha, beta, gamma and delta in
-`target/link/NAME.seed`; `cargo xtask run` with another `name=` has the
-build make one for it too. The disk's `peers` file lists every name in
-`target/link/` with its public key, so instances from one build trust
-each other. xtask passes an instance its seed as `linkkey=HEX` at boot;
-the kernel keeps it out of its log and only the key keeper holds it
-after boot. An instance without a key (no `name=`, or not started
-through xtask) cannot link. Anyone with your build's `target/link/` can
-be any of its names: keep it private, as you would `target/ssh/`.
+**Keys and policy.** The build makes a link key for alpha, beta, gamma
+and delta in `target/link/NAME.seed`; `cargo xtask run` with another
+`name=` has the build make one for it too. The disk's `peers` file lists
+every name in `target/link/` with its public key and policy:
+
+```
+alpha <64 hex digits> run cpu_ms=10000 pages=1024 kmem=262144
+delta <64 hex digits> no-run
+```
+
+`run`/`no-run` says whether that peer may run programs here; `cpu_ms`,
+`pages` (4 KiB) and `kmem` (bytes) are the budgets for its programs.
+Omitted tokens default to `run`, 10 s, 1,024 pages and 256 KiB, so old
+`NAME HEX` lines keep working. The file is read when the first link
+starts; a peer without `run` gets "the peer may not run programs here"
+from `HOST:run`, and a program over its budget is stopped with the
+configured limit in the error. xtask passes an instance its seed as
+`linkkey=HEX` at boot; the kernel keeps it out of its log and only the
+key keeper holds it after boot. An instance without a key (no `name=`,
+or not started through xtask) cannot link. Anyone with your build's
+`target/link/` can be any of its names: keep it private, as you would
+`target/ssh/`.
 
 `cargo xtask test --args demo=link` runs four instances: gamma links to
 beta from its shell, an impostor with gamma's name and another key is

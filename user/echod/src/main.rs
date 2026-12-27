@@ -93,6 +93,10 @@ impl core::fmt::Display for Ip {
 }
 
 fn echod(_state: usize, d: &Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        println!("echod: crashing on request");
+        rt::crash();
+    }
     let e = unsafe { &mut *core::ptr::addr_of_mut!(E) };
     let conn = d.data[0] as usize;
     match d.tag {

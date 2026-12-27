@@ -159,6 +159,10 @@ fn sess(i: usize) -> &'static mut Session {
 }
 
 fn server(_state: usize, d: &'static Delivery) {
+    if d.badge == 0 && d.is_request() && d.tag == tag!("crash") {
+        println!("telnetd: crashing on request");
+        rt::crash();
+    }
     let s = srv();
     if s.exec.deliver(d) {
         return;

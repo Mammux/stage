@@ -716,6 +716,9 @@ fn net(_state: usize, d: &Delivery) {
         t if t == tag!("attach") => {
             let k = d.data[1] as usize;
             if k < MAX_SHARDS {
+                if n.shards[k] != NO_CAP {
+                    let _ = rt::drop_cap(n.shards[k]);
+                }
                 n.shards[k] = rt::keep(d.caps[0]).expect("stack cap");
                 n.nshards = n.nshards.max(k + 1);
             }
@@ -728,6 +731,9 @@ fn net(_state: usize, d: &Delivery) {
         t if t == tag!("ring_attach") => {
             let k = d.data[0] as usize;
             if k < MAX_SHARDS && d.cap_pages[0] as usize >= sockring::PAGES {
+                if n.ring_bufs[k] != NO_CAP {
+                    let _ = rt::drop_cap(n.ring_bufs[k]);
+                }
                 n.ring_bufs[k] = rt::keep(d.caps[0]).expect("ring cap");
                 n.rings[k] = d.cap_addr[0] as usize;
                 for c in 0..RX_CHUNKS as usize {

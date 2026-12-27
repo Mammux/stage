@@ -17,7 +17,12 @@
 //! `Hello`: the shell's `NAME:` names (`ls beta:`, `cat beta:FILE`,
 //! `cp beta:A B`) use it. A link to a name already linked, or to our own
 //! name, is closed. When a link is lost, root unregisters `fs@NAME` and
-//! ends the bridge's domain. `#links` lists the table for the shell.
+//! ends the bridge's domain. An outbound link retries from its first
+//! failed attempt and reconnects after loss as a new session (a new
+//! bridge and handshake, with backoff 1, 2, 4, 8, 16, then 30 s), until
+//! stopped with `link close NAME`; an inbound link takes over the old
+//! lost row's session when its peer comes back. `#links` lists the table
+//! for the shell, with the session number of each up link.
 //!
 //! With `demo=link` (the kernel adds `LINK_CHECKS` to the boot word) the
 //! connecting end instead checks, through the bridge and the peer's (see
@@ -29,9 +34,9 @@
 //! 3. the peer's disk listed through `rt::fs::Fs`, unchanged;
 //! 4. a capability to our own `lecho` sent to the peer, which asks it and
 //!    answers with what it said (questions both ways);
-//! 5. 5,000 one-way messages in windows of 200, each closed by an ask
-//!    (one-way sends have no backpressure across the link, so a stream
-//!    takes credit from its receiver): the peer counts them all;
+//! 5. 5,000 one-way messages through `rt::bridge::Push`, whose barrier
+//!    windows keep the link's data queue from overflowing: the peer counts
+//!    them all;
 //! 6. a name the peer does not publish is not found;
 //! 7. once we drop our proxies, the peer's bridge holds no exports;
 //! 8. after "link: freeze the peer now" (xtask stops the peer's QEMU),
@@ -43,13 +48,14 @@
 
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP};
 use rt::bridge::Bridge;
-use rt::exec::{call, call_buf, send_when_ready, CallError, Executor};
+use rt::exec::{call, call_buf, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
 use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
 use rt::protocols::domain::SpawnRequest;
+use rt::protocols::peers::{parse_line, PeerPolicy};
 
-use crate::boot::{admin, b, client, load_program_with, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
+use crate::boot::{admin, b, client, load_program_with, net_client, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
 
 /// In the boot word: run `demo=link`'s checks (kernel `LINK_CHECKS`).
@@ -58,10 +64,8 @@ const CHECKS: u64 = 4;
 const PORT: u16 = 4433;
 /// The host, as the guest sees it on QEMU's user network.
 const HOST: u32 = 0x0a00_0202;
-/// One-way messages in the flow-control check, and how many may be in
-/// flight before an ask.
+/// One-way messages in the flow-control check.
 const TALLY: u64 = 5000;
-const WINDOW: u64 = 200;
 /// Links at once.
 const MAX_LINKS: usize = 8;
 /// Badge of root's listener capability (the stack's `#accepted`).
@@ -85,6 +89,8 @@ enum State {
     Free,
     Connecting,
     Up,
+    /// An outbound link waiting for its next reconnect attempt.
+    Retrying,
     Lost,
 }
 
@@ -108,9 +114,22 @@ struct Link {
     /// The guest domain the peer's programs run under (`run.rs`), made
     /// at its first `#run`.
     guest: CapSlot,
+    /// Outbound links retry from the first attempt and reconnect after a
+    /// session is lost (until closed manually).
+    auto: bool,
+    /// Failed reconnect attempts since the last up link, and the
+    /// generation of the timer that will try next.
+    retries: u32,
+    retry_gen: u32,
+    retry_at: u64,
+    /// Successful sessions on this link slot (1 for the first up).
+    session: u32,
+    /// What our `peers` file permits this peer to do here, and the budgets
+    /// of the programs it runs here.
+    policy: PeerPolicy,
 }
 
-const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP };
+const NO_LINK: Link = Link { state: State::Free, inbound: false, ip: 0, port: 0, name: [0; 16], name_len: 0, ctl: NO_CAP, dom: NO_CAP, lost_badge: 0, why: [0; 96], why_len: 0, run: NO_CAP, guest: NO_CAP, auto: false, retries: 0, retry_gen: 0, retry_at: 0, session: 0, policy: PeerPolicy::new() };
 
 /// Badge of the runner capability root offers each link's peer as `run`
 /// (`RUNNER | generation << 8 | slot`): requests through it are the
@@ -133,14 +152,27 @@ struct Links {
     stack: CapSlot,
     lecho: CapSlot,
     lecho_started: bool,
-    /// The disk's `peers` file as `Trust` entries, read once.
+    /// The disk's `peers` file as `Trust` entries, read once, and the
+    /// policy for each entry by the same index.
     trust: [u8; MAX_TRUST * TRUST_ENTRY],
+    policies: [PeerPolicy; MAX_TRUST],
     n_trust: usize,
     trust_read: bool,
     trust_done: bool,
 }
 
-static mut LINKS: Links = Links { table: [NO_LINK; MAX_LINKS], listening: false, stack: NO_CAP, lecho: NO_CAP, lecho_started: false, trust: [0; MAX_TRUST * TRUST_ENTRY], n_trust: 0, trust_read: false, trust_done: false };
+static mut LINKS: Links = Links {
+    table: [NO_LINK; MAX_LINKS],
+    listening: false,
+    stack: NO_CAP,
+    lecho: NO_CAP,
+    lecho_started: false,
+    trust: [0; MAX_TRUST * TRUST_ENTRY],
+    policies: [PeerPolicy::new(); MAX_TRUST],
+    n_trust: 0,
+    trust_read: false,
+    trust_done: false,
+};
 
 /// Instances in `peers` we keep.
 const MAX_TRUST: usize = 32;
@@ -173,27 +205,15 @@ async fn read_peers() {
             }
         }
     }
-    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     for line in text[..len].split(|&c| c == b'\n') {
-        let mut words = line.split(|&c| c == b' ').filter(|w| !w.is_empty());
-        let (Some(name), Some(key)) = (words.next(), words.next()) else { continue };
-        if name.starts_with(b"#") || name.len() > 16 || key.len() != 64 || l.n_trust == MAX_TRUST {
-            continue;
+        if l.n_trust == MAX_TRUST {
+            break;
         }
-        let e = &mut l.trust[l.n_trust * TRUST_ENTRY..(l.n_trust + 1) * TRUST_ENTRY];
-        e[..name.len()].copy_from_slice(name);
-        let mut ok = true;
-        for (i, pair) in key.chunks(2).enumerate() {
-            match (hex(pair[0]), hex(pair[1])) {
-                (Some(a), Some(b)) => e[16 + i] = a << 4 | b,
-                _ => ok = false,
-            }
-        }
-        if ok {
-            l.n_trust += 1;
-        } else {
-            e.fill(0);
-        }
+        let Some(peer) = parse_line(line) else { continue };
+        let base = l.n_trust * TRUST_ENTRY;
+        l.trust[base..base + TRUST_ENTRY].copy_from_slice(&peer.trust);
+        l.policies[l.n_trust] = peer.policy;
+        l.n_trust += 1;
     }
     l.trust_done = true;
     println!("link: {} instance(s) in peers", l.n_trust);
@@ -201,6 +221,24 @@ async fn read_peers() {
 
 fn links() -> &'static mut Links {
     unsafe { &mut *core::ptr::addr_of_mut!(LINKS) }
+}
+
+impl Links {
+    fn policy_for(&self, name: &[u8]) -> PeerPolicy {
+        let mut padded = [0u8; 16];
+        let n = name.len().min(16);
+        padded[..n].copy_from_slice(&name[..n]);
+        (0..self.n_trust)
+            .find(|&i| self.trust[i * TRUST_ENTRY..i * TRUST_ENTRY + 16] == padded)
+            .map_or_else(PeerPolicy::new, |i| self.policies[i])
+    }
+}
+
+/// Budgets of programs link `i`'s peer runs here: (CPU ms, pages, kernel
+/// memory bytes). The runner and its console relay both use these.
+pub fn peer_budgets(i: usize) -> (u64, u64, u64) {
+    let p = if i < MAX_LINKS { links().table[i].policy } else { PeerPolicy::new() };
+    (p.cpu_ms, p.pages, p.kmem)
 }
 
 fn text(b: &[u8]) -> &str {
@@ -219,12 +257,17 @@ impl Link {
 }
 
 /// Answers for the links' tasks, the stack's `#accepted`, a link's
-/// `WaitLost` answer, and the shell's `#links` and `#linkto`.
+/// `WaitLost` answer, and the shell's `#links`, `#linkto`, `#linkclose`
+/// and `#linktamper`.
 pub fn deliver(d: &'static Delivery) -> bool {
     if lx().deliver(d) || cx().deliver(d) {
         return true;
     }
     if d.kind == kind::REPLY || d.kind == kind::BROKEN {
+        if d.tag == tag!("linkretry") {
+            retry_link_timer(d);
+            return true;
+        }
         let Some(i) = links().table.iter().position(|l| l.lost_badge != 0 && l.lost_badge == d.badge) else { return false };
         // SAFETY: the payload belongs to this delivery.
         lost(i, unsafe { d.payload() });
@@ -247,7 +290,7 @@ pub fn deliver(d: &'static Delivery) -> bool {
         run_on(d);
         return true;
     }
-    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") {
+    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") || d.tag == tag!("linkclose") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
         };
@@ -259,6 +302,11 @@ pub fn deliver(d: &'static Delivery) -> bool {
             let started = match d.tag {
                 t if t == tag!("links") => cx().spawn(list(k)).is_ok(),
                 t if t == tag!("linkto") => cx().spawn(connect(d.data[0] as u32, d.data[1] as u16, k)).is_ok(),
+                t if t == tag!("linkclose") => {
+                    // SAFETY: the payload belongs to this delivery.
+                    close_link(unsafe { d.payload() }, k);
+                    true
+                }
                 _ => {
                     // SAFETY: the payload belongs to this delivery.
                     tamper(unsafe { d.payload() }, k);
@@ -291,7 +339,10 @@ pub fn start(word: u64) {
 /// Accept links on `PORT`, one message of credit at a time.
 async fn listen() {
     let l = links();
-    l.stack = client(b().net_stack(), 16);
+    if l.stack != NO_CAP {
+        let _ = rt::drop_cap(core::mem::replace(&mut l.stack, NO_CAP));
+    }
+    l.stack = net_client(0, 16);
     let Ok(me) = rt::mint(crate::boot::SELF, ACCEPTS, rights::SEND | rights::GRANT) else { return };
     let mut m = Message::with(tag!("listen"), [PORT as u64, 1]);
     m.caps[0] = me;
@@ -303,6 +354,24 @@ async fn listen() {
             println!("link: {} accepts links on tcp port {}", text(&b().name[..b().name_len]), PORT);
         }
         _ => println!("link: could not listen on tcp port {}", PORT),
+    }
+}
+
+/// The stack's shard 0 was restarted: existing links' connections are
+/// gone, so mark them lost (outbound ones reconnect through the proxy),
+/// and re-listen if this instance was accepting links.
+pub fn shard_restarted() {
+    let was_listening = links().listening;
+    links().listening = false;
+    for i in 0..MAX_LINKS {
+        let state = links().table[i].state;
+        if matches!(state, State::Up | State::Connecting) {
+            lost(i, b"the network stack restarted");
+        }
+    }
+    let _ = rt::drop_cap(core::mem::replace(&mut links().stack, NO_CAP));
+    if was_listening && cx().spawn(listen()).is_err() {
+        println!("link: no room to listen again after the stack restart");
     }
 }
 
@@ -351,6 +420,7 @@ async fn connect(ip: u32, port: u16, cont: CapSlot) {
         return answer(cont, false, b"no room for another link");
     };
     (links().table[i].ip, links().table[i].port) = (ip, port);
+    links().table[i].auto = true;
     establish(i, CONNECT, addr(ip, port), NO_CAP, cont, true).await;
 }
 
@@ -402,6 +472,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
             let me = &b().name[..b().name_len];
             let twice = links().table.iter().enumerate().any(|(j, o)| j != i && o.state == State::Up && &o.name[..o.name_len] == name);
             if name == me || twice {
+                links().table[i].auto = false;
                 let _ = core::fmt::Write::write_fmt(&mut w, format_args!("{} is {}", text(name), if twice { "linked already" } else { "this instance's own name" }));
                 let _ = call(links().table[i].ctl, &Request::Close.encode().message).await;
                 None
@@ -416,23 +487,60 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     };
     let Some((name, n)) = up else {
         let len = w.len;
-        let l = &mut links().table[i];
-        l.set_why(&why[..len]);
-        println!("link: no link {} {}:{}: {}", if l.inbound { "from" } else { "to" }, Ip(l.ip), l.port, text(&why[..len]));
+        let (ip, port, inbound, retry, session) = {
+            let l = &mut links().table[i];
+            l.set_why(&why[..len]);
+            (l.ip, l.port, l.inbound, l.auto && !l.inbound, l.session)
+        };
+        if retry && session > 0 {
+            println!("link: reconnecting to {}:{} failed ({}); will try again", Ip(ip), port, text(&why[..len]));
+        } else if retry {
+            println!("link: could not link to {}:{} ({}); will retry", Ip(ip), port, text(&why[..len]));
+        } else {
+            println!("link: no link {} {}:{}: {}", if inbound { "from" } else { "to" }, Ip(ip), port, text(&why[..len]));
+        }
         end(i);
+        if retry {
+            schedule_retry(i);
+        }
         answer(cont, false, &why[..len]);
         return None;
     };
+    let policy = links().policy_for(&name);
+    // A new inbound connection for a peer whose old link is gone takes
+    // over its history: the session number continues rather than the old
+    // lost row and the new one both staying in the table.
+    let mut prior_session = 0u32;
+    {
+        let t = &mut links().table;
+        for j in 0..MAX_LINKS {
+            if j != i && matches!(t[j].state, State::Lost | State::Retrying) && t[j].name_len == n && &t[j].name[..n] == &name[..n] {
+                prior_session = prior_session.max(t[j].session);
+                t[j] = NO_LINK;
+            }
+        }
+    }
     let ctl = links().table[i].ctl;
+    let session;
     {
         let l = &mut links().table[i];
         l.name[..n].copy_from_slice(&name[..n]);
         l.name_len = n;
+        l.session = (prior_session.max(l.session)) + 1;
+        session = l.session;
+        l.retries = 0;
+        l.retry_at = 0;
+        l.retry_gen = l.retry_gen.wrapping_add(1);
         l.state = State::Up;
+        l.policy = policy;
         l.lost_badge = rt::send(ctl, rt::abi::REPLY_NEW, &Request::WaitLost.encode().message).unwrap_or(0);
     }
     let peer = &links().table[i].name[..n];
-    println!("link: up with {}", text(peer));
+    if session > 1 {
+        println!("link: reconnected to {} (session {})", text(peer), session);
+    } else {
+        println!("link: up with {}", text(peer));
+    }
     let mut label = [0u8; 19];
     if share {
         match share_peer_fs(ctl, peer, &mut label).await {
@@ -453,18 +561,92 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     Some(ctl)
 }
 
-/// Link `i` is lost (its bridge answered `WaitLost`), or could not be
-/// made: unregister its file system and end the bridge's domain.
+/// Link `i` is lost (its bridge answered `WaitLost`): unregister its file
+/// system, end the bridge's domain, and for an outbound link that had been
+/// up, schedule a reconnect as a new session.
 fn lost(i: usize, why: &[u8]) {
     let l = &mut links().table[i];
     l.lost_badge = 0;
     l.set_why(why);
+    let retry = l.auto && !l.inbound;
     println!("link: lost {} ({})", l.name(), text(why));
     if let Some(names) = b().names() {
         let mut label = [0u8; 19];
         let _ = rt::nameserver::unregister(names.register, fs_label(&l.name[..l.name_len], &mut label));
     }
     end(i);
+    if retry {
+        schedule_retry(i);
+    }
+}
+
+/// Backoff before the next reconnect attempt: 1, 2, 4, 8, 16, then 30 s.
+fn retry_delay(retries: u32) -> u64 {
+    match retries {
+        0 => 1000,
+        1 => 2000,
+        2 => 4000,
+        3 => 8000,
+        4 => 16000,
+        _ => 30000,
+    }
+}
+
+/// Put link `i` in [`State::Retrying`] and ask the kernel timer for the
+/// next attempt. `retry_gen` makes an old timer harmless if the link is
+/// closed, replaced, or reconnected before it fires.
+fn schedule_retry(i: usize) {
+    let delay = retry_delay(links().table[i].retries);
+    let gen = {
+        let l = &mut links().table[i];
+        l.retry_gen = l.retry_gen.wrapping_add(1);
+        l.retry_at = ms() + delay;
+        l.state = State::Retrying;
+        l.retry_gen
+    };
+    let ticks = delay * b().timebase / 1000;
+    let m = Message::with(tag!("after"), [ticks, tag!("linkretry"), i as u64, gen as u64]);
+    if rt::send(TIMER, rt::abi::REPLY_NEW, &m).is_err() {
+        let l = &mut links().table[i];
+        l.auto = false;
+        l.retry_at = 0;
+        l.state = State::Lost;
+        println!("link: no timer to reconnect to {}", l.name());
+    } else {
+        let l = links().table[i];
+        if l.name_len > 0 {
+            println!("link: retrying {} in {} s", l.name(), delay / 1000);
+        } else {
+            println!("link: retrying {}:{} in {} s", Ip(l.ip), l.port, delay / 1000);
+        }
+    }
+}
+
+fn retry_link_timer(d: &Delivery) {
+    let i = d.data[0] as usize;
+    let gen = d.data[1] as u32;
+    if i >= MAX_LINKS {
+        return;
+    }
+    let (ip, port) = {
+        let l = &mut links().table[i];
+        if l.state != State::Retrying || l.retry_gen != gen || !l.auto || l.inbound {
+            return;
+        }
+        l.retry_at = 0;
+        l.retries = l.retries.saturating_add(1);
+        l.state = State::Connecting;
+        (l.ip, l.port)
+    };
+    println!("link: reconnecting to {}:{}", Ip(ip), port);
+    if cx().spawn(retry_link(i, ip, port)).is_err() {
+        println!("link: busy, will retry {}:{} later", Ip(ip), port);
+        schedule_retry(i);
+    }
+}
+
+async fn retry_link(i: usize, ip: u32, port: u16) {
+    let _ = establish(i, CONNECT, addr(ip, port), NO_CAP, NO_CAP, true).await;
 }
 
 fn end(i: usize) {
@@ -503,6 +685,8 @@ fn runner(d: &Delivery) {
         let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the link is gone");
     } else if d.tag != tag!("run") {
         let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("error"), [Error::BadCap.code() as u64]));
+    } else if !links().table[i].policy.run {
+        let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), b"the peer may not run programs here");
     } else {
         crate::run::start(d, Some(i));
     }
@@ -551,7 +735,7 @@ fn run_on(d: &Delivery) {
         return refuse(b"that instance runs no programs for us");
     }
     // A copy of the console with GRANT, so the bridge can export it.
-    let console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).ok() } else { rt::mint(b().console, crate::boot::CLIENT | 23, rights::SEND | rights::GRANT).ok() };
+    let console = if d.caps[0] != NO_CAP { rt::keep(d.caps[0]).ok() } else { crate::boot::console_grant().ok() };
     let Some(console) = console else { return refuse(b"no console to give it") };
     let Ok(cont) = rt::keep(d.reply) else {
         let _ = rt::drop_cap(console);
@@ -645,6 +829,44 @@ pub async fn guest(i: usize) -> Option<CapSlot> {
     Some(dom)
 }
 
+/// `#linkclose` with a name: close the link to that instance and stop
+/// retrying it. An up link sends `Bye` and becomes lost ("closed by this
+/// side"); a retrying or lost link is forgotten. A link still handshaking
+/// is left alone.
+fn close_link(name: &[u8], cont: CapSlot) {
+    let Some(i) = links().table.iter().position(|l| l.state != State::Free && l.name_len == name.len() && &l.name[..l.name_len] == name) else {
+        return answer(cont, false, b"no link to that instance");
+    };
+    match links().table[i].state {
+        State::Connecting => return answer(cont, false, b"still linking; try again"),
+        State::Up => {
+            links().table[i].auto = false;
+            let ctl = links().table[i].ctl;
+            if rt::send(ctl, NO_CAP, &Request::Close.encode().message).is_err() {
+                end(i);
+                links().table[i].set_why(b"closed by this side");
+                return answer(cont, true, b"closed it");
+            }
+            answer(cont, true, b"closing it")
+        }
+        State::Retrying => {
+            let l = &mut links().table[i];
+            l.auto = false;
+            l.retry_gen = l.retry_gen.wrapping_add(1);
+            l.retry_at = 0;
+            end(i);
+            l.set_why(b"closed by this side");
+            answer(cont, true, b"closed it")
+        }
+        _ => {
+            let l = &mut links().table[i];
+            l.auto = false;
+            l.set_why(b"closed by this side");
+            answer(cont, true, b"closed it")
+        }
+    }
+}
+
 /// `#linktamper` with a name (a test hook): the link to that instance
 /// flips a bit of the next frame it seals, so the peer ends the link.
 fn tamper(name: &[u8], cont: CapSlot) {
@@ -676,10 +898,14 @@ async fn list(cont: CapSlot) {
         let name = if l.name_len > 0 { l.name() } else { "?" };
         let _ = match l.state {
             State::Up => match Bridge::stats(l.ctl).await {
-                Ok(s) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, {} frames in, {} out, {} import(s), {} export(s)\n", name, dir, Ip(l.ip), l.port, s.frames_in, s.frames_out, s.imports, s.exports)),
-                Err(_) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+                Ok(s) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, {} frames in, {} out, {} import(s), {} export(s), session {}\n", name, dir, Ip(l.ip), l.port, s.frames_in, s.frames_out, s.imports, s.exports, l.session)),
+                Err(_) => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} up      {} {}:{}, session {}\n", name, dir, Ip(l.ip), l.port, l.session)),
             },
             State::Connecting => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} linking {} {}:{}\n", name, dir, Ip(l.ip), l.port)),
+            State::Retrying => {
+                let left = (l.retry_at.saturating_sub(ms()) + 999) / 1000;
+                core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} retrying {} {}:{} in {} s: {}\n", name, dir, Ip(l.ip), l.port, left, text(&l.why[..l.why_len])))
+            }
             _ => core::fmt::Write::write_fmt(&mut w, format_args!("  {:<16} lost    {} {}:{}: {}\n", name, dir, Ip(l.ip), l.port, text(&l.why[..l.why_len]))),
         };
     }
@@ -753,7 +979,7 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     let names = b().names().ok_or(Error::BadCap)?;
     let send = |m: Message| rt::send(ctl, NO_CAP, &m).map(|_| ());
     let [name0, name1] = pack_name(&b().name[..b().name_len]);
-    let stack = if mode == ACCEPT { conn } else { client(b().net_stack(), 16) };
+    let stack = if mode == ACCEPT { conn } else { net_client(0, 16) };
     send(Request::Start { timebase: b().timebase, mode, addr: a, name0, name1, stack, timer: only(TIMER, rights::SEND) }.encode().message)?;
     // With GRANT, so copied: ours go after.
     let (spawn, own) = (only(SPAWN, rights::SEND), only(dom, rights::SPAWN | rights::GRANT));
@@ -891,18 +1117,18 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let d = call(lecho, &m).await.map_err(|_| "call_back failed")?;
     println!("link: the peer asked our lecho through a capability we sent it, and answered {}", if d.tag == tag!("echo") { d.data[0] } else { 0 });
 
-    // 4b. One-way messages, many times the link's credit, with an ask
-    // after every `WINDOW` as the receiver's credit: none is lost.
+    // 4b. One-way messages, many times the link's credit, through the
+    // credit-aware push helper: its barrier windows keep the data queue
+    // from overflowing, so none is lost.
     let t0 = rt::time();
-    let mut tallied = 0;
+    let mut push = rt::bridge::Push::new(lecho);
     for i in 0..TALLY {
-        send_when_ready(lecho, NO_CAP, &Message::with(tag!("tally"), [i]), &[0; 64]).await.map_err(|_| "a tally send failed")?;
-        if (i + 1) % WINDOW == 0 {
-            tallied = call(lecho, &Message::new(tag!("count"))).await.map_err(|_| "count failed")?.data[0];
-        }
+        push.send(&Message::with(tag!("tally"), [i]), &[0; 64]).await.map_err(|_| "a tally send failed")?;
     }
+    push.flush().await.map_err(|_| "a tally barrier failed")?;
+    let tallied = call(lecho, &Message::new(tag!("count"))).await.map_err(|_| "count failed")?.data[0];
     let ms_taken = (rt::time() - t0) * 1000 / b().timebase.max(1);
-    println!("link: {} one-way messages in windows of {}, the peer counted {} ({} ms)", TALLY, WINDOW, tallied, ms_taken);
+    println!("link: {} one-way messages through Push, the peer counted {} ({} ms)", TALLY, tallied, ms_taken);
 
     // 5. What the peer does not publish.
     let hidden = rt::nameserver::lookup(registry, tag!("blk"), false).await;
@@ -924,7 +1150,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let run = rt::nameserver::lookup(registry, tag!("run"), false).await.map_err(|_| "run not found")?;
     let missing = call_buf(run, &Message::new(tag!("run")), b"nosuch").await.map_err(|_| "run nosuch failed")?;
     let refused = missing.tag == tag!("failed");
-    let console = rt::mint(b().console, crate::boot::CLIENT | 22, rights::SEND | rights::GRANT).map_err(|_| "no console to give")?;
+    let console = crate::boot::console_grant().map_err(|_| "no console to give")?;
     let mut m = Message::new(tag!("run"));
     m.caps[0] = console;
     let exited = |r: &Result<rt::exec::Reply, CallError>| matches!(r.as_ref().map(|d| rt::program::Response::decode(d, &[])), Ok(Ok(rt::program::Response::Exited { code: 0 })));

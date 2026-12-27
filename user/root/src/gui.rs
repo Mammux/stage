@@ -145,7 +145,7 @@ async fn start_comp_child(_: usize) -> Result<Child, Error> {
     let comp_send = unsafe { COMP };
     for id in 1..=unsafe { LABELS } as usize {
         let l = labels()[id];
-        rt::send_buf(comp_send, NO_CAP, &Message::with(tag!("label"), [id as u64]), &l.name[..l.len])?;
+        rt::send_buf(comp_send, NO_CAP, &Message::with(tag!("label"), [id as u64, l.remote as u64]), &l.name[..l.len])?;
         if l.revoke != NO_CAP {
             rt::caretaker::retarget(l.revoke, rt::mint(comp_send, 1 << 63 | id as u64, rights::SEND)?, NO_CAP)?;
         } else {
@@ -231,9 +231,12 @@ struct Label {
     /// The caretaker's forward capability with GRANT, to mint each
     /// holder of the label its own SEND-only copy.
     forward: CapSlot,
+    /// The label is for a program on a linked instance (remote windows):
+    /// the compositor sends its events through a bridge with `Push`.
+    remote: bool,
 }
 
-static mut LABEL_TAB: [Label; MAX_LABELS] = [Label { name: [0; NAME_MAX], len: 0, revoke: NO_CAP, forward: NO_CAP }; MAX_LABELS];
+static mut LABEL_TAB: [Label; MAX_LABELS] = [Label { name: [0; NAME_MAX], len: 0, revoke: NO_CAP, forward: NO_CAP, remote: false }; MAX_LABELS];
 static mut DISPLAY_CARE: [Caretaker; MAX_LABELS] = [const { Caretaker::new() }; MAX_LABELS];
 rt::caretaker_entry!(display_caretaker_main);
 
@@ -250,6 +253,11 @@ fn labels() -> &'static mut [Label; MAX_LABELS] {
 /// the display away (`revoke_display`) and point it at a restarted
 /// compositor. Returns the capability and the label.
 pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
+    display_for_kind(name, false).await
+}
+
+/// [`display_for`], with whether the label is for a remote window.
+async fn display_for_kind(name: &str, remote: bool) -> Result<(CapSlot, u64), Error> {
     let comp = unsafe { COMP };
     if comp == NO_CAP {
         return Err(Error::Dead);
@@ -275,7 +283,8 @@ pub async fn display_for(name: &str) -> Result<(CapSlot, u64), Error> {
     let l = &mut labels()[id as usize];
     l.len = name.len().min(NAME_MAX);
     l.name[..l.len].copy_from_slice(&name.as_bytes()[..l.len]);
-    rt::send_buf(comp, NO_CAP, &Message::with(tag!("label"), [id]), name.as_bytes())?;
+    l.remote = remote;
+    rt::send_buf(comp, NO_CAP, &Message::with(tag!("label"), [id, remote as u64]), name.as_bytes())?;
     let target = rt::mint(comp, 1 << 63 | id, rights::SEND)?;
     let state = unsafe { core::ptr::addr_of_mut!(DISPLAY_CARE[id as usize]) };
     let r = rt::caretaker::caretaker_giving(SPAWN, ROOT_DOMAIN, display_caretaker_main as *const () as u64, state, target, rights::SEND | rights::GRANT).await?;
@@ -316,7 +325,7 @@ pub fn has_display() -> bool {
 /// desktop shell here (remote windows): as [`display_for`], with GRANT,
 /// so that the bridge can pass it on.
 pub async fn display_for_peer(name: &str) -> Result<CapSlot, Error> {
-    let (display, id) = display_for(name).await?;
+    let (display, id) = display_for_kind(name, true).await?;
     let _ = rt::drop_cap(display);
     rt::mint(labels()[id as usize].forward, 0, rights::SEND | rights::GRANT)
 }
@@ -654,7 +663,7 @@ async fn start_terminal() -> Result<Terminal, &'static str> {
     let n = decimal(cols.max(1) as u64, &mut args);
     args[n] = b' ';
     let n = n + 1 + decimal(rows.max(1) as u64, &mut args[n + 1..]);
-    let console = crate::boot::client(b().console, 10);
+    let console = crate::boot::console_client();
     let start = rt::program::Request::Start { console, timebase: b().timebase, args: &args[..n] }.encode();
     rt::send_buf(term, NO_CAP, &start.message, start.payload).map_err(|_| "start term")?;
     // Ready once its shell has greeted it (in a window: it opens its

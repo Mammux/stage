@@ -22,8 +22,8 @@
 //! A proxy refuses buffer capabilities (`#error(BadCap)`): shared memory
 //! cannot cross a network.
 
-use abi::{kind, CapSlot, Delivery, Error, NO_CAP};
-use protocols::bridge::{ProxyRequest, Request, Response};
+use abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP};
+use protocols::bridge::{ProxyRequest, Request, Response, BARRIER};
 use protocols::Code;
 
 use crate::exec::call;
@@ -151,6 +151,61 @@ impl Bridge {
             }),
             _ => Err(Error::Dead),
         }
+    }
+}
+
+/// Window of [`Push`]: flush after this many messages or about this many
+/// bytes of `Deliver` frames (96 KiB, under the bridge's 128 KiB data
+/// queue).
+const PUSH_MESSAGES: usize = 512;
+const PUSH_BYTES: usize = 96 * 1024;
+/// Worst-case `Deliver` frame overhead over its payload.
+const PUSH_OVERHEAD: usize = 80;
+
+/// A credit-aware one-way sender for a capability across a link. Call
+/// [`Push::send`] for each push; it sends a flow-control barrier through
+/// the same proxy before the bridge's data queue could fill, so pushes are
+/// not dropped by a full link. [`Push::flush`] sends a final barrier: all
+/// earlier pushes have then been handed to the remote actor's mailbox (or
+/// the link is gone). Works through a proxy (not a local capability).
+pub struct Push {
+    target: CapSlot,
+    messages: usize,
+    bytes: usize,
+}
+
+impl Push {
+    pub const fn new(target: CapSlot) -> Self {
+        Push { target, messages: 0, bytes: 0 }
+    }
+
+    /// Send `m` (with `payload`) as a one-way message, waiting first for
+    /// local mailbox room and for an earlier window to reach the peer when
+    /// needed.
+    pub async fn send(&mut self, m: &Message, payload: &[u8]) -> Result<(), Error> {
+        let bytes = payload.len() + PUSH_OVERHEAD;
+        if self.messages > 0 && (self.messages >= PUSH_MESSAGES || self.bytes + bytes > PUSH_BYTES) {
+            self.flush().await?;
+        }
+        crate::exec::send_when_ready(self.target, NO_CAP, m, payload).await?;
+        self.messages += 1;
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    /// Wait until every earlier push has reached the peer's bridge and
+    /// been handed on, by asking the peer a barrier in the same stream.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        if self.messages == 0 {
+            return Ok(());
+        }
+        let d = call(self.target, &Message::new(BARRIER)).await.map_err(|e| e.error())?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        self.messages = 0;
+        self.bytes = 0;
+        Ok(())
     }
 }
 

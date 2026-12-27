@@ -176,7 +176,7 @@ async fn locate(fs: Fs, name: &[u8]) -> Result<(Fs, &[u8], bool), &'static str> 
 
 /// One `#run`: read `NAME`, load it, start it with the caller's
 /// continuation `cont`.
-async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console: CapSlot) {
+async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, _console: CapSlot) {
     let mut cont = cont;
     // SAFETY: set by `handle` for this run, which is the only one.
     let (buf, len) = unsafe { &*core::ptr::addr_of!(NAME) };
@@ -206,10 +206,11 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
         };
         let mut opts = DomainOpts { parent: Some(parent), ..Default::default() };
         if let Some(i) = remote {
-            // A peer's program has budgets, with the link's relay as its
-            // banker (`relay.rs`).
+            // A peer's program has its peer's budgets from the `peers`
+            // policy, with the link's relay as its banker (`relay.rs`).
             let banker = crate::relay::banker(i).await?;
-            opts = DomainOpts { cpu_ms: crate::relay::CPU_MS, pages: crate::relay::PAGES, kmem: crate::relay::KMEM, banker: Some(banker), ..opts };
+            let (cpu_ms, pages, kmem) = crate::link::peer_budgets(i);
+            opts = DomainOpts { cpu_ms, pages, kmem, banker: Some(banker), ..opts };
         }
         let (dom, actor) = crate::boot::load_elf_with(elf, label, opts).await.map_err(|_| "could not load it")?;
         // SAFETY: set by `handle` for this run, which is the only one.
@@ -256,8 +257,9 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, console
             }
         }
         // A SEND-only console capability of its own (it moves), or the
-        // console the caller gave (taken over by the send).
-        let console = if given != NO_CAP { given } else { crate::boot::client(console, 10) };
+        // console the caller gave (taken over by the send). The console
+        // capability is a caretaker forward, so it survives restarts.
+        let console = if given != NO_CAP { given } else { crate::boot::console_client() };
         let start = Program::Start { console, timebase: crate::boot::b().timebase, args: args.as_str().as_bytes() }.encode();
         // The shell's continuation goes to the program.
         let started = rt::send_buf(actor, cont, &start.message, start.payload);
@@ -550,8 +552,7 @@ async fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
     };
     let service = match name {
         "net" => {
-            let stack = crate::boot::b().net_stack();
-            if stack == NO_CAP {
+            if crate::boot::b().net_proxy[0] == NO_CAP {
                 let _ = rt::drop_cap(events);
                 return Err("no network for it");
             }
@@ -561,7 +562,7 @@ async fn give_service(actor: CapSlot, s: usize) -> Result<(), &'static str> {
                 *p = (*p + 1) & 0xffff_ffff;
                 *p
             };
-            crate::boot::client(stack, crate::boot::PROGRAM_BADGE | n)
+            crate::boot::net_client(0, crate::boot::PROGRAM_BADGE | n)
         }
         "amqp" => {
             // SAFETY: root's handlers and tasks run on one hart at a time.
@@ -608,8 +609,7 @@ fn give_listen(actor: CapSlot, port: u16) -> Result<(), &'static str> {
     use rt::abi::rights;
     use rt::program::Setup;
     use rt::protocols::program::LISTEN_EVENTS;
-    let stack = crate::boot::b().net_stack();
-    if stack == NO_CAP {
+    if crate::boot::b().net_proxy[0] == NO_CAP {
         return Err("no network for it");
     }
     // SAFETY: root's handlers and tasks run on one hart at a time.
@@ -618,7 +618,7 @@ fn give_listen(actor: CapSlot, port: u16) -> Result<(), &'static str> {
         *p = (*p + 1) & 0xffff_ffff;
         *p
     };
-    let stack = crate::boot::client(stack, crate::boot::PROGRAM_BADGE | LISTEN_BADGE | (port as u64) << 32 | n);
+    let stack = crate::boot::net_client(0, crate::boot::PROGRAM_BADGE | LISTEN_BADGE | (port as u64) << 32 | n);
     if stack == NO_CAP {
         return Err("could not start it");
     }

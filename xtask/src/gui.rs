@@ -608,6 +608,41 @@ fn term_steps(port: u16, r: &mut Report, layout: keymap::Layout) -> Result<(), S
         let img = q.wait_screen(20, |i| text(i).contains(want))?;
         r.check(&format!("typing {:?} shows {want:?} in the window", typed.trim_end()), text(&img).contains(want));
     }
+    // ANSI escapes and scrollback: `spew ansi` clears and positions the
+    // cursor, erases a line, writes 30 lines, then leaves a marker on row
+    // 2. PageUp reaches the lines scrolled off the top; PageDown returns.
+    q.type_text("run spew ansi\n")?;
+    let marker = |i: &Image| text(i).contains("ansi: escapes ok") && text(i).contains("ansi line 28");
+    let img = q.wait_screen(20, marker)?;
+    r.check("ANSI escapes write the marker and 30 lines scroll the terminal", marker(&img));
+    r.check("the alternate screen left no text on the main screen", !text(&img).contains("alternate"));
+    let (cx, cy, cw, ch) = (x1 + 4, y1 + 4, cols * CW, rows * CH);
+    let max_run = |want: u32| {
+        let mut best = 0;
+        for yy in cy..cy + ch {
+            let mut run = 0;
+            for xx in cx..cx + cw {
+                if img.at(xx, yy) == want {
+                    run += 1;
+                    best = best.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        best
+    };
+    r.check("SGR colours fill a red background block", count(&img, cx, cy, cw, ch, 0xcd0000) > 200);
+    r.check("SGR bold brightens green text", count(&img, cx, cy, cw, ch, 0x00ff00) > 10);
+    r.check("SGR underline draws a blue line under the text", max_run(0x0000ee) >= 40);
+    r.check("SGR reverse swaps the default colours", max_run(FG) >= 40);
+    q.key("pgup")?;
+    let history_view = |i: &Image| text(i).contains("ansi line 0") && !text(i).contains("ansi line 28");
+    let img = q.wait_screen(10, history_view)?;
+    r.check("PageUp scrolls into the terminal's history", history_view(&img));
+    q.key("pgdn")?;
+    let img = q.wait_screen(10, marker)?;
+    r.check("PageDown returns to the live grid", marker(&img));
     if layout == keymap::Layout::No {
         let want = abi::boot::NORWEGIAN_TEXT;
         q.type_text(&format!("echo {want}\n"))?;
