@@ -16,6 +16,7 @@ change both together.
 | `#stop` | an actor capability with KILL | `#ok` |
 | `#monitor` | an actor capability | later `#down(reason)` on the continuation, at once if already dead |
 | `#grant(ms)` | a domain capability with BANK | resumes a suspended domain |
+| `#quota(kind, amount)` | a domain capability with BANK | sets a domain quota: `abi::bank::CAPS` limits live capability slots (0 restores the hard limit); `#ok` or `#error(BadCap)` |
 | `#kill` | a domain capability with BANK | destroys the domain and its children |
 | `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
 | `#name` | a domain capability with MAP, the name as payload | `#ok`; what the system monitor calls the domain (12 bytes kept) |

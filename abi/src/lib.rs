@@ -317,6 +317,10 @@ pub mod bank {
     /// Kernel memory: envelopes, payloads, reservations and cap tables
     /// (design review 2, change G).
     pub const KMEM: u64 = 3;
+    /// Live capability slots in a domain; set with spawn `#quota(CAPS, n)`
+    /// (0 means the hard limit). This is a quota of slots, besides the
+    /// kernel-memory charge for growing the table.
+    pub const CAPS: u64 = 4;
     /// A new domain's kernel-memory quota in bytes, unless `#domain` names
     /// another (data word 2).
     pub const DEFAULT_KMEM: u64 = 1 << 20;

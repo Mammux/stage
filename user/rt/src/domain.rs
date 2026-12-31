@@ -94,6 +94,12 @@ impl Spawn {
         }
     }
 
+    /// Set a quota on `domain` (needs BANK): `kind` is an `abi::bank`
+    /// resource such as `CAPS`; `amount` 0 restores the hard limit.
+    pub async fn quota(self, domain: CapSlot, kind: u64, amount: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Quota { kind, amount, domain }).await.map(drop)
+    }
+
     /// Destroy `domain` (needs BANK).
     pub async fn kill(self, domain: CapSlot) -> Result<(), Error> {
         self.call(SpawnRequest::Kill { domain }).await.map(drop)

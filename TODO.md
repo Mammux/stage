@@ -37,10 +37,12 @@ when a change leaves something out or an idea for later comes up.
   segments with `#load` payloads rather than shared buffers.
 * Disk data reaches its reader as payloads copied out of the driver's
   DMA buffers, not through shared buffers.
-* Caretakers are not transitive: capabilities that come back through a
-  caretaker are not wrapped. A membrane would do it.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
+* Caretakers wrap capabilities returned in answers (16 per caretaker),
+  but only actor-target capabilities can be forwarded through the
+  membrane; other capability kinds cannot be used through a wrapped
+  handle.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 

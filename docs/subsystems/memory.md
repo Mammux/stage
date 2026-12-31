@@ -39,6 +39,16 @@ handler stack with a guard gap below it. The memory actor's
 `#stack(kib)` grows a domain's handler stacks up to 48 KiB, charged to
 its page budget (ML-KEM in the SSH server needs more than 16 KiB).
 
+## Capability-slot quota
+
+Besides the hard limit of 4,096 slots and the kernel-memory charge for
+growing the table, a domain has a live-capability quota set with spawn
+`#quota(abi::bank::CAPS, n)` (needs BANK; 0 restores 4,096). Existing
+capabilities stay; a new one fails with `Full` once `n` are live. The
+kernel tracks the live count in `CapTable`, crediting tickets when a slot
+is taken or dropped. `demo=revoke` fills a domain to its limit with mints
+and checks the reset.
+
 ## Kernel-memory quota
 
 Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,

@@ -114,6 +114,16 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 _ => Err(Error::BadCap),
             },
+            t if t == tag!("quota") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => match d[0] {
+                    abi::bank::CAPS => {
+                        dom.set_cap_limit(d[1] as usize);
+                        ok()
+                    }
+                    _ => Err(Error::BadCap),
+                },
+                _ => Err(Error::BadCap),
+            },
             t if t == tag!("kill") => match &env.caps[0] {
                 Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
                     dom.destroy();

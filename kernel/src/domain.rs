@@ -419,6 +419,11 @@ impl Domain {
         self.slice.store(crate::timer::ms_to_ticks(ms), Relaxed);
     }
 
+    /// Set the live-capability limit (`spawn #quota(CAPS, amount)`).
+    pub fn set_cap_limit(&self, limit: usize) {
+        self.caps.lock().set_limit(limit);
+    }
+
     pub fn fault(self: &Arc<Self>, kind: u64, actor: ActorId, addr: u64) {
         self.tell_banker(abi::tag!("fault"), [kind, actor.index as u64, addr], false);
     }

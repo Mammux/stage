@@ -29,6 +29,10 @@ crate::messages! {
         /// (`abi::snapshot::grant` bits), for the system monitor (needs
         /// BANK, so a program cannot change its own).
         Granted("granted") { word grants @ 0, cap domain @ 0 },
+        /// Set a domain quota (needs BANK): `kind` is an `abi::bank`
+        /// resource (`CAPS`), `amount` its limit (0 restores the hard
+        /// limit). Answers `#ok` or `#error(BadCap)`.
+        Quota("quota") { word kind @ 0, word amount @ 1, cap domain @ 0 },
         /// Stop an actor (needs KILL).
         Stop("stop") { cap actor @ 0 },
         /// Answer with `#down(reason)` when the actor dies.
@@ -121,6 +125,8 @@ mod tests {
         assert_eq!(MemoryRequest::Sync.encode().message.tag, tag!("sync"));
         let w = SpawnRequest::Granted { grants: 0x8000_0021, domain: CapSlot(4) }.encode();
         assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("granted"), 0x8000_0021, CapSlot(4)));
+        let w = SpawnRequest::Quota { kind: abi::bank::CAPS, amount: 24, domain: CapSlot(4) }.encode();
+        assert_eq!((w.message.tag, w.message.data, w.message.caps[0]), (tag!("quota"), [abi::bank::CAPS, 24, 0, 0, 0], CapSlot(4)));
         let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();
         assert_eq!((w.message.tag, w.message.caps[0], w.payload), (tag!("name"), CapSlot(4), &b"clock"[..]));
     }

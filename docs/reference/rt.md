@@ -219,10 +219,9 @@ code: a caretaker (`rt::caretaker`) is a forwarding actor in front of a
 capability. The grantor creates it in its own domain, hands clients the
 caretaker's forward capability (badge `abi::caretaker::FORWARD`, SEND
 only) and keeps its revoke capability (badge `REVOKE`, SEND and GRANT,
-so it can go to a supervisor). The caretaker forwards every request with
-one `send_done`, passing the receive window along, so transferred
-capabilities and the client's continuation reach the target and the
-target answers the client directly.
+so it can go to a supervisor). The caretaker forwards one-way requests
+with one `send_done`; for an ask it keeps the client's continuation and
+forwards with its own, so capability-bearing answers can be wrapped.
 
 `#revoke` through the revoke capability makes the caretaker drop the real
 capability and send `#stop` with its own KILL capability to the spawn
@@ -232,15 +231,19 @@ fails with `Dead`, wherever it went, because the caretaker's slot
 generation moved on; nothing has to find them. A request that arrives
 between the `#revoke` and the kill is refused with `#error(Dead)` or
 breaks with `#broken(Undeliverable)`; it never reaches the target. A
-request forwarded before the revocation is the target's and is answered
-as usual. The dead caretaker is reclaimed like any other actor.
+request that is still waiting at the caretaker is refused with
+`#error(Dead)` when it is revoked; one-way messages already forwarded
+are the target's. The dead caretaker is reclaimed like any other actor.
 
 A client cannot revoke: it cannot re-badge its forward capability, and a
-`#revoke` sent through it is forwarded to the target. Not transitive:
-capabilities that come back through a caretaker are not wrapped (see
-[TODO.md](../../TODO.md#user-space)), except a file-system `#dir`
-capability: it comes back as another forward badge of the same caretaker,
-so revoking the caretaker revokes the directory capability with it.
+`#revoke` sent through it is forwarded to the target. The caretaker is a
+membrane: capabilities returned in an answer (up to two per message, for
+example a file-system `#dir` or an actor capability) are kept behind a
+new forward badge of the same caretaker, so revoking or retargeting the
+caretaker revokes them too. The wrapped table has 16 entries per
+caretaker and 8 asks may be in flight. A wrapped capability is forwarded
+as an actor capability; other capability kinds are kept and revoked too
+but cannot be used as a message target through the membrane.
 
 ```rust
 // In the grantor, on an rt::exec task:
