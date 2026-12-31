@@ -31,7 +31,7 @@ use amqp::store::{Handle, MessageWriter, StoreError};
 use amqp::wire::{code, parse_frame, ContentHeader, Method, Table, Writer, FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD, FRAME_MIN, FRAME_OVERHEAD, PROTOCOL_HEADER};
 use rt::abi::{kind, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::protocols::amqp::{pack, unpack, Answer, FromBroker, Request, FULL, NONE, WINDOW};
-use rt::protocols::amqp::{DELETE_IF_EMPTY, DELETE_IF_UNUSED, QUEUE_AUTO_DELETE, QUEUE_EXCLUSIVE, QUEUE_PASSIVE};
+use rt::protocols::amqp::{DELETE_IF_EMPTY, DELETE_IF_UNUSED, EXCHANGE_DURABLE, EXCHANGE_PASSIVE, QUEUE_AUTO_DELETE, QUEUE_DURABLE, QUEUE_EXCLUSIVE, QUEUE_PASSIVE};
 
 use crate::{CHUNKS, CONNS, CONN_EVENTS, FROM_BROKER, MAX_BODY, STORE};
 
@@ -988,14 +988,15 @@ fn channel_method(c: &mut Conn, ch: u16, m: Method) -> Step {
             method(c, ch, &Method::ChannelFlowOk { active });
             Step::Next
         }
-        Method::ExchangeDeclare { exchange, kind, passive, no_wait, .. } => {
-            ask_names(c, &[exchange, kind], Asked::Exchange { ch, declare: true, no_wait }, |names| Request::DeclareExchange { passive: passive as u64, names })
+        Method::ExchangeDeclare { exchange, kind, passive, durable, no_wait, .. } => {
+            let flags = flag(passive, EXCHANGE_PASSIVE) | flag(durable, EXCHANGE_DURABLE);
+            ask_names(c, &[exchange, kind], Asked::Exchange { ch, declare: true, no_wait }, |names| Request::DeclareExchange { passive: flags, names })
         }
         Method::ExchangeDelete { exchange, if_unused, no_wait } => {
             ask_names(c, &[exchange], Asked::Exchange { ch, declare: false, no_wait }, |names| Request::DeleteExchange { if_unused: if_unused as u64, names })
         }
-        Method::QueueDeclare { queue, passive, exclusive, auto_delete, no_wait, .. } => {
-            let flags = flag(passive, QUEUE_PASSIVE) | flag(exclusive, QUEUE_EXCLUSIVE) | flag(auto_delete, QUEUE_AUTO_DELETE);
+        Method::QueueDeclare { queue, passive, durable, exclusive, auto_delete, no_wait, .. } => {
+            let flags = flag(passive, QUEUE_PASSIVE) | flag(durable, QUEUE_DURABLE) | flag(exclusive, QUEUE_EXCLUSIVE) | flag(auto_delete, QUEUE_AUTO_DELETE);
             ask_names(c, &[queue], Asked::DeclareQueue { ch, no_wait }, |names| Request::DeclareQueue { flags, names })
         }
         Method::QueueBind { queue, exchange, key, no_wait, .. } => ask_names(c, &[queue, exchange, key], Asked::Bind { ch, bind: true, no_wait }, |names| Request::Bind { names }),

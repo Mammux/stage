@@ -394,10 +394,11 @@ fn from_program(s: &mut Sess, d: &Delivery) {
             if length as usize > MAX_BODY {
                 return refuse_publish(s, length as usize, amqp::wire::code::CONTENT_TOO_LARGE as u64);
             }
-            // No properties: AMQP's property flags, all clear.
-            match STORE.begin(exchange, key, &[0, 0], length as usize) {
+            let persistent = mandatory & 2 != 0;
+            s.mandatory = mandatory & 1 != 0;
+            let props: &[u8] = if persistent { &[0x10, 0, 2] } else { &[0, 0] };
+            match STORE.begin(exchange, key, props, length as usize) {
                 Ok(w) => {
-                    s.mandatory = mandatory != 0;
                     if length == 0 {
                         publish(s, w);
                     } else {

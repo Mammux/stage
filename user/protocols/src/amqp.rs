@@ -24,7 +24,8 @@ crate::messages! {
         /// `channel.close`: its consumers end, its unacknowledged
         /// messages go back. Answered once that is done.
         CloseChannel("close_channel") { word channel @ 0 },
-        /// `exchange.declare`: names exchange, type.
+        /// `exchange.declare`: names exchange, type. `passive`'s bit 1 is
+        /// durable ([`EXCHANGE_DURABLE`]).
         DeclareExchange("declare_exchange") { word passive @ 0, payload names },
         /// `exchange.delete`: names exchange.
         DeleteExchange("delete_exchange") { word if_unused @ 0, payload names },
@@ -140,10 +141,12 @@ crate::messages! {
         Purge("purge") { payload names },
         DeleteQueue("delete_queue") { word flags @ 0, payload names },
         /// Publish a message of `length` bytes (names exchange, key); its
-        /// body follows as [`Session::Body`]s. Answered once the body is
-        /// in: `Ok(queues, returned)`, `returned` 1 if no queue took a
-        /// `mandatory` message; `Refused(FULL)` if the store had no room
-        /// (the body is skipped; try again later).
+        /// body follows as [`Session::Body`]s. `mandatory`'s bit 0 is
+        /// mandatory and bit 1 is persistent (delivery mode 2). Answered
+        /// once the body is in (and, for a persistent message in a durable
+        /// queue, committed to disk): `Ok(queues, returned)`, `returned` 1
+        /// if no queue took a `mandatory` message; `Refused(FULL)` if the
+        /// store had no room (the body is skipped; try again later).
         Publish("publish") { word length @ 0, word mandatory @ 1, payload names },
         /// Up to 2 KiB of the body of the message being published.
         /// One-way.
@@ -192,10 +195,15 @@ pub const EVENT_CREDIT: u64 = 32;
 /// The consumer of a [`Session::Get`]'s message.
 pub const GET: u64 = u64::MAX;
 
+/// `DeclareExchange`'s `passive` word: passive, and durable.
+pub const EXCHANGE_PASSIVE: u64 = 1;
+pub const EXCHANGE_DURABLE: u64 = 2;
+
 /// `DeclareQueue` flags.
 pub const QUEUE_PASSIVE: u64 = 1;
 pub const QUEUE_EXCLUSIVE: u64 = 2;
 pub const QUEUE_AUTO_DELETE: u64 = 4;
+pub const QUEUE_DURABLE: u64 = 8;
 /// `DeleteQueue` flags.
 pub const DELETE_IF_UNUSED: u64 = 1;
 pub const DELETE_IF_EMPTY: u64 = 2;
@@ -269,6 +277,8 @@ mod tests {
         assert_eq!(Answer::decode(page.delivery(), page.payload()), Ok(Answer::Ok { a: 1, b: 2, c: 3, d: 4, name: b"\x01x" }));
         let page = delivery(tag!("ack"), kind::REQUEST, [1, 5, 0, 0, 0], &[]);
         assert_eq!(Request::decode(page.delivery(), &[]), Ok(Some(Request::Ack { channel: 1, tag: 5, multiple: 0 })));
+        assert_eq!(QUEUE_DURABLE, 8);
+        assert_eq!(EXCHANGE_DURABLE, 2);
     }
 
     #[test]

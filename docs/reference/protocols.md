@@ -108,7 +108,7 @@ capabilities badged with an owner number:
 | Message | Words | Answer |
 |---|---|---|
 | `open_channel`, `close_channel` | channel | `ok` |
-| `declare_exchange` (names exchange, type), `delete_exchange` (names exchange) | passive / if-unused | `ok` or `refused(code)` |
+| `declare_exchange` (names exchange, type), `delete_exchange` (names exchange) | `EXCHANGE_PASSIVE`/`EXCHANGE_DURABLE` / if-unused | `ok` or `refused(code)` |
 | `declare_queue` (names queue), `delete_queue`, `purge` | `QUEUE_*` / `DELETE_*` flags | `ok(messages, consumers, name)`, `ok(count)` |
 | `bind`, `unbind` (names queue, exchange, key) | | `ok` |
 | `consume` (names queue, tag), `cancel` (names tag) | channel, exclusive | `ok(consumer, name = tag)`, `ok(consumer or NONE)` |
@@ -123,6 +123,14 @@ redelivered)` (at most `WINDOW`, 256, before `written`),
 `cancelled(channel, consumer)`, `channel_error(channel, code, method)`,
 `room`.
 
+`QUEUE_DURABLE` (8) and `EXCHANGE_DURABLE` (2) mark durable objects. The
+broker keeps the answer to a request that changes durable state until the
+snapshot containing it is committed; `ack` and `nack` are one-way and
+dirty the state for a background snapshot. A failed snapshot refuses
+those waiting answers with `refused(541)`. `init` carries the broker's
+self capability (caps[0]) and its data directory (caps[1]) and is
+answered `ok` only after `data/amqpd/state` is loaded.
+
 **For programs** (manifest `service("amqp")`): root asks the provider
 `session(program)` with caps[0] the program's events capability
 (`Factory`), answered `session` with a SEND-only capability to the
@@ -131,7 +139,7 @@ session (`FactoryReply`). Through it the program asks `Session`:
 | Message | Words | Answer |
 |---|---|---|
 | `declare_exchange`, `delete_exchange`, `declare_queue`, `bind`, `unbind`, `purge`, `delete_queue` | as inside | as inside |
-| `publish` (names exchange, key) then `body` pieces of up to 2 KiB, one-way | length, mandatory | once the body is in: `ok(queues, returned)`, `refused(FULL)` (no room in the store), `refused(311)` (over 64 KiB) |
+| `publish` (names exchange, key) then `body` pieces of up to 2 KiB, one-way | length, mandatory (bit 0) and persistent (bit 1) | once the body is in (and committed for a persistent message in a durable queue): `ok(queues, returned)`, `refused(FULL)` (no room in the store), `refused(311)` (over 64 KiB) |
 | `consume` (names queue) | prefetch (0: 256), no_ack | `ok(consumer)` |
 | `cancel` | consumer | `ok(consumer or NONE)` |
 | `get` (names queue) | | `ok(tag, length, redelivered, remaining)`, the body following as a `delivery` for consumer `GET`; or `empty` |

@@ -9,7 +9,9 @@ design and its steps are in the AMQP design document
 out is in [TODO.md](../../TODO.md#amqp).
 
 `amqpd` is a disk program: `run amqpd &` starts an AMQP 0-9-1 broker on
-TCP port 5672, in memory only. Its manifest says what it may have:
+TCP port 5672. Its durable state is one snapshot file in its data
+directory (`data/amqpd/state`); everything else is in memory. Its
+manifest says what it may have:
 
 ```rust
 rt::manifest!(workers, timer, data, listen(5672), provide("amqp"));
@@ -37,16 +39,20 @@ One domain, 34 actors, all started by the main actor as one
 ```
 
 * The **main actor** (state 0) reads `data/amqpd/users`, starts the team,
-  listens with credit for 16 `#accepted`, and hands each new connection
-  to a free connection actor: `#take(badge, ip, port, timebase)` with the
-  connection capability first, then `#route` to that actor, so the take
-  is in its mailbox before any event. `#take` is answered when the
-  connection ends. It ticks the connection actors every 250 ms (for
-  heartbeats) and answers root's `#session` asks.
+  and sends the broker `#init` with its data directory. Once the broker
+  answers `ok` (the snapshot is loaded), it wires the connection and
+  session actors, listens with credit for 16 `#accepted`, and hands each
+  new connection to a free connection actor: `#take(badge, ip, port,
+  timebase)` with the connection capability first, then `#route` to
+  that actor, so the take is in its mailbox before any event. `#take` is
+  answered when the connection ends. It ticks the connection actors
+  every 250 ms (for heartbeats) and answers root's `#session` asks.
 * The **broker actor** (member 0) owns every exchange, queue, binding,
-  consumer and unacknowledged message: one `amqp::broker::Broker`. The
-  others ask it through capabilities badged with their owner number
-  (`OWNER | i`); it answers and sends them deliveries.
+  consumer and unacknowledged message: one `amqp::broker::Broker`. It
+  also loads `data/amqpd/state` on `#init` and writes it back after
+  durable changes, using one async task. The others ask it through
+  capabilities badged with their owner number (`OWNER | i`); it answers
+  and sends them deliveries.
 * **Connection actors** (members 1 to 16) each speak AMQP with one
   client: they parse frames, ask the broker one thing at a time, and
   write methods and messages back. They are plain state machines, not
@@ -74,14 +80,57 @@ largest message fits again, so a full store holds publishers back
 instead of dropping. The largest body is 64 KiB.
 
 If the broker actor dies, the main actor stops the connection and session
-actors; when the broker comes back, its `#init` calls `Broker::clear`
-(which frees every message still in a queue or unacknowledged) and the
-`#wire` messages reset the restarted connection and session actors, so
-the store's chunks come back without restarting `amqpd`.
+actors; when the broker comes back, its `#init` clears the old broker
+(freeing every message still in a queue or unacknowledged) and loads the
+durable snapshot again, and the `#wire` messages reset the restarted
+connection and session actors, so the store's chunks come back without
+restarting `amqpd`.
+
+## Durability
+
+Durable exchanges, durable queues, bindings between them, and messages
+with `delivery_mode` 2 in durable queues are written to
+`data/amqpd/state`. Durable queues cannot be exclusive or auto-delete
+(406). Non-durable objects, non-persistent messages (even in durable
+queues) and non-persistent messages in non-durable queues are not saved.
+On recovery, messages that were delivered but unacknowledged come back as
+queue entries marked redelivered.
+
+`amqp/src/snapshot.rs` writes one little-endian snapshot: magic and
+version `STAMQP\0\1`, the broker serial, durable exchanges, queues and
+bindings, each unique persistent message once (exchange, key, properties
+and body), then one entry list per durable queue, including
+unacknowledged deliveries. Message ids are the old store chunk index
+plus one; loading allocates new handles and remaps the entries, and
+frees what it made if the file is damaged. The buffer is a 5 MiB static
+in the broker actor, written as a new version of `state` with
+`Fs::create`/`write`/`commit`, so an interrupted write leaves the old
+snapshot in place.
+
+Each durable change bumps a generation. A request whose answer depends
+on that change (a declaration, bind, publish confirm for a persistent
+message taken by a durable queue, `bye`, and so on) keeps its reply in a
+small table until a snapshot covering its generation commits; if the
+writer cannot write it, those replies get `refused(541)` (internal
+error) and later changes try again. One-way requests such as `ack` and
+`nack` only dirty the state and start a snapshot without an answer. A
+snapshot in progress never blocks the broker: it keeps mutating the live
+state in memory, and when the write finishes another snapshot is taken
+if the generation moved on. On startup, `#init` loads the file before
+the broker answers `ok` and before the main actor listens; a missing
+file starts empty and a damaged file logs its error and starts empty.
+
+The durable flags travel in existing protocol words, without changing
+their layout: `EXCHANGE_DURABLE` is bit 1 of `exchange.declare`'s
+passive word, `QUEUE_DURABLE` is bit 3 of `queue.declare`'s flags, and
+the program `publish` word's bit 1 is persistent. Declaring an existing
+object with different durable flags is accepted and leaves its stored
+flags alone.
 
 Large statics must be all zero bytes, or they land in `.data` and in the
-program file: `Broker::new` and the connection and session tables are
-`MaybeUninit::zeroed` and set up in place.
+program file: `Broker::new`, the snapshot and scratch buffers and the
+connection and session tables are all zero or `MaybeUninit::zeroed` and
+set up in place.
 
 ## Flow control
 
@@ -104,8 +153,10 @@ Connection: PLAIN login against `data/amqpd/users` (`NAME PASSWORD` per
 line; `guest guest` when there is no file), tune (frame max 4,096,
 heartbeat 60 s offered), up to 16 channels. Exchanges: `direct`,
 `fanout`, `topic` (with `*` and `#`), the default exchange and the
-`amq.*` ones. Queues: exclusive, auto-delete, server-named, passive
-declare, purge, delete with `if-unused`/`if-empty`. Basic: `qos`
+`amq.*` ones; durable exchanges, queues and bindings (durable queues
+cannot be exclusive or auto-delete). Queues: exclusive, auto-delete,
+server-named, passive declare, purge, delete with
+`if-unused`/`if-empty`. Basic: `qos`
 (count only), `consume`, `cancel`, `publish` with `mandatory`
 (`basic.return` 312), `get`, `ack`, `nack`, `reject`, `recover`.
 `confirm.select` numbers every publish. Arguments tables are read and
@@ -178,12 +229,18 @@ fast publisher stalled for ~100 ms at a time.
   as a `#delivery` for consumer `GET`, and `#part` carries the tag.
 * Prefetch is per consumer; messages go back to a queue in tag order;
   arguments tables are ignored.
+* Durability is a full snapshot in one file, not a log; the root actor's
+  program load buffer is 160 KiB so the release `amqpd` ELF fits.
 
 ## Tests
 
 * `cargo test-host` runs the crate's tests (codec, topic matching,
-  store, broker); `RUSTFLAGS="--cfg loom" cargo test --target
-  host-tuple -p stage-amqp --release` checks the free list.
+  store, broker, snapshot round trip); `RUSTFLAGS="--cfg loom" cargo test
+  --target host-tuple -p stage-amqp --release` checks the free list.
 * `cargo xtask test --args "demo=net amqp"` runs `amqpd` and drives it
   with a host client (`xtask/src/amqp.rs`) and `amqpcat`; the checks and
   numbers are in [reference/demos.md](../reference/demos.md).
+* `cargo xtask test --args "demo=shell amqpdurable"` boots twice on one
+  disk and checks durable exchanges, queues, bindings and persistent
+  messages, the omission of non-durable state and redelivery of
+  unacknowledged messages.
