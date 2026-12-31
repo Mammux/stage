@@ -42,7 +42,7 @@ directions from its "Beyond milestone 8" section:
 | 13 | Writable storage: copy-on-write file system with directories, write rights and directory capabilities | done |
 | SSH | Remote shells over telnet and SSH, with login profiles | done |
 | Link | Messages between instances: a bridge per TCP link, proxies for the peer's capabilities; named instances, links authenticated with host keys and encrypted, other instances' disks from the shell, programs run across links, and their windows (the clock, the terminal) drawn from draw lists | done, up to 8 links per instance, no reconnection |
-| AMQP | A small AMQP 0-9-1 broker, `amqpd`, for clients on the host and for Stage programs (manifest `service("amqp")`) | done, in memory only |
+| AMQP | A small AMQP 0-9-1 broker, `amqpd`, for clients on the host and for Stage programs (manifest `service("amqp")`), with durable exchanges, queues, bindings and persistent messages | done |
 | Typed | Typed protocols: `messages!` tables (`stage-protocols`, depends on `abi` only) and async clients in `rt` | done for fs, blk, domain, console, program and `rt`'s own name server, caretakers, supervisor, proxies and `#grant` |
 | 14 | Real hardware | not started |
 
