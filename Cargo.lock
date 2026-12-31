@@ -590,6 +590,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-ring"
+version = "0.1.0"
+
+[[package]]
 name = "stage-sockring"
 version = "0.1.0"
 dependencies = [

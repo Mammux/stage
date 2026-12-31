@@ -705,6 +705,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-ring"
+version = "0.1.0"
+
+[[package]]
 name = "stage-rng"
 version = "0.1.0"
 dependencies = [
@@ -715,6 +719,7 @@ dependencies = [
 name = "stage-root"
 version = "0.1.0"
 dependencies = [
+ "stage-ring",
  "stage-rt",
  "stage-sockring",
 ]

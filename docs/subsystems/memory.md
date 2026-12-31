@@ -74,7 +74,7 @@ Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,
 Buffers carry bulk data between domains without copying.
 
 * The memory actor's `#alloc_buf(pages)` (with a MAP domain capability)
-  takes up to 1,024 frames from the domain's page budget and answers
+  takes up to 2,048 frames from the domain's page budget and answers
   `#buf(address, pages)` with a buffer capability (`WRITE`).
 * Every buffer has one address in the buffer region
   (`abi::layout::BUF_BASE`), the same in every domain, so pointers into
@@ -90,6 +90,15 @@ Buffers carry bulk data between domains without copying.
   same frames (with at most its rights, `0` for read-only), for a ring
   between two domains. `#free` drops a capability; when the last one goes
   the frames return to the frame allocator and the page budget.
-
-The socket and frame rings of the network stack (`sockring`) are built on
-shared buffers; see [network.md](network.md).
+* Each domain tracks buffer pages it paid for (`buf_owned`) and buffer
+  pages currently mapped into it (`buf_mapped`); memory `#bufstats` with
+  a MAP domain capability answers `(owned, mapped)`.
+* The `ring` crate is a small general SPSC ring over a shared buffer: one
+  header page and eight data pages, 32 slots of up to 1 KiB, with atomic
+  head/tail/close words. The producer copies each message once into a
+  slot; the consumer peeks, reads the slot in place and advances the head.
+  `ring::PAGES` is 9, so a domain allocates and shares a 9-page buffer for
+  one ring. `demo=user` runs a ring between the root and victim domains
+  and checks `#bufstats`; the network stack's socket and frame rings
+  (`sockring`) are separate and larger, tuned for TCP shards
+  ([network.md](network.md)).

@@ -35,8 +35,9 @@ when a change leaves something out or an idea for later comes up.
 
 * The root actor's flat image is one RWX region. Its ELF loader fills
   segments with `#load` payloads rather than shared buffers.
-* Disk data reaches its reader as payloads copied out of the driver's
-  DMA buffers, not through shared buffers.
+* Disk data still reaches its reader as payloads copied out of the
+  driver's DMA buffers; the general shared ring (`ring`) is used by
+  `demo=user` and `sockring` by the network stack, not yet by `blk`/`fs`.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
 * Caretakers wrap capabilities returned in answers (16 per caretaker),

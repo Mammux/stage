@@ -1269,6 +1269,8 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
         for id in [peer, map_probe] {
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &root_dom);
         }
+        // Slot 11: one more MAP-only domain cap, consumed by #bufstats.
+        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP), &root_dom);
     }
     kprintln!("user: root domain {} and victim domain {} loaded ({} byte image)", root_dom.id, victim_dom.id, USER_IMAGE.len());
 

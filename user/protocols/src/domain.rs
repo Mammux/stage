@@ -81,6 +81,8 @@ crate::messages! {
         Share("share") { word rights @ 0, cap buf @ 0 },
         /// Drop a buffer capability.
         Free("free") { cap buf @ 0 },
+        /// Buffer pages owned (charged to) and mapped into `domain`.
+        BufStats("bufstats") { cap domain @ 0 },
         /// Answers once everything sent before is done.
         Sync("sync") {},
         Stats("stats") {},
@@ -97,6 +99,8 @@ crate::messages! {
         /// `AllocBuf`: the buffer at `va`. `Share`: the buffer back and the
         /// copy (`copy`).
         Buf("buf") { word va @ 0, word pages @ 1, cap buf @ 0, cap copy @ 1 },
+        /// Buffer pages owned and currently mapped in a domain.
+        BufStats("bufstats") { word owned @ 0, word mapped @ 1 },
         /// Kernel heap bytes in use, frames in use, frames, live buffers,
         /// bytes of pooled envelope nodes.
         Stats("stats") { word heap @ 0, word frames_used @ 1, word frames @ 2, word buffers @ 3, word pooled @ 4 },
@@ -127,6 +131,8 @@ mod tests {
         assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("granted"), 0x8000_0021, CapSlot(4)));
         let w = SpawnRequest::Quota { kind: abi::bank::CAPS, amount: 24, domain: CapSlot(4) }.encode();
         assert_eq!((w.message.tag, w.message.data, w.message.caps[0]), (tag!("quota"), [abi::bank::CAPS, 24, 0, 0, 0], CapSlot(4)));
+        let w = MemoryRequest::BufStats { domain: CapSlot(5) }.encode();
+        assert_eq!((w.message.tag, w.message.caps[0]), (tag!("bufstats"), CapSlot(5)));
         let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();
         assert_eq!((w.message.tag, w.message.caps[0], w.payload), (tag!("name"), CapSlot(4), &b"clock"[..]));
     }
@@ -140,6 +146,8 @@ mod tests {
         assert_eq!(SpawnReply::decode(page.delivery(), &[]), Ok(SpawnReply::Down { reason: abi::down::OVERRUN }));
         let page = delivery(tag!("error"), kind::REPLY, [abi::Error::Full.code() as u64, 0, 0, 0, 0], &[]);
         assert_eq!(SpawnReply::decode(page.delivery(), &[]), Ok(SpawnReply::Error { code: Code::Full }));
+        let page = delivery(tag!("bufstats"), kind::REPLY, [9, 18, 0, 0, 0], &[]);
+        assert_eq!(MemoryReply::decode(page.delivery(), &[]), Ok(MemoryReply::BufStats { owned: 9, mapped: 18 }));
         let page = delivery(tag!("kill"), kind::REQUEST, [0; 5], &[]);
         assert_eq!(SpawnRequest::decode(page.delivery(), &[]), Ok(Some(SpawnRequest::Kill { domain: NO_CAP })));
     }

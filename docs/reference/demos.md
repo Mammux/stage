@@ -16,7 +16,7 @@ runs every demo that needs no typing or network in one boot.
 | `notify` | 160,000 notification raises from 8 actors |
 | `timer` | `#after` timeouts and an `#alarm`, in order |
 | `paging` | two address spaces at one address, unmap, ASID rollover |
-| `user` | the root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, buffers |
+| `user` | the root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, buffers and a shared ring between two domains |
 | `bench` | ask round trips between user actors |
 | `banker` | slices, budgets, `#exhausted`, `Full` and `#writable`, the kernel-memory quota |
 | `proxy` | monitor, intention and scheduler proxies |

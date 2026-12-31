@@ -42,6 +42,10 @@ pub struct Domain {
     pub cpu_used: AtomicU64,
     /// Pages the memory actor may still map (`i64::MAX`: unlimited).
     pub pages_left: AtomicI64,
+    /// Buffer pages charged to this domain as payer, and buffer pages
+    /// currently mapped into it by any buffer capability.
+    pub buf_owned: AtomicU64,
+    pub buf_mapped: AtomicU64,
     /// Kernel memory the domain may still hold in flight, in bytes
     /// (`i64::MAX`: unlimited): envelopes, payloads, reservations, cap tables.
     pub kmem_left: AtomicI64,
@@ -105,6 +109,8 @@ impl Domain {
             cpu_left: AtomicI64::new(i64::MAX),
             cpu_used: AtomicU64::new(0),
             pages_left: AtomicI64::new(i64::MAX),
+            buf_owned: AtomicU64::new(0),
+            buf_mapped: AtomicU64::new(0),
             kmem_left: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
             kmem_quota: AtomicI64::new(abi::bank::DEFAULT_KMEM as i64),
             name: Mutex::new([0; abi::snapshot::NAME]),

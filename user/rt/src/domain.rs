@@ -194,6 +194,19 @@ impl Memory {
         }
     }
 
+    /// Drop a buffer capability (`#free`).
+    pub async fn free(self, buf: CapSlot) -> Result<(), Error> {
+        self.call(MemoryRequest::Free { buf }).await.map(drop)
+    }
+
+    /// Buffer pages owned by and mapped into `domain`.
+    pub async fn bufstats(self, domain: CapSlot) -> Result<(u64, u64), Error> {
+        match self.call(MemoryRequest::BufStats { domain }).await? {
+            MemoryReply::BufStats { owned, mapped } => Ok((owned, mapped)),
+            _ => Err(Error::BadCap),
+        }
+    }
+
     pub async fn stats(self) -> Result<Stats, Error> {
         match self.call(MemoryRequest::Stats).await? {
             MemoryReply::Stats { heap, frames_used, frames, buffers, pooled } => Ok(Stats { heap, frames_used, frames, buffers, pooled }),

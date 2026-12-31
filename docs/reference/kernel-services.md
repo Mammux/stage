@@ -41,6 +41,7 @@ Requests name a domain in caps[0] and need MAP on it.
 | `#map_mmio(va)` | caps[1] an MMIO capability | maps the register range and hands the capability back with `#ok` |
 | `#phys(va)` | caps[1] the DMA capability | `#phys(address)`: the physical address behind `va` |
 | `#alloc_buf(pages)` | | `#buf(address, pages)` + a buffer capability, up to 2,048 pages (8 MiB) |
+| `#bufstats` | caps[0] a domain | `#bufstats(owned_pages, mapped_pages)` for that domain |
 | `#stack(kib)` | | grows each hart's handler stack, up to 48 KiB |
 | `#sync` | | replies once everything sent before has been done |
 | `#stats` | | `#stats(heap bytes, frames in use, frames, live buffers, pooled envelope bytes)` |

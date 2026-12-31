@@ -252,6 +252,16 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let domains = crate::domain::LIVE.load(core::sync::atomic::Ordering::Relaxed);
                 Ok((Message::with(tag!("counts"), [crate::actor::live() as u64, domains]), None))
             }
+            (t, Some(dom)) if t == tag!("bufstats") => Ok((
+                Message::with(
+                    tag!("bufstats"),
+                    [
+                        dom.buf_owned.load(core::sync::atomic::Ordering::Relaxed),
+                        dom.buf_mapped.load(core::sync::atomic::Ordering::Relaxed),
+                    ],
+                ),
+                None,
+            )),
             (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
                 Some(b) => {
                     let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);
