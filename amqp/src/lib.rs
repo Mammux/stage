@@ -11,6 +11,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod broker;
+pub mod snapshot;
 pub mod store;
 mod sync;
 pub mod topic;

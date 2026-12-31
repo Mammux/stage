@@ -49,7 +49,7 @@ use abi::{CapSlot, Delivery, NO_CAP, PAYLOAD_MAX};
 
 use crate::exec::{ask_buf, CallError, Reply};
 use crate::program::SERVICE_EVENTS;
-pub use protocols::amqp::{Event, GET, QUEUE_AUTO_DELETE, QUEUE_EXCLUSIVE, QUEUE_PASSIVE};
+pub use protocols::amqp::{Event, EXCHANGE_DURABLE, EXCHANGE_PASSIVE, GET, QUEUE_AUTO_DELETE, QUEUE_DURABLE, QUEUE_EXCLUSIVE, QUEUE_PASSIVE};
 use protocols::amqp::{pack, Answer, Session, EVENT_CREDIT, FULL};
 
 /// The largest message body.
@@ -127,8 +127,15 @@ impl Amqp {
 
     /// Declare exchange `name` of `kind` (`direct`, `fanout`, `topic`).
     pub async fn declare_exchange(&self, name: &[u8], kind: &[u8], passive: bool) -> Result<(), AmqpError> {
+        self.declare_exchange_durable(name, kind, passive, false).await
+    }
+
+    /// [`declare_exchange`](Self::declare_exchange), durable or not:
+    /// a durable exchange survives a broker restart.
+    pub async fn declare_exchange_durable(&self, name: &[u8], kind: &[u8], passive: bool, durable: bool) -> Result<(), AmqpError> {
         let mut b = [0u8; 3 * 256];
-        self.ask(Session::DeclareExchange { passive: passive as u64, names: names(&mut b, &[name, kind])? }).await.map(drop)
+        let flags = if passive { EXCHANGE_PASSIVE } else { 0 } | if durable { EXCHANGE_DURABLE } else { 0 };
+        self.ask(Session::DeclareExchange { passive: flags, names: names(&mut b, &[name, kind])? }).await.map(drop)
     }
 
     pub async fn delete_exchange(&self, name: &[u8], if_unused: bool) -> Result<(), AmqpError> {
@@ -162,9 +169,21 @@ impl Amqp {
     /// the default exchange, where `key` names the queue) with routing
     /// key `key`. Answers once the broker has it.
     pub async fn publish(&self, exchange: &[u8], key: &[u8], body: &[u8], mandatory: bool) -> Result<Published, AmqpError> {
+        self.publish_mode(exchange, key, body, mandatory, false).await
+    }
+
+    /// [`publish`](Self::publish), with `persistent` (delivery mode 2):
+    /// a persistent message in a durable queue survives a broker restart
+    /// (and its answer waits until it is committed).
+    pub async fn publish_persistent(&self, exchange: &[u8], key: &[u8], body: &[u8], mandatory: bool) -> Result<Published, AmqpError> {
+        self.publish_mode(exchange, key, body, mandatory, true).await
+    }
+
+    async fn publish_mode(&self, exchange: &[u8], key: &[u8], body: &[u8], mandatory: bool, persistent: bool) -> Result<Published, AmqpError> {
         let asked = {
             let mut b = [0u8; 3 * 256];
-            let w = Session::Publish { length: body.len() as u64, mandatory: mandatory as u64, names: names(&mut b, &[exchange, key])? }.encode();
+            let flags = mandatory as u64 | (persistent as u64) << 1;
+            let w = Session::Publish { length: body.len() as u64, mandatory: flags, names: names(&mut b, &[exchange, key])? }.encode();
             let asked = ask_buf(self.session, &w.message, w.payload).map_err(|_| AmqpError::Gone)?;
             // The body follows, in order, behind the ask.
             for piece in body.chunks(PAYLOAD_MAX) {

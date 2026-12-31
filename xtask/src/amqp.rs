@@ -189,13 +189,25 @@ impl Client {
     }
 
     pub fn exchange(&mut self, ch: u16, name: &str, kind: &str) -> Result<()> {
-        self.send(ch, &Method::ExchangeDeclare { exchange: name.as_bytes(), kind: kind.as_bytes(), passive: false, durable: false, auto_delete: false, internal: false, no_wait: false, arguments: Table::EMPTY })?;
+        self.exchange_with(ch, name, kind, false)
+    }
+
+    pub fn exchange_with(&mut self, ch: u16, name: &str, kind: &str, durable: bool) -> Result<()> {
+        self.send(ch, &Method::ExchangeDeclare { exchange: name.as_bytes(), kind: kind.as_bytes(), passive: false, durable, auto_delete: false, internal: false, no_wait: false, arguments: Table::EMPTY })?;
         self.expect(ch, |m| matches!(m, Method::ExchangeDeclareOk)).map(drop)
     }
 
     /// Declare a queue (`""`: the broker names it): its name.
     pub fn queue(&mut self, ch: u16, name: &str, exclusive: bool) -> Result<String> {
-        self.send(ch, &Method::QueueDeclare { queue: name.as_bytes(), passive: false, durable: false, exclusive, auto_delete: false, no_wait: false, arguments: Table::EMPTY })?;
+        self.queue_flags(ch, name, false, exclusive, false)
+    }
+
+    pub fn queue_durable(&mut self, ch: u16, name: &str) -> Result<String> {
+        self.queue_flags(ch, name, true, false, false)
+    }
+
+    fn queue_flags(&mut self, ch: u16, name: &str, durable: bool, exclusive: bool, auto_delete: bool) -> Result<String> {
+        self.send(ch, &Method::QueueDeclare { queue: name.as_bytes(), passive: false, durable, exclusive, auto_delete, no_wait: false, arguments: Table::EMPTY })?;
         let p = self.expect(ch, |m| matches!(m, Method::QueueDeclareOk { .. }))?;
         let Ok(Method::QueueDeclareOk { queue, .. }) = Method::decode(&p) else { unreachable!() };
         Ok(String::from_utf8_lossy(queue).into_owned())
@@ -247,12 +259,21 @@ impl Client {
     }
 
     pub fn publish_with(&mut self, ch: u16, exchange: &str, key: &str, body: &[u8], mandatory: bool) -> Result<()> {
+        self.publish_mode(ch, exchange, key, body, mandatory, None)
+    }
+
+    /// A persistent message (`delivery-mode` 2).
+    pub fn publish_persistent(&mut self, ch: u16, exchange: &str, key: &str, body: &[u8], mandatory: bool) -> Result<()> {
+        self.publish_mode(ch, exchange, key, body, mandatory, Some(2))
+    }
+
+    pub fn publish_mode(&mut self, ch: u16, exchange: &str, key: &str, body: &[u8], mandatory: bool, delivery_mode: Option<u8>) -> Result<()> {
         let mut b = vec![0u8; body.len() + 1024 + body.len() / 512 * 8];
         let mut w = Writer::new(&mut b);
         w.method(ch, &Method::BasicPublish { exchange: exchange.as_bytes(), key: key.as_bytes(), mandatory, immediate: false });
         let mut props = [0u8; 64];
         let mut p = Writer::new(&mut props);
-        simple_properties(&mut p, Some(b"text/plain"), None);
+        simple_properties(&mut p, Some(b"text/plain"), delivery_mode);
         let pn = p.finish().unwrap();
         w.header(ch, body.len() as u64, &props[..pn]);
         for part in body.chunks(self.frame_max - 8) {
@@ -319,10 +340,7 @@ impl Client {
 
     /// Declare a queue with flags: its name.
     pub fn queue_with(&mut self, ch: u16, name: &str, exclusive: bool, auto_delete: bool) -> Result<String> {
-        self.send(ch, &Method::QueueDeclare { queue: name.as_bytes(), passive: false, durable: false, exclusive, auto_delete, no_wait: false, arguments: Table::EMPTY })?;
-        let p = self.expect(ch, |m| matches!(m, Method::QueueDeclareOk { .. }))?;
-        let Ok(Method::QueueDeclareOk { queue, .. }) = Method::decode(&p) else { unreachable!() };
-        Ok(String::from_utf8_lossy(queue).into_owned())
+        self.queue_flags(ch, name, false, exclusive, auto_delete)
     }
 
     /// The reply code the broker closes channel `ch` with next (answering
@@ -365,4 +383,95 @@ impl Client {
             }
         }
     }
+}
+
+fn expect_ack(c: &mut Client, ch: u16) -> Result<()> {
+    c.expect(ch, |m| matches!(m, Method::BasicAck { .. })).map(drop)
+}
+
+/// First boot of the durability test: durable exchange/queue/binding and
+/// persistent messages, one acknowledged, one left unacknowledged, one
+/// non-persistent and one in a non-durable queue.
+pub fn durable_setup(port: u16) -> Result<String> {
+    let mut c = Client::connect(port, Duration::from_secs(30))?;
+    c.open(1)?;
+    c.confirm(1)?;
+    c.exchange_with(1, "dex", "topic", true)?;
+    c.exchange(1, "vex", "direct")?;
+    c.queue_durable(1, "dq")?;
+    c.queue(1, "tq", false)?;
+    c.bind(1, "dq", "dex", "a.#")?;
+    c.bind(1, "dq", "vex", "k")?;
+    c.publish_persistent(1, "dex", "a.b", b"one", false)?;
+    expect_ack(&mut c, 1)?;
+    c.publish_persistent(1, "", "dq", b"two", false)?;
+    expect_ack(&mut c, 1)?;
+    c.publish_mode(1, "", "dq", b"volatile", false, None)?;
+    expect_ack(&mut c, 1)?;
+    c.publish_persistent(1, "", "tq", b"temp", false)?;
+    expect_ack(&mut c, 1)?;
+    // Acknowledge "one", then publish "three" with a confirm: the
+    // confirm waits for a snapshot that includes the ack.
+    let m = c.get(1, "dq", false)?.ok_or("the first persistent message is missing")?;
+    if m.body != b"one" {
+        return Err(format!("expected one, got {:?}", m.body));
+    }
+    c.ack(1, m.tag)?;
+    c.publish_persistent(1, "", "dq", b"three", false)?;
+    expect_ack(&mut c, 1)?;
+    // Take "two" without acknowledging it, then close.
+    let m = c.get(1, "dq", false)?.ok_or("the second persistent message is missing")?;
+    if m.body != b"two" {
+        return Err(format!("expected two, got {:?}", m.body));
+    }
+    c.close()?;
+    std::thread::sleep(Duration::from_millis(800));
+    Ok("host: amqp durable: setup ok\n".into())
+}
+
+/// Second boot: only the durable exchange, queue, binding and persistent
+/// messages survived; the unacknowledged message is back, redelivered.
+pub fn durable_verify(port: u16) -> Result<String> {
+    let mut c = Client::connect(port, Duration::from_secs(30))?;
+    c.open(1)?;
+    if c.passive(1, "dq")?.is_some() {
+        return Err("the durable queue did not survive".into());
+    }
+    let (count, _) = c.counts(1, "dq")?;
+    if count != 2 {
+        return Err(format!("durable queue held {count} messages, not 2"));
+    }
+    let mut out = String::from("host: amqp durable: durable queue held 2 messages\n");
+    let mut other = Client::connect(port, Duration::from_secs(10))?;
+    other.open(1)?;
+    if other.passive(1, "tq")? != Some(404) {
+        return Err("the non-durable queue survived".into());
+    }
+    out.push_str("host: amqp durable: non-durable queue gone\n");
+    let m = c.get(1, "dq", false)?.ok_or("missing the redelivered message")?;
+    if m.body != b"two" || !m.redelivered {
+        return Err(format!("expected two redelivered, got {:?} redelivered={}", m.body, m.redelivered));
+    }
+    c.ack(1, m.tag)?;
+    let m = c.get(1, "dq", false)?.ok_or("missing the acknowledged message")?;
+    if m.body != b"three" || m.redelivered {
+        return Err(format!("expected three, got {:?} redelivered={}", m.body, m.redelivered));
+    }
+    c.ack(1, m.tag)?;
+    if c.get(1, "dq", false)?.is_some() {
+        return Err("a message was not expected after three".into());
+    }
+    out.push_str("host: amqp durable: two redelivered and three kept\n");
+    out.push_str("host: amqp durable: acknowledged message gone\n");
+    c.confirm(1)?;
+    c.publish_persistent(1, "dex", "a.c", b"four", false)?;
+    expect_ack(&mut c, 1)?;
+    let m = c.get(1, "dq", false)?.ok_or("missing four through the durable binding")?;
+    if m.body != b"four" {
+        return Err(format!("expected four, got {:?}", m.body));
+    }
+    c.ack(1, m.tag)?;
+    out.push_str("host: amqp durable: binding survived with four\n");
+    c.close()?;
+    Ok(out)
 }

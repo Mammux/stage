@@ -229,7 +229,7 @@ There are two mechanisms, and neither needs a kernel change:
 
 * **Remote load** (`run beta:hello`). Root's `#run` (`run.rs`) splits
   `HOST:FILE`, looks up `fs@HOST` in its name server and reads the file
-  through that proxy into its 128 KiB load buffer (64 asks of 2 KiB at
+  through that proxy into its 160 KiB load buffer (80 asks of 2 KiB at
   most). Loading and `#start` are as for a local file: the program gets
   the caller's console or `tty` and a domain under the caller's.
 * **Remote run** (`beta:run hello`). Root offers each link's peer a

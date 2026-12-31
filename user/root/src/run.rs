@@ -40,12 +40,12 @@ use rt::program::{Args, Request as Program};
 use rt::abi::{tag, CapSlot, Delivery, Message, NO_CAP};
 use rt::println;
 
-/// Where programs are read to before they are loaded: 128 KiB in the root
+/// Where programs are read to before they are loaded: 160 KiB in the root
 /// domain, allocated at boot. Above the buffer region
 /// (`abi::layout::BUF_BASE`): a buffer capability passing through the root
 /// domain is mapped there and unmapped when it leaves.
 pub const BUF_VA: u64 = 0x38_0000_0000;
-pub const BUF_PAGES: u64 = 32;
+pub const BUF_PAGES: u64 = 40;
 const BUF_LEN: u64 = BUF_PAGES * 4096;
 
 /// A `#run` is in progress.
