@@ -135,6 +135,15 @@ impl Bridge {
         }
     }
 
+    /// Rekey the live link in band; completes once fresh keys are in use.
+    pub async fn rekey(self) -> Result<(), Error> {
+        let d = call(self.0, &Request::Rekey.encode().message).await?;
+        match Response::decode(&d, &[]) {
+            Ok(Response::Ok {}) => Ok(()),
+            _ => Err(Error::Dead),
+        }
+    }
+
     /// The link's counters, from this bridge or, through a registry
     /// proxy, from the peer's.
     pub async fn stats(target: CapSlot) -> Result<Stats, Error> {

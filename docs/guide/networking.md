@@ -89,6 +89,8 @@ STAGE_NET_PORT=7555 cargo xtask run --args "demo=shell name=gamma"  # terminal 3
 stage> link connect 5559        (or IP:PORT; prints "link: up with alpha: its files are alpha:NAME")
 stage> links                    (this instance, and each link: up, linking, retrying or lost, and why)
 stage> link close alpha         (close the link and stop retrying it)
+stage> link rekey alpha         (rekey the sealed link in band)
+stage> link revoke alpha        (remove alpha from peers and close its link)
 stage> ls alpha:
 stage> cat alpha:readme
 stage> cp alpha:readme mine
@@ -126,26 +128,31 @@ run at once.
 
 **Keys and policy.** The build makes a link key for alpha, beta, gamma
 and delta in `target/link/NAME.seed`; `cargo xtask run` with another
-`name=` has the build make one for it too. The disk's `peers` file lists
-every name in `target/link/` with its public key and policy:
+`name=` has the build make one for it too. The disk's `peers` file starts with the
+build's CA public key and lists every name in `target/link/` with its
+public key, CA certificate (`sig=`) and policy:
 
 ```
-alpha <64 hex digits> run cpu_ms=10000 pages=1024 kmem=262144
-delta <64 hex digits> no-run
+ca <64 hex digits>
+alpha <64 hex digits> sig=<128 hex digits> run cpu_ms=10000 pages=1024 kmem=262144
+delta <64 hex digits> sig=<128 hex digits> no-run
 ```
 
 `run`/`no-run` says whether that peer may run programs here; `cpu_ms`,
 `pages` (4 KiB) and `kmem` (bytes) are the budgets for its programs.
 Omitted tokens default to `run`, 10 s, 1,024 pages and 256 KiB, so old
-`NAME HEX` lines keep working. The file is read when the first link
-starts; a peer without `run` gets "the peer may not run programs here"
-from `HOST:run`, and a program over its budget is stopped with the
-configured limit in the error. xtask passes an instance its seed as
-`linkkey=HEX` at boot; the kernel keeps it out of its log and only the
-key keeper holds it after boot. An instance without a key (no `name=`,
-or not started through xtask) cannot link. Anyone with your build's
-`target/link/` can be any of its names: keep it private, as you would
-`target/ssh/`.
+`NAME HEX` lines keep working as exact-key pins. A peer whose certificate
+does not verify against the CA key is refused. The file is read when the
+first link starts; `link revoke NAME` removes a peer at runtime and
+closes its link (without rewriting the file); `link rekey NAME` derives
+fresh session keys in band. A peer without `run` gets "the peer may not
+run programs here" from `HOST:run`, and a program over its budget is
+stopped with the configured limit in the error. xtask passes an instance
+its seed as `linkkey=HEX` at boot; the kernel keeps it out of its log and
+only the key keeper holds it after boot. An instance without a key (no
+`name=`, or not started through xtask) cannot link. Anyone with your
+build's `target/link/` (including `ca/ca.seed`) can sign peer keys and
+be any of its names: keep it private, as you would `target/ssh/`.
 
 `cargo xtask test --args demo=link` runs four instances: gamma links to
 beta from its shell, an impostor with gamma's name and another key is

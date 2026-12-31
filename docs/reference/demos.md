@@ -43,7 +43,7 @@ runs every demo that needs no typing or network in one boot.
 | `drawlist` | an app draws one scene in a surface window and in a list window; the root actor compares them pixel by pixel |
 | `rwindow` | two instances: alpha's terminal runs `beta:run clock &`, `beta:run term &` and `beta:run monitor &`, and beta's clock, terminal and monitor show in windows on alpha's screen, drawn from draw lists over the link; their close boxes, and link loss (`cargo xtask test` only) |
 | `windows` | the compositor: two apps' windows, stacking, focus, labels, and a window that closes when its app's domain dies |
-| `link` | four named instances: links from the shell and at boot, an impostor refused, a tampered frame ending a link, shells reading each other's disks through `NAME:` names, programs run across links (`run alpha:hello`, `gamma:run hello`, budgets, link loss), root's checks through a link, and a frozen peer (`cargo xtask test` only) |
+| `link` | four named instances: links from the shell and at boot, an impostor refused, a tampered frame ending a link, in-band rekey and runtime revocation, shells reading each other's disks through `NAME:` names, programs run across links (`run alpha:hello`, `gamma:run hello`, budgets, link loss), root's checks through a link, and a frozen peer (`cargo xtask test` only) |
 | `echo` | the kernel console echoing typed input (waits for typing; `q` ends it) |
 
 Other boot arguments: `slice=N` (default handler slice in ms; the tests

@@ -18,7 +18,9 @@
 //!    check ends the link.
 //!
 //! Until the peer's `Auth` checks, a side accepts only `Hello`, `Auth`,
-//! `Ping`, `Pong` and `Bye`.
+//! `Ping`, `Pong` and `Bye`. Once up, either side may send `Rekey` with a
+//! fresh X25519 ephemeral; after a short pause both sides derive new
+//! directional keys and reset their sealed-frame sequence numbers.
 //! See `user/bridge` for what they mean and the design document
 //! "Stage networked messages: bridges and proxies".
 //!
@@ -57,6 +59,7 @@ const PING: u8 = 7;
 const PONG: u8 = 8;
 const BYE: u8 = 9;
 const AUTH: u8 = 10;
+const REKEY: u8 = 11;
 
 /// A capability inside a message on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +106,8 @@ pub enum Frame<'a> {
     Credit { n: u16 },
     Ping { nonce: u64 },
     Pong { nonce: u64 },
+    /// A fresh X25519 ephemeral for an in-band rekey.
+    Rekey { eph: [u8; 32] },
     /// The sender is closing the link.
     Bye { reason: u8 },
 }
@@ -206,6 +211,7 @@ impl<'a> Frame<'a> {
                 Frame::Drop { .. } => 8,
                 Frame::Credit { .. } => 2,
                 Frame::Ping { .. } | Frame::Pong { .. } => 8,
+                Frame::Rekey { .. } => 32,
                 Frame::Bye { .. } => 1,
             }
     }
@@ -282,6 +288,10 @@ impl<'a> Frame<'a> {
                 p.u8(PONG);
                 p.u64(nonce);
             }
+            Frame::Rekey { eph } => {
+                p.u8(REKEY);
+                p.bytes(&eph);
+            }
             Frame::Bye { reason } => {
                 p.u8(BYE);
                 p.u8(reason);
@@ -332,6 +342,7 @@ impl<'a> Frame<'a> {
             CREDIT => Frame::Credit { n: g.u16().ok_or(bad)? },
             PING => Frame::Ping { nonce: g.u64().ok_or(bad)? },
             PONG => Frame::Pong { nonce: g.u64().ok_or(bad)? },
+            REKEY => Frame::Rekey { eph: g.bytes(32).ok_or(bad)?.try_into().unwrap() },
             BYE => Frame::Bye { reason: g.u8().ok_or(bad)? },
             t => return Err(LinkError::UnknownType(t)),
         };
@@ -389,6 +400,7 @@ mod tests {
             Frame::Credit { n: 5 },
             Frame::Ping { nonce: 42 },
             Frame::Pong { nonce: 42 },
+            Frame::Rekey { eph: [0x69; 32] },
             Frame::Bye { reason: 0 },
         ]
     }
@@ -417,6 +429,8 @@ mod tests {
         assert_eq!((&buf[..5], &buf[5..n]), (&[65, 0, 0, 0, 10][..], &[9; 64][..]));
         let n = Frame::Drop { export: 0x0102_0304, count: 1 }.encode(&mut buf).unwrap();
         assert_eq!(&buf[..n], &[9, 0, 0, 0, 5, 4, 3, 2, 1, 1, 0, 0, 0]);
+        let n = Frame::Rekey { eph: [0x11; 32] }.encode(&mut buf).unwrap();
+        assert_eq!((n, &buf[..6], &buf[6..n]), (37, &[33, 0, 0, 0, 11, 0x11][..], &[0x11; 31][..]));
         let m = Msg { tag: 1, data: [2, 0, 0, 0, 0], caps: [CapDesc::Export(3), CapDesc::Yours(4)], payload: b"ab" };
         let n = Frame::Deliver { target: 5, question: 6, msg: m }.encode(&mut buf[..]).unwrap();
         assert_eq!(n, 4 + 1 + 8 + 8 + 40 + 10 + 2 + 2);
@@ -495,7 +509,7 @@ mod tests {
             junk[1] = 0;
             junk[2] = 0;
             junk[3] = 0;
-            junk[4] %= 11;
+            junk[4] %= 12;
             for end in 0..junk.len() {
                 let _ = Frame::decode(&junk[..end]);
             }

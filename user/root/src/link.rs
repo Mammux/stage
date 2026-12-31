@@ -51,9 +51,9 @@ use rt::bridge::Bridge;
 use rt::exec::{call, call_buf, CallError, Executor};
 use rt::fs::Fs;
 use rt::println;
-use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY};
+use rt::protocols::bridge::{addr, pack_name, Request, ACCEPT, CONNECT, CONTROL, TRUST_ENTRY, TRUST_HEADER};
 use rt::protocols::domain::SpawnRequest;
-use rt::protocols::peers::{parse_line, PeerPolicy};
+use rt::protocols::peers::{parse_ca, parse_line, PeerPolicy};
 
 use crate::boot::{admin, b, client, load_program_with, net_client, only, NET_KMEM, ROOT_DOMAIN, SPAWN, TIMER};
 use crate::sessions::sleep_ms;
@@ -154,6 +154,7 @@ struct Links {
     lecho_started: bool,
     /// The disk's `peers` file as `Trust` entries, read once, and the
     /// policy for each entry by the same index.
+    ca_key: [u8; 32],
     trust: [u8; MAX_TRUST * TRUST_ENTRY],
     policies: [PeerPolicy; MAX_TRUST],
     n_trust: usize,
@@ -161,12 +162,15 @@ struct Links {
     trust_done: bool,
 }
 
+static mut TRUST_WIRE: [u8; TRUST_HEADER + MAX_TRUST * TRUST_ENTRY] = [0; TRUST_HEADER + MAX_TRUST * TRUST_ENTRY];
+
 static mut LINKS: Links = Links {
     table: [NO_LINK; MAX_LINKS],
     listening: false,
     stack: NO_CAP,
     lecho: NO_CAP,
     lecho_started: false,
+    ca_key: [0; 32],
     trust: [0; MAX_TRUST * TRUST_ENTRY],
     policies: [PeerPolicy::new(); MAX_TRUST],
     n_trust: 0,
@@ -206,6 +210,10 @@ async fn read_peers() {
         }
     }
     for line in text[..len].split(|&c| c == b'\n') {
+        if let Some(ca) = parse_ca(line) {
+            l.ca_key = ca;
+            continue;
+        }
         if l.n_trust == MAX_TRUST {
             break;
         }
@@ -231,6 +239,74 @@ impl Links {
         (0..self.n_trust)
             .find(|&i| self.trust[i * TRUST_ENTRY..i * TRUST_ENTRY + 16] == padded)
             .map_or_else(PeerPolicy::new, |i| self.policies[i])
+    }
+}
+
+/// Send the current CA key and trust entries to a bridge.
+fn send_trust(ctl: CapSlot) -> Result<(), Error> {
+    let l = links();
+    let wire = unsafe { &mut *core::ptr::addr_of_mut!(TRUST_WIRE) };
+    wire[..TRUST_HEADER].copy_from_slice(&l.ca_key);
+    let n = l.n_trust * TRUST_ENTRY;
+    wire[TRUST_HEADER..TRUST_HEADER + n].copy_from_slice(&l.trust[..n]);
+    let w = Request::Trust { peers: &wire[..TRUST_HEADER + n] }.encode();
+    rt::send_buf(ctl, NO_CAP, &w.message, w.payload).map(|_| ())
+}
+
+/// Drop `name` from the trust table (returns whether it was there).
+fn remove_trust(name: &[u8]) -> bool {
+    let l = links();
+    if name.len() > 16 {
+        return false;
+    }
+    let mut padded = [0u8; 16];
+    padded[..name.len()].copy_from_slice(name);
+    let Some(i) = (0..l.n_trust).find(|&i| l.trust[i * TRUST_ENTRY..i * TRUST_ENTRY + 16] == padded) else { return false };
+    for j in i..l.n_trust - 1 {
+        l.trust.copy_within((j + 1) * TRUST_ENTRY..(j + 2) * TRUST_ENTRY, j * TRUST_ENTRY);
+        l.policies[j] = l.policies[j + 1];
+    }
+    l.n_trust -= 1;
+    true
+}
+
+/// Revoke a peer at runtime: remove it from the trust table, push the
+/// updated table to every bridge and close any current link to it.
+fn revoke_peer(name: &[u8], cont: CapSlot) {
+    if !remove_trust(name) {
+        return answer(cont, false, b"not in peers");
+    }
+    let l = links();
+    for i in 0..MAX_LINKS {
+        let ctl = l.table[i].ctl;
+        if ctl != NO_CAP {
+            let _ = send_trust(ctl);
+        }
+    }
+    for i in 0..MAX_LINKS {
+        let link = &mut l.table[i];
+        if link.state != State::Free && link.name_len == name.len() && &link.name[..link.name_len] == name {
+            link.auto = false;
+            link.set_why(b"revoked");
+            if link.state == State::Up {
+                let _ = rt::send(link.ctl, NO_CAP, &Request::Close.encode().message);
+            } else if link.state == State::Retrying {
+                link.retry_gen = link.retry_gen.wrapping_add(1);
+                link.retry_at = 0;
+                end(i);
+            }
+        }
+    }
+    answer(cont, true, b"revoked it");
+}
+
+/// Rekey an up link in band: the bridge answers the caller's continuation.
+fn rekey_link(name: &[u8], cont: CapSlot) {
+    let Some(l) = links().table.iter().find(|l| l.state == State::Up && l.name_len == name.len() && &l.name[..l.name_len] == name) else {
+        return answer(cont, false, b"no up link to that instance");
+    };
+    if rt::send(l.ctl, cont, &Request::Rekey.encode().message).is_err() {
+        answer(cont, false, b"could not reach the bridge");
     }
 }
 
@@ -290,7 +366,7 @@ pub fn deliver(d: &'static Delivery) -> bool {
         run_on(d);
         return true;
     }
-    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") || d.tag == tag!("linkclose") {
+    if d.tag == tag!("links") || d.tag == tag!("linkto") || d.tag == tag!("linktamper") || d.tag == tag!("linkclose") || d.tag == tag!("linkrekey") || d.tag == tag!("linkrevoke") {
         let refuse = |why: &[u8]| {
             let _ = rt::send_buf(d.reply, NO_CAP, &Message::new(tag!("failed")), why);
         };
@@ -305,6 +381,16 @@ pub fn deliver(d: &'static Delivery) -> bool {
                 t if t == tag!("linkclose") => {
                     // SAFETY: the payload belongs to this delivery.
                     close_link(unsafe { d.payload() }, k);
+                    true
+                }
+                t if t == tag!("linkrekey") => {
+                    // SAFETY: the payload belongs to this delivery.
+                    rekey_link(unsafe { d.payload() }, k);
+                    true
+                }
+                t if t == tag!("linkrevoke") => {
+                    // SAFETY: the payload belongs to this delivery.
+                    revoke_peer(unsafe { d.payload() }, k);
                     true
                 }
                 _ => {
@@ -988,9 +1074,7 @@ async fn start_bridge(i: usize, mode: u64, a: u64, conn: CapSlot) -> Result<CapS
     let keys = rt::mint(b().sshkeys, crate::boot::CLIENT | LINK_ONLY | 21, rights::SEND)?;
     let entropy = if b().entropy != NO_CAP { client(b().entropy, 21) } else { NO_CAP };
     send(Request::Keys { keys, entropy }.encode().message)?;
-    let l = links();
-    let w = Request::Trust { peers: &l.trust[..l.n_trust * TRUST_ENTRY] }.encode();
-    rt::send_buf(ctl, NO_CAP, &w.message, w.payload)?;
+    send_trust(ctl)?;
     let me = only(br, rights::SEND | rights::GRANT);
     send(Request::Names { names: names.client()?, me }.encode().message)?;
     let _ = rt::drop_cap(own);
@@ -1104,6 +1188,11 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     let us = (rt::time() - t0) * 1_000_000 / b().timebase.max(1) / 100;
     println!("link: {} of 100 asks to the peer's lecho answered in order with their payloads, {} us per round trip", ok, us);
 
+    // 2b. Rekey in band; the same link keeps working with new keys.
+    let rekeyed = Bridge(ctl).rekey().await.is_ok();
+    let echo_after_rekey = if rekeyed { call(lecho, &Message::with(tag!("echo"), [7])).await.is_ok() } else { false };
+    println!("link: rekeyed the sealed link in band: {}, echo afterwards: {}", rekeyed, echo_after_rekey);
+
     // 3. The peer's disk, through the typed client, unchanged.
     let mut listing = [0u8; 1024];
     let l = Fs(fs).list(&mut listing).await.map_err(|_| "ls failed")?;
@@ -1189,7 +1278,17 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
         sleep_ms(50).await;
     }
     println!("link: sends to the dead link's proxies fail with Dead: {}", dead);
-    if ok == 100 && hello && exports == 0 && refused && ran && ran_primes && broken && dead && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
+    // 8. Runtime revocation removes the peer from this instance's trust table.
+    let peer = links().table.iter().find(|l| l.ctl == ctl).map(|l| {
+        let mut n = [0u8; 16];
+        let len = l.name_len;
+        n[..len].copy_from_slice(&l.name[..len]);
+        (n, len)
+    });
+    let before = links().n_trust;
+    let revoked = peer.is_some_and(|(n, len)| remove_trust(&n[..len]) && links().n_trust + 1 == before);
+    println!("link: runtime revocation removed the peer from peers: {}", revoked);
+    if ok == 100 && hello && exports == 0 && refused && ran && ran_primes && broken && dead && rekeyed && echo_after_rekey && revoked && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
         println!("link: all checks passed");
     }
     Ok(())

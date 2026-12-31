@@ -699,6 +699,38 @@ async fn link_close(name: [u8; 128], len: usize) {
     }
 }
 
+/// `link rekey NAME`: rekey the up link to NAME in band.
+async fn link_rekey(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linkrekey")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            if d.tag == tag!("ok") {
+                say!("link: rekeyed the link to {}", core::str::from_utf8(&name[..len]).unwrap_or("?"));
+            } else if d.tag == tag!("failed") || d.tag == tag!("error") {
+                say!("link: {}", d.payload_str(&mut [0; 128], "could not rekey the link"));
+            } else {
+                say!("link: no answer");
+            }
+        }
+        Err(_) => say!("link: no answer"),
+    }
+}
+
+/// `link revoke NAME`: remove NAME from the trust table and close its link.
+async fn link_revoke(name: [u8; 128], len: usize) {
+    match ask_buf(cap(tag!("root")), &Message::new(tag!("linkrevoke")), &name[..len]) {
+        Ok(a) => {
+            let d = a.await;
+            if d.tag == tag!("ok") {
+                say!("link: revoked {}", core::str::from_utf8(&name[..len]).unwrap_or("?"));
+            } else {
+                say!("link: {}", d.payload_str(&mut [0; 128], "not revoked"));
+            }
+        }
+        Err(_) => say!("link: no answer"),
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -1067,6 +1099,20 @@ fn run(cmd: &str) {
             let n = name.len().min(16);
             buf[..n].copy_from_slice(&name[..n]);
             return start(link_close(buf, n), After::Prompt);
+        }
+        "link" if rest.trim().starts_with("rekey ") => {
+            let name = rest.trim()["rekey ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_rekey(buf, n), After::Prompt);
+        }
+        "link" if rest.trim().starts_with("revoke ") => {
+            let name = rest.trim()["revoke ".len()..].trim().as_bytes();
+            let mut buf = [0u8; 128];
+            let n = name.len().min(16);
+            buf[..n].copy_from_slice(&name[..n]);
+            return start(link_revoke(buf, n), After::Prompt);
         }
         "link" => {
             let arg = rest.trim().strip_prefix("connect").map(str::trim).unwrap_or("");

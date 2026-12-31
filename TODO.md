@@ -134,13 +134,13 @@ when a change leaves something out or an idea for later comes up.
 
 ### Trust and keys
 
-* Trust is a `peers` file made at build time: every instance of a build
-  trusts every name in its `target/link/`, and anyone holding that
-  directory can be any of those names.
-* No keys signed by a trusted signing key (CA) instead of listed one by
-  one in `peers`.
-* No revoking a key short of a new build, and no rekeying of a
-  long-lived link.
+* Trust is a `peers` file made at build time from a build-local CA
+  (`target/link/ca/ca.seed`): every instance trusts that CA and its
+  peers, and anyone holding the directory can sign peer keys. `link
+  revoke NAME` removes a peer at runtime but does not rewrite the file,
+  and certificates have no expiry, serial or external chain.
+* Links rekey in band (`link rekey`), but there is no automatic periodic
+  rekey or certificate renewal.
 
 ### Running programs across links
 

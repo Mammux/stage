@@ -1,7 +1,9 @@
 //! The disk's `peers` file: pinned link instances and what each may do.
 //!
-//! A line is `NAME HEX` (the Ed25519 public key), optionally followed by
-//! policy tokens separated by whitespace:
+//! A `ca HEX` line gives the Ed25519 public key of the CA that signs the
+//! peer certificates. A peer line is `NAME HEX` (the Ed25519 public key),
+//! optionally followed by `sig=HEX` (the CA's 64-byte certificate over the
+//! name and key) and policy tokens separated by whitespace:
 //!
 //! * `run` or `no-run` (also `norun`): whether the peer may run programs
 //!   here. Without a token it may (old files keep their meaning).
@@ -9,7 +11,8 @@
 //!   runs here, in milliseconds of CPU, 4 KiB pages and bytes of kernel
 //!   memory. Omitted values use the defaults in [`PeerPolicy::new`].
 //!
-//! Lines starting with `#` and blank lines are skipped.
+//! Lines starting with `#` and blank lines are skipped. Old peer lines
+//! without `sig=` stay parseable as exact-key pins.
 
 use crate::bridge::TRUST_ENTRY;
 
@@ -41,6 +44,8 @@ impl PeerPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Peer {
     pub trust: [u8; TRUST_ENTRY],
+    /// The CA's certificate for this name and key; zero for a legacy pin.
+    pub cert: [u8; 64],
     pub policy: PeerPolicy,
 }
 
@@ -51,6 +56,25 @@ fn hex(c: u8) -> Option<u8> {
         b'A'..=b'F' => Some(c - b'A' + 10),
         _ => None,
     }
+}
+
+fn hex_key(s: &[u8]) -> Option<[u8; 32]> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in s.chunks_exact(2).enumerate() {
+        out[i] = hex(pair[0])? << 4 | hex(pair[1])?;
+    }
+    Some(out)
+}
+
+/// Parse a `ca HEX` line: the CA public key.
+pub fn parse_ca(line: &[u8]) -> Option<[u8; 32]> {
+    let mut words = line.split(|&c| c.is_ascii_whitespace()).filter(|w| !w.is_empty());
+    (words.next()? == b"ca").then_some(())?;
+    let key = hex_key(words.next()?)?;
+    words.next().is_none().then_some(key)
 }
 
 fn number(t: &[u8]) -> Option<u64> {
@@ -74,12 +98,16 @@ pub fn parse_line(line: &[u8]) -> Option<Peer> {
     if name.starts_with(b"#") {
         return None;
     }
+    if name == b"ca" {
+        return None;
+    }
     let key = words.next()?;
     if name.len() > 16 || key.len() != 64 {
         return None;
     }
     let mut trust = [0u8; TRUST_ENTRY];
     trust[..name.len()].copy_from_slice(name);
+    let mut cert = [0u8; 64];
     for (i, pair) in key.chunks_exact(2).enumerate() {
         trust[16 + i] = hex(pair[0])? << 4 | hex(pair[1])?;
     }
@@ -91,6 +119,16 @@ pub fn parse_line(line: &[u8]) -> Option<Peer> {
             _ => {
                 let eq = w.iter().position(|&c| c == b'=')?;
                 let (k, v) = (&w[..eq], &w[eq + 1..]);
+                if k == b"sig" {
+                    if v.len() != 128 {
+                        return None;
+                    }
+                    for (i, pair) in v.chunks_exact(2).enumerate() {
+                        cert[i] = hex(pair[0])? << 4 | hex(pair[1])?;
+                    }
+                    trust[48..].copy_from_slice(&cert);
+                    continue;
+                }
                 let v = number(v)?;
                 match k {
                     b"cpu_ms" => policy.cpu_ms = v,
@@ -101,7 +139,7 @@ pub fn parse_line(line: &[u8]) -> Option<Peer> {
             }
         }
     }
-    Some(Peer { trust, policy })
+    Some(Peer { trust, cert, policy })
 }
 
 #[cfg(test)]
@@ -116,9 +154,24 @@ mod tests {
     fn old_lines_get_the_default_policy() {
         let p = parse_line(format!("beta {KEY}\n").as_bytes()).unwrap();
         assert_eq!(&p.trust[..16], b"beta\0\0\0\0\0\0\0\0\0\0\0\0");
-        assert_eq!(&p.trust[16..], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+        assert_eq!(&p.trust[16..48], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31]);
+        assert_eq!(p.cert, [0; 64]);
         assert_eq!(p.policy, PeerPolicy::new());
         assert!(p.policy.run);
+    }
+
+    #[test]
+    fn ca_and_certificates_are_parsed() {
+        let ca = parse_line(format!("ca {KEY}\n").as_bytes());
+        assert!(ca.is_none());
+        assert_eq!(parse_ca(format!("ca {KEY}\n").as_bytes()), Some([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]));
+        assert!(parse_ca(b"ca 00").is_none());
+        let sig = "ab".repeat(64);
+        let p = parse_line(format!("gamma {KEY} sig={sig} no-run").as_bytes()).unwrap();
+        assert_eq!(&p.trust[48..], &[0xab; 64]);
+        assert_eq!(&p.cert, &[0xab; 64]);
+        assert!(!p.policy.run);
+        assert!(parse_line(format!("gamma {KEY} sig=00").as_bytes()).is_none());
     }
 
     #[test]
