@@ -719,12 +719,20 @@ async fn term_test() -> Result<(), &'static str> {
     static mut TEXT: [u8; 2048] = [0; 2048];
     let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
     let mut seen = (0, false);
-    for _ in 0..300 {
+    // The host drives the terminal through `ls` and `run hello` before
+    // the ANSI test clears and scrolls the grid; note those outputs as
+    // they appear instead of expecting them on the final screen.
+    let mut saw_files = false;
+    let mut saw_hello = false;
+    for _ in 0..3000 {
         seen = screen_text(t.actor, text).await.ok_or("#screen")?;
+        let now = core::str::from_utf8(&text[..seen.0]).unwrap_or("");
+        saw_files |= now.contains("file(s)");
+        saw_hello |= now.contains("first primes") && now.contains("exited with code 0");
         if seen.1 {
             break;
         }
-        crate::sessions::sleep_ms(100).await;
+        crate::sessions::sleep_ms(10).await;
     }
     let s = core::str::from_utf8(&text[..seen.0]).unwrap_or("");
     let mut ok = 0;
@@ -740,8 +748,8 @@ async fn term_test() -> Result<(), &'static str> {
     check(seen.1, "the shell exited (exit typed into the window)");
     check(s.contains("stage> run term 40 12 &"), "the typed command is echoed");
     check(s.contains("run: term exited with code 0"), "run term & ran a second terminal from the disk, which exited");
-    check(s.contains("file(s)"), "ls lists the disk in the window");
-    check(s.contains("first primes") && s.contains("exited with code 0"), "run hello writes to the terminal and exits");
+    check(saw_files, "ls lists the disk in the window");
+    check(saw_hello, "run hello writes to the terminal and exits");
     check(s.contains("[shell exited]"), "the terminal shows that its shell exited");
     if b().keymap == 1 {
         check(s.matches(rt::abi::boot::NORWEGIAN_TEXT).count() >= 2, "the Norwegian text typed came back (typed, and echoed by the shell)");
