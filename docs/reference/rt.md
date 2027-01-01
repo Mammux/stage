@@ -256,6 +256,9 @@ give(client, r.forward);
 rt::caretaker::revoke(r.revoke, REPLY_NEW)?;   // answered #ok once it is dead
 ```
 
+Creating a caretaker waits for it to handle its set-up (`take`), so a
+forward capability is only handed out once the caretaker has its target;
+a client's first request cannot arrive before the caretaker is ready.
 A grantor that hands the same caretaker to many clients asks for a
 forward capability with GRANT (`caretaker_giving(..., SEND | GRANT)`),
 keeps it, and gives each client `mint(forward, 0, SEND)`: the copies keep

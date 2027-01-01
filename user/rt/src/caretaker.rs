@@ -154,6 +154,14 @@ impl Caretaker {
                     }
                 }
                 self.set_up = true;
+                // The creator's continuation (if it sent one): a forward
+                // capability handed out before this is handled would reach
+                // a caretaker whose target is still unset, since the take
+                // and the client's first request may come from different
+                // harts.
+                if d.reply != NO_CAP {
+                    let _ = crate::respond(d.reply, Response::Ok);
+                }
             }
             (REVOKE, Request::Retarget { target }) => {
                 // Direction 11: a supervisor points the caretaker at the
@@ -385,28 +393,37 @@ pub struct Revocable {
 /// Put the caretaker `actor` (the unbadged capability the spawn actor's
 /// `#actor` answer brought, kept in a slot) in front of `target`. The
 /// caretaker owns `target` from now on; `spawn` must stay valid while it
-/// lives. `actor` is used up.
-pub fn take(actor: CapSlot, target: CapSlot, spawn: CapSlot) -> Result<Revocable, Error> {
-    take_giving(actor, target, spawn, rights::SEND)
+/// lives. `actor` is used up. Returns only once the caretaker has handled
+/// the take, so its forward capability is usable at once even on several
+/// harts.
+pub async fn take(actor: CapSlot, target: CapSlot, spawn: CapSlot) -> Result<Revocable, Error> {
+    take_giving(actor, target, spawn, rights::SEND).await
 }
 
 /// [`take`], with `forward` carrying `forward_rights`: SEND and GRANT for
 /// a grantor that keeps it and hands each client its own SEND-only copy
 /// (`mint(forward, 0, SEND)`; a badged capability cannot be re-badged, so
 /// copies are minted from the forward capability, not the revoke one).
-pub fn take_giving(actor: CapSlot, target: CapSlot, spawn: CapSlot, forward_rights: u8) -> Result<Revocable, Error> {
+pub async fn take_giving(actor: CapSlot, target: CapSlot, spawn: CapSlot, forward_rights: u8) -> Result<Revocable, Error> {
     let me = mint(actor, 0, rights::SEND | rights::KILL)?;
     let self_cap = mint(actor, 0, rights::SEND | rights::GRANT)?;
     let forward = mint(actor, FORWARD, forward_rights)?;
     let revoke = mint(actor, REVOKE, rights::SEND | rights::GRANT)?;
-    // Queued before anyone else can have a capability to the caretaker,
-    // so it is the first message it handles.
     let mut m = Request::Take { target: target.0 as u64, me: me.0 as u64, spawn: spawn.0 as u64 }.encode().message;
     m.caps[0] = self_cap;
-    let sent = send(actor, NO_CAP, &m);
+    let asked = crate::exec::ask(actor, &m);
     let _ = drop_cap(self_cap);
-    sent?;
+    let reply = match asked {
+        Ok(a) => a.await,
+        Err(e) => {
+            let _ = drop_cap(actor);
+            return Err(e);
+        }
+    };
     drop_cap(actor)?;
+    if reply.kind != kind::REPLY || reply.tag != tag!("ok") {
+        return Err(Error::Dead);
+    }
     Ok(Revocable { forward, revoke })
 }
 
@@ -436,7 +453,7 @@ pub async fn caretaker_giving(
     // SAFETY: the caller gives us a Caretaker no actor uses yet.
     unsafe { state.write(Caretaker::new()) };
     let actor = crate::domain::Spawn(spawn).actor(domain, entry, state as u64).await?;
-    take_giving(actor, target, spawn, forward_rights)
+    take_giving(actor, target, spawn, forward_rights).await
 }
 
 /// Point the caretaker at `target` instead (direction 11): `#retarget`

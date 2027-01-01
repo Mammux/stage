@@ -121,9 +121,6 @@ pub fn services_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     let mut out = String::from("\n");
     let mut failed = false;
 
-    // Also exercise the `ping` disk program while the host checks run.
-    type_(b"run ping 10.0.2.2 2\n");
-
     // Port 7 is the existing `echod`; check it beside the small services.
     check(
         &mut out,
@@ -302,6 +299,13 @@ pub fn services_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
         "after crash inetd",
         if back { Ok("the service is back".into()) } else { Err("no answer after restart".into()) },
     );
+
+    // Exercise the `ping` disk program after the host checks have stopped
+    // making connections: the guest's console output shares the serial line
+    // with the services' logs, and concurrent writes can split its lines.
+    std::thread::sleep(Duration::from_millis(300));
+    type_(b"run ping 10.0.2.2 2\n");
+    std::thread::sleep(Duration::from_millis(1000));
 
     if failed {
         out.push_str("host: services: some checks FAILED\n");
