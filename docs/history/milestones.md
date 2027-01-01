@@ -98,6 +98,7 @@ build log next to this file if the work had steps worth recording).
 | AMQP | Durability: durable exchanges, queues and bindings and persistent messages in durable queues survive an `amqpd` restart in one atomic snapshot, `data/amqpd/state` (`amqp/src/snapshot.rs`); unacknowledged persistent messages come back redelivered, durable requests wait for the snapshot commit and one-way acks snapshot in the background; durable flags in existing protocol words, `EXCHANGE_DURABLE`/`QUEUE_DURABLE`, persistent program publishes, `rt::amqp` helpers, root's program load buffer raised to 160 KiB for the release ELF, and `demo=shell amqpdurable` (two boots on one disk) | | |
 | Net | Traditional internet services: `user/inetd`, a supervised shard-0 actor serving echo's siblings discard (9), daytime (13), quote of the day (17), chargen (19), time (37) and finger (79) over TCP and, except finger, UDP; the `ping` disk program over `service("net")`; host forwards and `demo=net services`; stack listener tables widened for the extra ports; `crash inetd` and restart with shard 0 | | |
 | Caretakers | `rt::caretaker` waits for the caretaker to handle its set-up (`#take`) before returning the forward capability, so a client's first request cannot race the set-up on another hart | | |
+| Users | `user/users`: local accounts from `accounts`, remote principals `name@instance` verified through `users@instance` over a link, per-session namespace actors with `/system`, `/home`, `/data`, `/tmp` and `/www` mounts, a read-only `HIDE_PRIVATE` disk view for `/system`, manifest `data`/`dir` resolved in the session namespace, revocable `delegate`/`undelegate` home sharing through caretakers, transient local homes for remote sessions without a delegation, root session-badged `#run`, and `demo=users` | | |
 
 ## Decisions worth remembering
 
@@ -119,6 +120,13 @@ build log next to this file if the work had steps worth recording).
   until the session ends, because rekeying needs a new signature.
 * **Typed protocols keep wire format v1.** Typed and raw clients
   interoperate.
+* **Users are capability namespaces, not uids** (2027-01-02, Magnus's
+  direction). A principal is `name` or `name@instance`; identity is
+  established by keys through the home instance and authority is only
+  the per-session namespace mounts and role capabilities. No uid/gid or
+  file owner field exists. Remote homes are delegated with a caretaker
+  and cross links as ordinary capabilities; a remote session without a
+  delegation gets a transient local home rather than failing.
 * **Tables below `rt`, clients in `rt`** (2026-12-13, Magnus's choice).
   Cargo refuses a cycle even through an optional feature, so
   `stage-protocols` holds only the tables (depends on `abi`), `rt` depends

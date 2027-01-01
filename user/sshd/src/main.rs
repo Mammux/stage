@@ -37,6 +37,7 @@ use rt::caretaker::{Caretaker, Revocable};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::names::Names;
 use rt::println;
+use rt::protocols::users as users_proto;
 
 const PORT: u64 = 22;
 const MAX_CONNS: usize = 8;
@@ -51,9 +52,14 @@ const MAX_UNAUTH_PER_SOURCE: usize = 4;
 
 /// What a connection actor gets through caretakers: its name for each,
 /// and the server's source capability (with GRANT).
-const CONN_CAPS: [(u64, u64); 3] = [(tag!("keys"), tag!("keys")), (tag!("entropy"), tag!("entropy")), (tag!("fs"), tag!("fs"))];
-/// Revoked at login: the entropy actor and the file system.
-const AT_LOGIN: [usize; 2] = [1, 2];
+const CONN_CAPS: [(u64, u64); 4] = [
+    (tag!("keys"), tag!("keys")),
+    (tag!("entropy"), tag!("entropy")),
+    (tag!("fs"), tag!("fs")),
+    (tag!("users"), tag!("users")),
+];
+/// Revoked at login: the entropy actor, the file system and the users service.
+const AT_LOGIN: [usize; 3] = [1, 2, 3];
 
 /// The profiles (SSH design, "What a session shell can reach"): the
 /// shell's name for each capability and the server's source of it.
@@ -167,6 +173,16 @@ struct Session {
     early: [u8; 1024],
     early_len: usize,
     closed_early: bool,
+    /// The login name (payload of `#logged_in`), and whether it is a named
+    /// account or remote principal that uses a filesystem namespace.
+    user: [u8; users_proto::PRINCIPAL_MAX],
+    user_len: u8,
+    new_mode: bool,
+    /// The session namespace and session id from the users service, and the
+    /// root capability minted for this session.
+    user_ns: CapSlot,
+    user_root: CapSlot,
+    user_sid: u64,
 }
 
 const NO_SESSION: Session =
@@ -190,6 +206,12 @@ const NO_SESSION: Session =
     early: [0; 1024],
     early_len: 0,
     closed_early: false,
+    user: [0; users_proto::PRINCIPAL_MAX],
+    user_len: 0,
+    new_mode: false,
+    user_ns: NO_CAP,
+    user_root: NO_CAP,
+    user_sid: 0,
 };
 
 struct Server {
@@ -296,7 +318,13 @@ fn server(d: &'static Delivery) {
             let i = (d.badge & 0xff) as usize;
             let p = d.data[0];
             if i < MAX_CONNS && sess(i).st == St::Live && sess(i).profile == 0 && (p == PROFILE_ADMIN || p == PROFILE_USER) {
-                sess(i).profile = p;
+                let x = sess(i);
+                x.profile = p;
+                x.new_mode = d.data[1] != 0;
+                let principal = unsafe { d.payload() };
+                let n = principal.len().min(users_proto::PRINCIPAL_MAX);
+                x.user[..n].copy_from_slice(&principal[..n]);
+                x.user_len = n as u8;
                 if s.exec.spawn(logged_in(i)).is_err() {
                     end(i, "no room after login");
                 }
@@ -458,8 +486,15 @@ async fn revoke(r: Revocable) -> bool {
 
 /// After login the connection actor needs neither entropy nor files.
 async fn logged_in(i: usize) {
-    let p = sess(i).profile;
-    println!("sshd: connection {} logged in with the {} profile", sess(i).conn_no, if p == PROFILE_ADMIN { "admin" } else { "user" });
+    let x = sess(i);
+    let p = x.profile;
+    let profile = if p == PROFILE_ADMIN { "admin" } else { "user" };
+    if x.new_mode {
+        let who = core::str::from_utf8(&x.user[..x.user_len as usize]).unwrap_or("?");
+        println!("sshd: connection {} logged in as {} with the {} profile", x.conn_no, who, profile);
+    } else {
+        println!("sshd: connection {} logged in with the {} profile", x.conn_no, profile);
+    }
     for k in AT_LOGIN {
         if let Some(r) = sess(i).cares[k].take() {
             revoke(r).await;
@@ -477,18 +512,81 @@ async fn open_shell(i: usize) {
     }
 }
 
+/// Ask the users service for this connection's session namespace and give
+/// its capability to root so the session's shell capability is badged for it.
+async fn open_user_session(i: usize) -> Result<(), Error> {
+    let x = sess(i);
+    let principal = x.user;
+    let plen = x.user_len as usize;
+    let req = users_proto::Request::Open { role: (x.profile == PROFILE_ADMIN) as u64, principal: &principal[..plen] }.encode();
+    let d = ask_buf(cap(tag!("users")), &req.message, req.payload)?.await;
+    if d.kind != kind::REPLY || d.tag != tag!("opened") || d.caps[0] == NO_CAP {
+        return Err(Error::Dead);
+    }
+    let sid = d.data[0];
+    let transient = d.data[1] != 0;
+    let ns = rt::keep(d.caps[0])?;
+    let mut m = Message::with(tag!("newsession"), [(x.profile == PROFILE_ADMIN) as u64, 0, 0, 0, 0]);
+    m.caps[0] = ns;
+    let rd = match ask(cap(tag!("root")), &m) {
+        Ok(a) => a.await,
+        Err(e) => {
+            let _ = rt::drop_cap(ns);
+            return Err(e);
+        }
+    };
+    if rd.kind != kind::REPLY || rd.tag != tag!("session") || rd.caps[0] == NO_CAP {
+        let _ = rt::drop_cap(ns);
+        let _ = rt::exec::call(cap(tag!("users")), &Message::with(tag!("end"), [sid])).await;
+        return Err(Error::Dead);
+    }
+    let root_cap = rt::keep(rd.caps[0])?;
+    let x = sess(i);
+    x.user_ns = ns;
+    x.user_root = root_cap;
+    x.user_sid = sid;
+    let who = core::str::from_utf8(&principal[..plen]).unwrap_or("?");
+    println!(
+        "sshd: connection {} opened session {} for {}{}",
+        x.conn_no,
+        sid,
+        who,
+        if transient { " (transient local home)" } else { "" }
+    );
+    Ok(())
+}
+
 async fn shell_up(i: usize) -> Result<(), Error> {
+    let new_mode = sess(i).new_mode;
+    if new_mode {
+        open_user_session(i).await?;
+    }
     let (sdom, shell) = load("shell").await?;
     let x = sess(i);
     x.sdom = sdom;
     x.shell = shell;
     let profile: &[(u64, u64)] = if x.profile == PROFILE_ADMIN { &ADMIN } else { &USER };
     let base = CONN_CAPS.len();
-    for (k, &(_, source)) in profile.iter().enumerate() {
+    for (k, &(name, source)) in profile.iter().enumerate() {
+        if new_mode && (name == tag!("fs") || name == tag!("root")) {
+            continue;
+        }
         care(i, base + k, source).await?;
     }
     let x = sess(i);
     let cact = x.cact;
+    let ns = x.user_ns;
+    let session_root = x.user_root;
+    let mut user_cap = NO_CAP;
+    if new_mode {
+        let principal = &x.user[..x.user_len as usize];
+        if !principal.contains(&b'@') {
+            let who = core::str::from_utf8(principal).unwrap_or("");
+            if let Ok(c) = rt::mint(cap(tag!("users")), users_proto::session_badge(who), rights::SEND) {
+                user_cap = c;
+            }
+        }
+    }
     rt::send(shell, NO_CAP, &Message::with(tag!("start"), [srv().timebase]))?;
     // Capabilities with GRANT are copied when sent: drop ours afterwards.
     let tty = rt::mint(cact, TTY, rights::SEND | rights::GRANT)?;
@@ -497,8 +595,22 @@ async fn shell_up(i: usize) -> Result<(), Error> {
         named(shell, [(tag!("console"), rt::mint(cact, TTY, rights::SEND)?), (tag!("tty"), tty)])?;
         named(shell, [(tag!("report"), rt::mint(cact, BYE, rights::SEND)?), (tag!("domain"), own)])?;
         for (k, &(name, _)) in profile.iter().enumerate() {
+            if new_mode && (name == tag!("fs") || name == tag!("root")) {
+                continue;
+            }
             if let Some(r) = x.cares[base + k] {
                 named(shell, [(name, r.forward), (0, NO_CAP)])?;
+            }
+        }
+        if new_mode {
+            if ns != NO_CAP {
+                named(shell, [(tag!("fs"), ns), (0, NO_CAP)])?;
+            }
+            if session_root != NO_CAP {
+                named(shell, [(tag!("root"), session_root), (0, NO_CAP)])?;
+            }
+            if user_cap != NO_CAP {
+                named(shell, [(tag!("users"), user_cap), (0, NO_CAP)])?;
             }
         }
         named(cact, [(tag!("shell"), rt::mint(shell, 0, rights::SEND)?), (0, NO_CAP)])?;
@@ -599,8 +711,21 @@ async fn teardown(i: usize, why: &'static str) {
         }
     }
     let x = sess(i);
+    let (new_mode, sid, ns, root_cap) = (x.new_mode, x.user_sid, x.user_ns, x.user_root);
     if x.conn != NO_CAP {
         let _ = rt::send(x.conn, NO_CAP, &Message::new(tag!("close")));
+    }
+    if new_mode {
+        if root_cap != NO_CAP {
+            let _ = rt::drop_cap(root_cap);
+        }
+        if cap(tag!("users")) != NO_CAP {
+            let _ = rt::exec::call(cap(tag!("users")), &Message::with(tag!("end"), [sid])).await;
+        }
+        let _ = rt::exec::call(cap(tag!("root")), &Message::with(tag!("endsession"), [sid])).await;
+        if ns != NO_CAP {
+            let _ = rt::drop_cap(ns);
+        }
     }
     for c in [x.conn, x.cdom, x.cact, x.sdom, x.shell] {
         if c != NO_CAP {

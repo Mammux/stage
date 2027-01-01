@@ -46,6 +46,8 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `link rekey NAME` | derives fresh keys for the up link to NAME in band | console or admin |
 | `link revoke NAME` | removes NAME from the in-memory trust table, closes its link and refuses future handshakes | console or admin |
 | `link tamper NAME` | test hook: the next frame to NAME goes out with a bit flipped, so NAME ends the link | console or admin |
+| `delegate PEER` | a named local account's session grants the linked instance `PEER` access to its home directory (read-write), through a revocable caretaker | local named session |
+| `undelegate PEER` | revokes that delegation; open peer sessions lose the mounted home | local named session |
 | `exit` | ends the shell (and a remote session) | |
 
 ## The Lisp REPL
@@ -111,10 +113,13 @@ Each instance runs one program at a time for each linked instance.
 | `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. PageUp/PageDown scroll back through 200 lines of history; basic ANSI cursor and erase sequences, SGR colours and styles, the alternate screen and cursor visibility work. The close box types `exit`, and once the shell has exited it closes the window |
 
 `ls` shows everything else on the disk: the web server's directory
-`www`, `authorized_keys`, and whatever you have written. The network
-itself also serves echo (7), discard (9), daytime (13), qotd (17),
-chargen (19), time (37) and finger (79); from the host their forwarded
-ports are listed in [networking.md](networking.md).
+`www`, `authorized_keys`, and whatever you have written. A named account's
+SSH session gets a per-user namespace instead of the raw disk (`ls` at
+the top lists `system`, `home`, `data`, `tmp` and `www`; see
+[remote-shells.md](remote-shells.md)). The network itself also serves
+echo (7), discard (9), daytime (13), qotd (17), chargen (19), time (37)
+and finger (79); from the host their forwarded ports are listed in
+[networking.md](networking.md).
 
 ## The editor
 

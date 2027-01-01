@@ -176,6 +176,10 @@ pub mod fs {
     pub const WRITE: u64 = 1 << 48;
     /// A capability to one new file version: `HANDLE | generation << 8 | slot`.
     pub const HANDLE: u64 = 1 << 63 | 1 << 47;
+    /// A read-only view of the root without the private top-level names:
+    /// `home`, `tmp` and `accounts` cannot be opened, listed, entered by
+    /// `#dir` or read by index through a capability with this bit.
+    pub const HIDE_PRIVATE: u64 = 1 << 45;
     /// A capability confined to one directory: `DIR | id << 16`, plus
     /// [`WRITE`] if it may change things there. Paths sent through it are
     /// resolved from that directory and cannot leave it. Without `DIR`, a

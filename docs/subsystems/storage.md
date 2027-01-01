@@ -9,8 +9,9 @@ are in [guide/shell.md](../guide/shell.md).
 
 * The kernel build formats a 16 MiB image, `target/disk.img`, with every
   program from `user/` that lives on the disk, the repository's `www/`
-  directory, a generated 1 MiB `www/large.txt` and the SSH
-  `authorized_keys`. The kernel finds the device by probing the
+  directory, a generated 1 MiB `www/large.txt`, the SSH
+  `authorized_keys` and the `accounts` file (`NAME ROLE key-hex`). The
+  kernel finds the device by probing the
   virtio-mmio slots for device ID 2 (a modern, virtio 1.0 device).
 * **Format** (`abi::disk`, version 2, shared by the file system and the
   build): a superblock, two table slots of 32 KiB, then data. A table
@@ -101,6 +102,11 @@ up again with `wait` and sends it to the new driver.
   removes, renames and new directories run one at a time, in order; four
   files can be written at once, and a writer idle for 30 s can lose its
   place.
+* **Hidden disk views are a capability.** A root capability whose badge
+  has `abi::fs::HIDE_PRIVATE` cannot open, list, enter by `#dir` or read
+  by index the top-level names `home`, `tmp` and `accounts`; a `#dir`
+  from it keeps the bit. Root gives the users service a read-only one
+  without `WRITE` for session `/system` mounts.
 * **Write rights are a capability.** Only a file system capability whose
   badge has `abi::fs::WRITE` may `#create`, `#remove`, `#rename` or `#mkdir`. Root gives one to
   the console shell (through its caretaker, so `revoke` takes writing away

@@ -466,6 +466,29 @@ fn path_error(reply: CapSlot, e: PathError) {
     }
 }
 
+fn private_name(name: &[u8]) -> bool {
+    name == b"home" || name == b"tmp" || name == b"accounts"
+}
+
+/// Whether a path's first component is a private top-level name.
+fn private_path(path: &[u8]) -> bool {
+    let p = path.strip_prefix(b"/").unwrap_or(path);
+    private_name(p.split(|&c| c == b'/').next().unwrap_or(b""))
+}
+
+/// Whether the entry at slot `i` is under (or is) a private top-level name.
+fn inside_private(fs: &Fs, i: usize) -> bool {
+    let mut e = &fs.files[i].e;
+    for _ in 0..=MAX_ENTRIES {
+        if e.parent == ROOT {
+            return private_name(e.name());
+        }
+        let Some(p) = dir_entry(fs, e.parent) else { return false };
+        e = &fs.files[p].e;
+    }
+    false
+}
+
 fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
     let may_write = incoming.badge == 0 || incoming.badge & badge::WRITE != 0;
     let reply = incoming.reply;
@@ -473,13 +496,19 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
         Ok(b) => b,
         Err(e) => return error(reply, e),
     };
+    let hidden = base == ROOT && incoming.badge & badge::HIDE_PRIVATE != 0;
     match incoming.request {
-        Request::Open { name: want } => match walk(fs, base, want) {
-            Ok(Walk { found: Some((i, None)), .. }) => respond(reply, Response::File { index: index(fs, i), size: fs.files[i].e.len }),
-            Ok(w) if w.dir().is_some() => fail(reply, badge::IS_DIR),
-            Ok(_) | Err(PathError::Bad) | Err(PathError::NotFound) => error(reply, Error::BadCap),
-            Err(e) => path_error(reply, e),
-        },
+        Request::Open { name: want } => {
+            if hidden && private_path(want) {
+                return fail(reply, badge::NOT_FOUND);
+            }
+            match walk(fs, base, want) {
+                Ok(Walk { found: Some((i, None)), .. }) => respond(reply, Response::File { index: index(fs, i), size: fs.files[i].e.len }),
+                Ok(w) if w.dir().is_some() => fail(reply, badge::IS_DIR),
+                Ok(_) | Err(PathError::Bad) | Err(PathError::NotFound) => error(reply, Error::BadCap),
+                Err(e) => path_error(reply, e),
+            }
+        }
         Request::Read { file, offset } => {
             let Some(e) = by_index(fs, file) else {
                 return error(reply, Error::Dead);
@@ -488,6 +517,13 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
             // files inside its directory.
             if base != ROOT && !within(fs, e.parent, base) {
                 return error(reply, Error::Dead);
+            }
+            // A hidden view also refuses private files by index.
+            if hidden {
+                let slot = (file & 0xffff) as usize;
+                if inside_private(fs, slot) {
+                    return fail(reply, badge::NOT_FOUND);
+                }
             }
             if offset % SECTOR != 0 || offset >= e.len {
                 return error(reply, Error::BadAddr);
@@ -517,33 +553,44 @@ fn handle_request(fs: &mut Fs, incoming: Incoming<'_>) {
                 Err(e) => error(reply, e),
             }
         }
-        Request::List { skip, path } => match walk(fs, base, path) {
-            Ok(w) => match w.dir() {
-                Some(dir) => {
-                    let mut out = [0u8; PAYLOAD_MAX];
-                    let (count, n) = listing(fs, dir, skip, &mut out);
-                    respond(reply, Response::Files { count, free_bytes: free_bytes(fs), listing: &out[..n] });
-                }
-                None if w.found.is_some() => fail(reply, badge::NOT_DIR),
-                None => fail(reply, badge::NOT_FOUND),
-            },
-            Err(e) => path_error(reply, e),
-        },
-        Request::Dir { readonly, path } => match walk(fs, base, path) {
-            Ok(w) => match w.dir() {
-                Some(dir) => {
-                    let write = may_write && readonly == 0;
-                    let Ok(cap) = rt::mint(fs.me, badge::dir(dir, write), rights::SEND | rights::GRANT) else {
-                        return error(reply, Error::Full);
-                    };
-                    let _ = rt::send(reply, NO_CAP, &Response::Directory { dir: cap }.encode().message);
-                    let _ = rt::drop_cap(cap);
-                }
-                None if w.found.is_some() => fail(reply, badge::NOT_DIR),
-                None => fail(reply, badge::NOT_FOUND),
-            },
-            Err(e) => path_error(reply, e),
-        },
+        Request::List { skip, path } => {
+            if hidden && private_path(path) {
+                return fail(reply, badge::NOT_FOUND);
+            }
+            match walk(fs, base, path) {
+                Ok(w) => match w.dir() {
+                    Some(dir) => {
+                        let mut out = [0u8; PAYLOAD_MAX];
+                        let (count, n) = listing(fs, dir, skip, &mut out, hidden);
+                        respond(reply, Response::Files { count, free_bytes: free_bytes(fs), listing: &out[..n] });
+                    }
+                    None if w.found.is_some() => fail(reply, badge::NOT_DIR),
+                    None => fail(reply, badge::NOT_FOUND),
+                },
+                Err(e) => path_error(reply, e),
+            }
+        }
+        Request::Dir { readonly, path } => {
+            if hidden && private_path(path) {
+                return fail(reply, badge::NOT_FOUND);
+            }
+            match walk(fs, base, path) {
+                Ok(w) => match w.dir() {
+                    Some(dir) => {
+                        let write = may_write && readonly == 0;
+                        let keep_hidden = incoming.badge & badge::HIDE_PRIVATE;
+                        let Ok(cap) = rt::mint(fs.me, badge::dir(dir, write) | keep_hidden, rights::SEND | rights::GRANT) else {
+                            return error(reply, Error::Full);
+                        };
+                        let _ = rt::send(reply, NO_CAP, &Response::Directory { dir: cap }.encode().message);
+                        let _ = rt::drop_cap(cap);
+                    }
+                    None if w.found.is_some() => fail(reply, badge::NOT_DIR),
+                    None => fail(reply, badge::NOT_FOUND),
+                },
+                Err(e) => path_error(reply, e),
+            }
+        }
         Request::Create { name } if may_write => {
             let w = match walk(fs, base, name) {
                 Ok(w) if w.name.is_empty() => return error(reply, Error::BadAddr),
@@ -647,11 +694,14 @@ fn free_bytes(fs: &Fs) -> u64 {
 /// Directory `dir`'s entries, from the `skip`th on, as `name size\n` and
 /// `name/ entries\n` lines, as many whole lines as fit; and how many
 /// entries it has in all.
-fn listing(fs: &Fs, dir: u32, skip: u64, out: &mut [u8; PAYLOAD_MAX]) -> (u64, usize) {
+fn listing(fs: &Fs, dir: u32, skip: u64, out: &mut [u8; PAYLOAD_MAX], hide: bool) -> (u64, usize) {
     let mut len = 0;
     let mut count = 0u64;
     let mut full = false;
     for f in fs.files.iter().filter(|f| f.live && f.e.parent == dir) {
+        if hide && dir == ROOT && private_name(f.e.name()) {
+            continue;
+        }
         count += 1;
         if count <= skip || full {
             continue;

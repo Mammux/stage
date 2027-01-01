@@ -53,7 +53,9 @@ four tables:
   `#linkstats`. Root publishes `lecho` and `fs`. A name can also be
   offered with a capability for this link alone (`#offer(name)` with a
   GRANT capability): lookups of it get a SEND-only copy of that, not the
-  name server's. Root offers `run` this way (below).
+  name server's. Root offers `run` this way (below), and after a link is
+  up it offers `users` badged with the peer's tag so delegation requests
+  identify the real peer ([users.md](users.md)).
 * **Questions.** A request with a continuation becomes a `Deliver` with a
   question id; the peer's bridge asks the real target with its own reply
   capability and sends back `Answer` or `Broken`. A capability in an
@@ -229,10 +231,10 @@ Root keeps a table of up to 8 links (`user/root/src/link.rs`):
   bridge with `CONNECT`.
 * When `Init` answers `Up` with the peer's name, root refuses a second
   link to that name or one to its own (`Close`), registers the peer's
-  `fs` as `fs@NAME` with the name server, and asks `WaitLost`. When that
-  answers, root unregisters `fs@NAME` and kills the bridge's domain. A
-  link that never came up is ended the same way, with the bridge's
-  reason (`WaitLost`'s payload).
+  `fs` as `fs@NAME` and its offered `users` as `users@NAME` with the name
+  server, and asks `WaitLost`. When that answers, root unregisters both
+  names and kills the bridge's domain. A link that never came up is ended
+  the same way, with the bridge's reason (`WaitLost`'s payload).
 * `#links` answers with the table as text, `#linktamper(name)` sends the
   bridge `Tamper` (a test hook), and `#linkclose(name)` handles
   `link close NAME`; all of these, and `#linkto`, are for the console and

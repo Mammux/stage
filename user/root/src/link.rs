@@ -627,6 +627,7 @@ async fn establish(i: usize, mode: u64, a: u64, conn: CapSlot, cont: CapSlot, sh
     } else {
         println!("link: up with {}", text(peer));
     }
+    offer_users(ctl, peer);
     let mut label = [0u8; 19];
     if share {
         match share_peer_fs(ctl, peer, &mut label).await {
@@ -659,6 +660,8 @@ fn lost(i: usize, why: &[u8]) {
     if let Some(names) = b().names() {
         let mut label = [0u8; 19];
         let _ = rt::nameserver::unregister(names.register, fs_label(&l.name[..l.name_len], &mut label));
+        let mut ulabel = [0u8; 24];
+        let _ = rt::nameserver::unregister(names.register, users_label(&l.name[..l.name_len], &mut ulabel));
     }
     end(i);
     if retry {
@@ -1031,10 +1034,34 @@ pub fn fs_label<'a>(name: &[u8], out: &'a mut [u8; 19]) -> &'a str {
     core::str::from_utf8(&out[..3 + n]).unwrap_or("fs@")
 }
 
+/// The name server label for a linked instance's users service: `users@NAME`.
+fn users_label<'a>(name: &[u8], out: &'a mut [u8; 24]) -> &'a str {
+    out[..6].copy_from_slice(b"users@");
+    let n = name.len().min(16);
+    out[6..6 + n].copy_from_slice(&name[..n]);
+    core::str::from_utf8(&out[..6 + n]).unwrap_or("users@")
+}
+
+/// Offer our users service to the peer through this link, badged with the
+/// peer's instance tag so delegation checks bind to the real peer.
+fn offer_users(ctl: CapSlot, peer: &[u8]) {
+    let u = b().users;
+    if u == NO_CAP {
+        return;
+    }
+    let name = core::str::from_utf8(peer).unwrap_or("");
+    let badge = rt::protocols::users::peer_badge(name);
+    let Ok(cap) = rt::mint(u, badge, rights::SEND | rights::GRANT) else { return };
+    let m = Request::Offer { name: tag!("users"), actor: cap }.encode().message;
+    let _ = rt::send(ctl, NO_CAP, &m);
+    let _ = rt::drop_cap(cap);
+}
+
 /// The peer's `fs`, found through its registry, registered with our name
 /// server as `fs@NAME`. The name server keeps a copy; the registry proxy
 /// stays with us for the link's life. Also the peer's runner (`run`),
-/// which root keeps for `#runon`, or `NO_CAP` if it offers none.
+/// which root keeps for `#runon`, or `NO_CAP` if it offers none; and its
+/// users service as `users@NAME` for remote logins and delegated homes.
 async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Result<CapSlot, &'static str> {
     let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
     let fs = rt::nameserver::lookup(registry, tag!("fs"), false).await.map_err(|_| "the peer publishes no fs")?;
@@ -1043,6 +1070,23 @@ async fn share_peer_fs(ctl: CapSlot, peer: &[u8], label: &mut [u8; 19]) -> Resul
     // With GRANT, so copied: ours goes.
     let _ = rt::drop_cap(fs);
     r?;
+    let mut ulabel = [0u8; 24];
+    let ulabel = users_label(peer, &mut ulabel);
+    let mut peer_users = NO_CAP;
+    for _ in 0..100 {
+        if let Ok(u) = rt::nameserver::lookup(registry, tag!("users"), false).await {
+            peer_users = u;
+            break;
+        }
+        crate::sessions::sleep_ms(20).await;
+    }
+    if peer_users != NO_CAP {
+        let r = rt::nameserver::register(names.register, ulabel, peer_users, NO_CAP);
+        let _ = rt::drop_cap(peer_users);
+        if r.is_ok() {
+            println!("link: {}'s users service is users@{}", text(peer), text(peer));
+        }
+    }
     Ok(rt::nameserver::lookup(registry, tag!("run"), false).await.unwrap_or(NO_CAP))
 }
 

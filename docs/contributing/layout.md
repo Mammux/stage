@@ -82,6 +82,7 @@ protocols/    stage-protocols (depends on abi only): messages! (macros.rs), wire
               fs, blk, domain, console, program, names, caretaker, proxy,
               grant, gpu, display and input tables, drawlist.rs (the commands of a
               list window's #draw), bridge.rs, link.rs (the frames between bridges),
+              users.rs (the users service's keys, sessions and delegations),
               and amqp.rs (amqpd's actors and its sessions for programs)
 root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (run,
               load, also for linked instances), relay.rs (console relay and
@@ -89,6 +90,7 @@ root/         the root actor: boot.rs (ELF loader, supervision tree), run.rs (ru
               proxies.rs, revoke.rs, supervise.rs, unref.rs, sessions.rs, entropy.rs,
               link.rs = the table of links, runners, #runon, the demo=link checks and lecho), gui.rs (the GPU driver at
               boot, the GUI demos' checks, setup_app for programs a desktop shell runs),
+              users.rs (#newsession/#endsession and per-session root badges),
               wall.rs (the real-time clock, read once at boot)
 console/      user-mode NS16550A console driver
 shell/        the shell (also the session shell)
@@ -115,6 +117,7 @@ entropy/      the entropy actor (ChaCha20, fast key erasure)
 sshkeys/      the SSH host key keeper
 telnetd/      the telnet server and connection actor
 sshd/         the SSH server and connection actor
+users/        local accounts, per-session namespaces and home delegations across links
 bridge/       a link between two instances: one TCP connection, exports, imports, questions
 cryptobench/  checks and times sshcrypto in the guest (demo=keys)
 hello/        disk program: a greeting

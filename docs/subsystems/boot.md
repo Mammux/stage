@@ -65,6 +65,14 @@ boot, one `ask` after another:
   shards. A shard restart reattaches its ring, marks root's links lost
   and replaced, and restarts the web worker on that shard plus, for shard
   0, `echod`, `inetd`, `telnetd` and `sshd`, so they re-register their listeners.
+* **Users.** With a disk, root starts `users` in a domain of its own
+  before the remote shell servers. It gets a name-server lookup, the
+  writable disk, a read-only `HIDE_PRIVATE` view of the disk (for
+  session `/system` mounts), the spawn actor and a copyable capability to
+  its domain (for namespace and delegation-caretaker actors). Root keeps
+  the unbadged users capability to offer peers over links and to give the
+  SSH server. Users reads `accounts`; its session namespaces and
+  delegations are described in [users.md](users.md).
 * **Remote shells.** The entropy driver and actor, the key keeper, and a
   third supervisor for `telnetd` and `sshd`.
 * Only then does the shell get `#ready`.
@@ -83,14 +91,18 @@ After boot the root actor answers its clients, told apart by badge:
 | 4 | the console shell | everything |
 | 6 | an SSH admin session | everything |
 | 7 | a user or guest session | `#ls`, `#run`; not `#revoke` or `#crash` |
-| 8 | the telnet and SSH servers | `#load` of `shell`, `telnetd` and `sshd` only |
+| 8 | the telnet and SSH servers | `#load` of `shell`, `telnetd` and `sshd` only, and `#newsession`/`#endsession` for user sessions |
+| `CLIENT \| 0x400 \| admin << 4 \| sid` | a user session's shell | `#run` and the usual root operations for its role; `#run` grants `data`/`dir` from that session's namespace |
 
 * `#run` reads the program from the file system into a buffer in root's
   domain, loads it into a fresh domain (under the caller's domain when
   given one) and sends it `#start` with the console or session terminal
   and arguments; the program's continuation is the shell's, so the
   program answers the shell itself with `#exited(code)`, or the shell
-  gets `#broken` if it dies.
+  gets `#broken` if it dies. For a session-badged caller, root resolves
+  the manifest's `data` and `dir` capabilities against the session's
+  namespace capability (kept from `#newsession`) instead of the whole
+  disk.
 * `#revoke` revokes the shell's file system caretaker.
 * `#crash` with a service's name makes that child fault on purpose and
   answers `#restarted(restarts)` once the supervisor has it back (and,

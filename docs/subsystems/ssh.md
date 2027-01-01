@@ -1,7 +1,7 @@
 # Remote shells: telnet and SSH
 
 For contributors working on `user/telnetd`, `user/sshd`, `user/sshkeys`,
-`user/rng`, `user/entropy` and `sshcrypto`. How to log in is in
+`user/users`, `user/rng`, `user/entropy` and `sshcrypto`. How to log in is in
 [guide/remote-shells.md](../guide/remote-shells.md); the step-by-step
 build log is in [history/ssh-steps.md](../history/ssh-steps.md).
 
@@ -47,8 +47,21 @@ session, and revokes them all at the end.
 | Profile | Who | Capabilities |
 |---|---|---|
 | guest | every telnet session | timer, spawn, memory, read-only file system, root badge 7, the stack's STATS badge |
-| user | SSH keys marked `stage-profile=user` (the default) | the same as guest |
-| admin | SSH keys marked `stage-profile=admin` | what the console shell has: also the writable file system, root badge 6, names, tracer, every stack shard and the web workers |
+| user | a local `alice` account, a remote `name@instance` principal, or SSH keys marked `stage-profile=user` (the default) | the same as guest; named/remote principals get a namespace as `fs` and a session root badge instead of the raw disk and badge 7 |
+| admin | local `admin` or SSH keys marked `stage-profile=admin` | what the console shell has: also the writable file system, root badge 6, names, tracer, every stack shard and the web workers; a named admin gets its namespace as `fs` and a session root badge with the admin bit |
+
+The SSH server also gets an unbadged users capability from root. A
+connection actor asks it for `#keys(principal)` during public-key login
+(early packet handling waits while the lookup is in flight). Local
+accounts and remote `name@instance` principals come from `user/users`
+(the latter through `users@instance` across a link); an unknown bare name
+falls back to the server's legacy `authorized_keys` table. After login
+(`#logged_in(profile, mode)` with the principal name as payload), a named
+or remote session asks users `#open(principal)` for its namespace and
+root `#newsession` for a session-badged root capability, which replaces
+the `fs` and `root` profile entries. Teardown kills the session domains,
+tells users `#end(sid)` and root `#endsession(sid)`, and drops the
+namespace capability. See [users.md](users.md).
 
 ## Entropy and keys
 
@@ -77,11 +90,12 @@ session, and revokes them all at the end.
   (preferred) or `curve25519-sha256`, `ssh-ed25519` host key,
   `chacha20-poly1305@openssh.com`, strict key exchange, `EXT_INFO` with
   `server-sig-algs`, rekeying after 1 GiB.
-* **Login** (RFC 4252): `publickey` with `ssh-ed25519` only, against
-  `authorized_keys` read once through a file system caretaker. Keys are
+* **Login** (RFC 4252): `publickey` with `ssh-ed25519` only. The users
+  service (or, for a legacy bare name, `authorized_keys` read once
+  through a file system caretaker) supplies the permitted keys; keys are
   compared in constant time. Six failures, or 30 s without login, end the
-  connection. After login the entropy and file system caretakers are
-  revoked; the key keeper's stays, for rekeying.
+  connection. After login the entropy, file system and users caretakers
+  are revoked; the key keeper's stays, for rekeying.
 * **Channels** (RFC 4254): one `session` channel with `pty-req`, `shell`
   and `window-change`. `exec`, `subsystem`, `env` and forwarding are
   refused. The client gets a 64 KiB window, topped up as the shell takes

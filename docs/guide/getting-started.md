@@ -39,7 +39,9 @@ changes. Quit QEMU with `Ctrl-A X`.
 `demo=shell` boots the whole user-mode system: a console driver, the
 shell, the disk and file system, the network stack with an echo service
 and the traditional small services (discard, daytime, qotd, chargen,
-time and finger), a web server, and telnet and SSH servers. When `stage>` appears, try:
+time and finger), the users service with named accounts and per-session
+namespaces, a web server, and telnet and SSH servers. When `stage>`
+appears, try:
 
 ```
 stage> help

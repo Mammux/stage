@@ -164,6 +164,13 @@ only the key keeper holds it after boot. An instance without a key (no
 build's `target/link/` (including `ca/ca.seed`) can sign peer keys and
 be any of its names: keep it private, as you would `target/ssh/`.
 
+Each side also offers its users service as `users` (registered as
+`users@NAME`), so a remote SSH login `alice@alpha` on beta verifies
+alice's keys through alpha, and `delegate beta` on alpha lets beta mount
+alice's home across the link. The delegated home stops working if the
+link is lost; without a delegation a remote login gets a transient local
+home.
+
 `cargo xtask test --args demo=link` runs four instances: gamma links to
 beta from its shell, an impostor with gamma's name and another key is
 refused, beta lists its links, reads gamma's disk and tampers with a

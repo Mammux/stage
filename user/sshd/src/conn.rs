@@ -37,6 +37,7 @@ use rt::fs::Fs;
 use rt::abi::{kind, tag, CapSlot, Delivery, Message, NO_CAP, PAYLOAD_MAX};
 use rt::exec::{ask, ask_buf, Executor};
 use rt::println;
+use rt::protocols::users as users_proto;
 use sshcrypto::cipher::{ChachaPoly, TAG_LEN};
 use sshcrypto::kex;
 use sshcrypto::rng::Rng;
@@ -127,6 +128,7 @@ pub struct Conn {
     keys: CapSlot,
     entropy: CapSlot,
     fs: CapSlot,
+    users: CapSlot,
     shell: CapSlot,
     exec: Executor<2, 512>,
     rng: Option<Rng>,
@@ -180,6 +182,14 @@ pub struct Conn {
     keys_admin: [bool; MAX_KEYS],
     nkeys: usize,
     attempts: u32,
+    /// A login lookup for the users service is in flight: input waits.
+    authing: bool,
+    auth_signed: bool,
+    auth_user: [u8; users_proto::PRINCIPAL_MAX],
+    auth_user_len: u8,
+    auth_key: [u8; 32],
+    auth_blob: [u8; 64],
+    auth_blob_len: u8,
     /// 0 until login, then the profile.
     profile: u64,
     // The session channel.
@@ -220,6 +230,7 @@ pub static mut C: Conn = Conn {
     keys: NO_CAP,
     entropy: NO_CAP,
     fs: NO_CAP,
+    users: NO_CAP,
     shell: NO_CAP,
     exec: Executor::new(),
     rng: None,
@@ -261,6 +272,13 @@ pub static mut C: Conn = Conn {
     keys_admin: [false; MAX_KEYS],
     nkeys: 0,
     attempts: 0,
+    authing: false,
+    auth_signed: false,
+    auth_user: [0; users_proto::PRINCIPAL_MAX],
+    auth_user_len: 0,
+    auth_key: [0; 32],
+    auth_blob: [0; 64],
+    auth_blob_len: 0,
     profile: 0,
     chan: false,
     peer_chan: 0,
@@ -384,6 +402,7 @@ fn start() {
     c.keys = cap(tag!("keys"));
     c.entropy = cap(tag!("entropy"));
     c.fs = cap(tag!("fs"));
+    c.users = cap(tag!("users"));
     // Our version first; the client sends its own without waiting.
     out(VERSION);
     out(b"\r\n");
@@ -540,7 +559,7 @@ fn consume(n: usize) {
 fn process() {
     loop {
         let c = me();
-        if c.signing || c.rng.is_none() || c.ended {
+        if c.signing || c.rng.is_none() || c.ended || c.authing {
             return;
         }
         match c.phase {
@@ -1014,6 +1033,9 @@ fn userauth(p: &[u8]) {
         // Requests after success are ignored (RFC 4252, section 5.1).
         return;
     }
+    if c.authing {
+        return;
+    }
     let mut r = R::new(&p[1..]);
     let (Some(user), Some(service), Some(method)) = (r.string(), r.string(), r.string()) else {
         return disconnect(PROTOCOL_ERROR, "bad USERAUTH_REQUEST");
@@ -1027,41 +1049,123 @@ fn userauth(p: &[u8]) {
     let (Some(signed), Some(alg), Some(blob)) = (r.bool(), r.string(), r.string()) else {
         return disconnect(PROTOCOL_ERROR, "bad publickey request");
     };
-    let key = if alg == HOSTKEY { key_of(blob) } else { None };
-    let found = key.as_ref().and_then(listed);
-    if !signed {
-        // A query: is this key worth signing with?
-        if found.is_none() {
-            println!("sshd: refused a public key that is not in authorized_keys");
-            return auth_failure(true);
-        }
-        let mut b = [0u8; 128];
-        let mut w = W::new(&mut b);
-        w.u8(USERAUTH_PK_OK).string(alg).string(blob);
-        let n = w.n;
-        return send(&b[..n]);
-    }
-    let (Some(key), Some(admin), Some(sig_blob)) = (key, found, r.string()) else {
+    let Some(key) = (if alg == HOSTKEY { key_of(blob) } else { None }) else {
         println!("sshd: refused a public key that is not in authorized_keys");
         return auth_failure(true);
     };
-    let mut sr = R::new(sig_blob);
-    let (Some(HOSTKEY), Some(sig)) = (sr.string(), sr.string()) else {
-        return auth_failure(true);
-    };
-    // What the client signed (RFC 4252, section 7).
-    let Some(sid) = c.session_id else { return auth_failure(true) };
-    let mut data = [0u8; 1024];
-    let mut w = W::new(&mut data);
-    w.string(&sid).u8(USERAUTH_REQUEST).string(user).string(service).string(b"publickey").bool(true).string(alg).string(blob);
-    let n = w.n;
-    if n >= data.len() || !sshcrypto::ed25519::verify(&key, &data[..n], sig) {
-        println!("sshd: a login signature did not check");
-        return auth_failure(true);
+    if signed {
+        let Some(sig_blob) = r.string() else {
+            return disconnect(PROTOCOL_ERROR, "bad publickey request");
+        };
+        let mut sr = R::new(sig_blob);
+        let (Some(HOSTKEY), Some(sig)) = (sr.string(), sr.string()) else {
+            return auth_failure(true);
+        };
+        // What the client signed (RFC 4252, section 7).
+        let Some(sid) = c.session_id else { return auth_failure(true) };
+        let mut data = [0u8; 1024];
+        let mut w = W::new(&mut data);
+        w.string(&sid).u8(USERAUTH_REQUEST).string(user).string(service).string(b"publickey").bool(true).string(alg).string(blob);
+        let n = w.n;
+        if n >= data.len() || !sshcrypto::ed25519::verify(&key, &data[..n], sig) {
+            println!("sshd: a login signature did not check");
+            return auth_failure(true);
+        }
+    }
+    let c = me();
+    let un = user.len().min(users_proto::PRINCIPAL_MAX);
+    c.auth_user[..un].copy_from_slice(&user[..un]);
+    c.auth_user_len = un as u8;
+    c.auth_key = key;
+    let bn = blob.len().min(64);
+    c.auth_blob[..bn].copy_from_slice(&blob[..bn]);
+    c.auth_blob_len = bn as u8;
+    c.auth_signed = signed;
+    c.authing = true;
+    if c.exec.spawn(lookup_login()).is_err() {
+        c.authing = false;
+        auth_failure(true);
+    }
+}
+
+/// Ask the users service (or the legacy `authorized_keys` table) whether
+/// the pending public key may log in, and finish the authentication.
+async fn lookup_login() {
+    let c = me();
+    let user = c.auth_user;
+    let ulen = c.auth_user_len as usize;
+    let key = c.auth_key;
+    let users_cap = c.users;
+    let mut answered_keys = false;
+    let mut authorized = false;
+    let mut role = 0u64;
+    let mut new_mode = false;
+    if users_cap != NO_CAP {
+        let principal = &user[..ulen];
+        let req = users_proto::Request::Keys { principal }.encode();
+        if let Ok(a) = ask_buf(users_cap, &req.message, req.payload) {
+            let d = a.await;
+            if d.kind == kind::REPLY && d.tag == tag!("keys") {
+                answered_keys = true;
+                let count = (d.data[1] as usize).min(users_proto::MAX_KEYS);
+                let mut found = false;
+                d.with_payload(|p| {
+                    if p.len() == count * 32 {
+                        for i in 0..count {
+                            if sshcrypto::ct_eq(&p[i * 32..(i + 1) * 32], &key) {
+                                found = true;
+                            }
+                        }
+                    }
+                });
+                if found {
+                    authorized = true;
+                    role = d.data[0];
+                    new_mode = true;
+                }
+            }
+        }
+    }
+    let has_at = user[..ulen].contains(&b'@');
+    if !authorized && !answered_keys && !has_at {
+        // Legacy local login: any key in authorized_keys, with its profile.
+        if let Some(admin) = listed(&key) {
+            authorized = true;
+            role = admin as u64;
+            new_mode = false;
+        }
+    }
+    finish_auth(authorized, role, new_mode);
+}
+
+fn finish_auth(authorized: bool, role: u64, new_mode: bool) {
+    let c = me();
+    c.authing = false;
+    if !authorized {
+        println!("sshd: refused a public key that is not in authorized_keys");
+        auth_failure(true);
+        process();
+        grant();
+        return;
+    }
+    if !c.auth_signed {
+        let mut b = [0u8; 128];
+        let mut w = W::new(&mut b);
+        w.u8(USERAUTH_PK_OK).string(HOSTKEY).string(&c.auth_blob[..c.auth_blob_len as usize]);
+        let n = w.n;
+        send(&b[..n]);
+        process();
+        grant();
+        return;
     }
     send(&[USERAUTH_SUCCESS]);
-    c.profile = if admin { PROFILE_ADMIN } else { PROFILE_USER };
-    let _ = rt::send(c.server, NO_CAP, &Message::with(tag!("logged_in"), [c.profile]));
+    c.profile = if role != 0 { PROFILE_ADMIN } else { PROFILE_USER };
+    let user = c.auth_user;
+    let ulen = c.auth_user_len as usize;
+    let m = Message::with(tag!("logged_in"), [c.profile, new_mode as u64]);
+    let _ = rt::send_buf(c.server, NO_CAP, &m, &user[..ulen]);
+    process();
+    grant();
 }
 
 /// USERAUTH_FAILURE, or the end after too many.

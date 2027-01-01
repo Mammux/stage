@@ -115,8 +115,9 @@ fn openssh_private(seed: &[u8; 32], comment: &str) -> String {
     s
 }
 
-/// Make or reuse the keys; returns the host seed and `authorized_keys`.
-pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
+/// Make or reuse the keys; returns the host seed, `authorized_keys` and
+/// the `accounts` file.
+pub fn make(target: &Path) -> ([u8; 32], Vec<u8>, Vec<u8>) {
     println!("cargo:rerun-if-env-changed=STAGE_SSH_KEYS");
     let dir = target.join("ssh");
     fs::create_dir_all(&dir).unwrap();
@@ -127,15 +128,23 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
     fs::write(dir.join("known_hosts"), format!("[127.0.0.1]:* {}\n", public_line(&host_pub, "stage-host"))).unwrap();
 
     let mut auth = String::from("# Public keys allowed to log in to Stage. Option: stage-profile=admin|user (default user).\n");
+    let mut accounts = String::from("# Stage accounts: NAME ROLE PUBLIC_KEY_HEX (role: user|admin).\n");
     for (name, profile) in [("test_admin", "admin"), ("test_user", "user")] {
         let s = seed(&dir, name);
         let file = dir.join(format!("id_{name}"));
         if !file.exists() {
             write_private(&file, openssh_private(&s, &format!("stage-{name}")).as_bytes());
         }
-        let line = public_line(&sshcrypto::ed25519::public(&s), &format!("stage-{name}"));
+        let public = sshcrypto::ed25519::public(&s);
+        let line = public_line(&public, &format!("stage-{name}"));
         fs::write(dir.join(format!("id_{name}.pub")), line.clone() + "\n").unwrap();
         auth.push_str(&format!("stage-profile={profile} {line}\n"));
+        let account = match name {
+            "test_admin" => "admin",
+            _ => "alice",
+        };
+        let hex: String = public.iter().map(|b| format!("{b:02x}")).collect();
+        accounts.push_str(&format!("{account} {profile} {hex}\n"));
     }
     // A key that is not allowed in, for the refusal test.
     let s = seed(&dir, "test_stranger");
@@ -158,7 +167,8 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
         }
     }
     fs::write(dir.join("authorized_keys"), &auth).unwrap();
-    (host, auth.into_bytes())
+    fs::write(dir.join("accounts"), &accounts).unwrap();
+    (host, auth.into_bytes(), accounts.into_bytes())
 }
 
 /// Names that get a link host key at every build; `STAGE_LINK_NAMES`

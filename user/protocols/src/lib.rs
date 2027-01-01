@@ -31,6 +31,7 @@ pub mod peers;
 pub mod program;
 pub mod proxy;
 pub mod trace;
+pub mod users;
 pub mod wire;
 
 
