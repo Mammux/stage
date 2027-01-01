@@ -2527,15 +2527,24 @@ fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: 
     if let Some(mut stdin) = child.stdin.take() {
         let (input, ready, out, talked) = (input.to_vec(), ready.as_bytes().to_vec(), out.clone(), talked.clone());
         std::thread::spawn(move || {
-            let start = Instant::now();
-            while !out.lock().unwrap().windows(ready.len().max(1)).any(|w| w == ready.as_slice()) {
-                if start.elapsed() > Duration::from_secs(60) {
+            let wait_ready = || {
+                let start = Instant::now();
+                while !out.lock().unwrap().windows(ready.len().max(1)).any(|w| w == ready.as_slice()) {
+                    if start.elapsed() > Duration::from_secs(60) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                true
+            };
+            if let Some((port, pre, marker, talk)) = net {
+                // A host check with no command to type waits for its own
+                // marker: the console prompt can be split by a log line
+                // while the root actor is still starting devices.
+                if !pre.is_empty() && !wait_ready() {
                     talked.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if let Some((port, pre, marker, talk)) = net {
                 let _ = stdin.write_all(pre.as_bytes());
                 let _ = stdin.flush();
                 let start = Instant::now();
@@ -2547,6 +2556,9 @@ fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: 
                     let _ = stdin.flush();
                 });
                 out.lock().unwrap().extend_from_slice(report.as_bytes());
+            } else if !wait_ready() {
+                talked.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
             }
             talked.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = stdin.write_all(&input);
