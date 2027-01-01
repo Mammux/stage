@@ -37,8 +37,9 @@ changes. Quit QEMU with `Ctrl-A X`.
 ## The interactive system
 
 `demo=shell` boots the whole user-mode system: a console driver, the
-shell, the disk and file system, the network stack with an echo service,
-a web server, and telnet and SSH servers. When `stage>` appears, try:
+shell, the disk and file system, the network stack with an echo service
+and the traditional small services (discard, daytime, qotd, chargen,
+time and finger), a web server, and telnet and SSH servers. When `stage>` appears, try:
 
 ```
 stage> help
@@ -48,6 +49,7 @@ stage> run primes 25
 stage> write notes.txt hello from Stage
 stage> cat notes.txt
 stage> ping
+stage> run ping 10.0.2.2 2
 stage> mem
 ```
 

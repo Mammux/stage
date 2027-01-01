@@ -6,15 +6,21 @@ ports on 127.0.0.1 to the guest:
 
 | Host port | Guest | Service |
 |---|---|---|
-| 5555 (TCP and UDP) | 7 | echo |
+| 5555 (TCP and UDP) | 7 | echo (`echod`, RFC 862) |
 | 5556 | 80 | web server |
 | 5557 | 22 | SSH (`cargo xtask run` only) |
 | 5558 | 23 | telnet |
 | 5559 | 4433 | links from other instances (with `link=listen` only) |
 | 5560 | 5672 | the AMQP broker, once `run amqpd &` runs ([guide](amqp.md)) |
 | 5561 | 7000 | `run nc -l` |
+| 5562 (TCP and UDP) | 9 | discard (`inetd`, RFC 863) |
+| 5563 (TCP and UDP) | 13 | daytime (`inetd`, RFC 867) |
+| 5564 (TCP and UDP) | 17 | quote of the day (`inetd`, RFC 865) |
+| 5565 (TCP and UDP) | 19 | chargen (`inetd`, RFC 864) |
+| 5566 (TCP and UDP) | 37 | time (`inetd`, RFC 868) |
+| 5567 | 79 | finger (`inetd`, RFC 1288) |
 
-`STAGE_NET_PORT` moves the base port (the others follow at +1 to +6).
+`STAGE_NET_PORT` moves the base port (the others follow at +1 to +12).
 `cargo run` forwards all but SSH.
 
 ## Try it
@@ -26,9 +32,13 @@ nc localhost 5555                       # every line comes back
 curl http://127.0.0.1:5556/             # the index page from www/
 curl http://127.0.0.1:5556/stats        # web server counters
 curl -N http://127.0.0.1:5556/events    # then type `push hello` in the guest
+nc localhost 5563                       # daytime
+printf 'root\r\n' | nc localhost 5567   # finger: root, user, admin or empty
+nc localhost 5565 | head -c 512         # chargen stream
 ```
 
-In the guest shell, `ping` pings the gateway and `netstat` shows the
+In the guest shell, `ping` pings the gateway, `run ping 10.0.2.2 4`
+sends repeated ICMP echoes from a disk program, and `netstat` shows the
 stack's counters. `run nc 10.0.2.2 PORT hello` connects out to a port
 on the host (start `nc -l PORT` there first) and prints the answer. Stage cannot be pinged from the host: QEMU's user
 network does not pass pings in.

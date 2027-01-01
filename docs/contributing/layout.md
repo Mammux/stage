@@ -97,6 +97,7 @@ fs/           the copy-on-write file system
 net/          virtio-net driver and flow steering
 tcpip/        the TCP/IP stack shard: tcp.rs, tcp/rings.rs (socket rings), fring.rs
 echod/        echo service on TCP and UDP port 7
+inetd/        discard, daytime, qotd, chargen, time and finger (ports 9, 13, 17, 19, 37, 79)
 httpd/        the web server on port 80
 rng/          virtio-rng driver
 gpu/          virtio-gpu driver (2D): framebuffer, flushes, cursor plane
@@ -120,6 +121,7 @@ primes/       disk program: the first N primes
 pprimes/      disk program: the first N primes, found by a supervised team of worker actors on several harts
 notes/        disk program: notes in a directory of its own (the capability manifest example)
 nc/           disk program: a small netcat (the manifest's service("net") and listen(7000), rt::net example)
+ping/         disk program: traditional ICMP ping (manifest service("net"), rt::net::Net::ping)
 amqpd/        disk program: the AMQP 0-9-1 broker (main, broker, connection and session actors)
 amqpcat/      disk program: a client of amqpd (the manifest's service("amqp") and rt::amqp example)
 spew/         disk program: 1 MiB of output

@@ -28,11 +28,12 @@
 //! disk are read into (see `run.rs`).
 //!
 //! With a network card it starts the virtio-net driver, the TCP/IP stack
-//! shards, the echo service and web workers, each under a supervisor:
+//! shards, the echo service, the traditional small services and web
+//! workers, each under a supervisor:
 //! map the card's registers into the driver's domain, hand it the memory
 //! actor, its domain, the DMA capability, its IRQ line, wait for `#init`
 //! to answer with the MAC address, then start the shards on top (each with
-//! a frame ring to the driver), the echo service on shard 0 and a web
+//! a frame ring to the driver), `echod` and `inetd` on shard 0 and a web
 //! server (`httpd`, port 80) worker on every shard. Clients reach a shard
 //! through a badge-preserving proxy in the root domain, so their
 //! capabilities survive a shard restart. The shell gets the shards for
@@ -213,6 +214,9 @@ static mut NETSUP: Supervisor<5> = Supervisor::new(["net", "web", "web1", "web2"
 static mut SHARDSUP: Supervisor<4> = Supervisor::new(["tcpip", "tcpip1", "tcpip2", "tcpip3"]);
 /// The echo service (it re-listens when shard 0 restarts).
 static mut ECHOSUP: Supervisor<1> = Supervisor::new(["echod"]);
+/// The traditional small services (discard, daytime, qotd, chargen,
+/// time and finger), also re-listening when shard 0 restarts.
+static mut INETDSUP: Supervisor<1> = Supervisor::new(["inetd"]);
 /// The remote shell servers (SSH design, steps 3 and 6): telnet and SSH.
 static mut SRVSUP: Supervisor<2> = Supervisor::new(["telnetd", "sshd"]);
 const TELNETD: usize = 0;
@@ -299,6 +303,9 @@ fn shardsup() -> &'static mut Supervisor<4> {
 }
 fn ecosup() -> &'static mut Supervisor<1> {
     unsafe { &mut *core::ptr::addr_of_mut!(ECHOSUP) }
+}
+fn inetsup() -> &'static mut Supervisor<1> {
+    unsafe { &mut *core::ptr::addr_of_mut!(INETDSUP) }
 }
 pub fn exec() -> &'static mut Executor<4, 192> {
     unsafe { &mut *core::ptr::addr_of_mut!(EXEC) }
@@ -1081,6 +1088,7 @@ async fn start_net() -> Result<(), Error> {
     netsup().configure(SPAWN, names.register, INTENSITY, PERIOD_S * b().timebase);
     shardsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
     ecosup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
+    inetsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
     rt::supervisor::start(netsup, NET, start_net_child).await?;
     // Each shard is the stack's program in a domain of its own. The stack
     // and the echo service keep up to their listener credit of messages
@@ -1093,6 +1101,9 @@ async fn start_net() -> Result<(), Error> {
     // listener, so that one keeps GRANT. Wait until it listens, so nothing
     // it prints mixes with the shell's first prompt.
     rt::supervisor::start(ecosup, 0, start_echod_child).await?;
+    // Traditional small services on shard 0: discard (9), daytime (13),
+    // qotd (17), chargen (19), time (37) and finger (79).
+    rt::supervisor::start(inetsup, 0, start_inetd_child).await?;
     // A statistics-only capability (SSH design, step 2), as remote
     // sessions will get: it may ask, not change.
     let stats = stats_client(0, 14);
@@ -1157,6 +1168,23 @@ async fn start_echod_child(_: usize) -> Result<Child, Error> {
     match up.await {
         Ok(()) => Ok(Child { actor: echod, domain: dom, publish: NO_CAP }),
         Err(e) => Err(abandon(dom, echod, e)),
+    }
+}
+
+/// The traditional small services on shard 0: discard (9), daytime (13),
+/// quote of the day (17), chargen (19), time (37) and finger (79). Root
+/// gives it a fresh stack capability and the wall-clock epoch each start.
+async fn start_inetd_child(_: usize) -> Result<Child, Error> {
+    let (dom, inetd) = load_program_with("inetd", NET_KMEM, 0).await?;
+    let up = async {
+        let mut m = Message::with(tag!("start"), [b().timebase, crate::wall::epoch_ns()]);
+        m.caps = [net_client(0, 10), only(inetd, rights::SEND | rights::GRANT)];
+        call(inetd, &m).await?;
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(Child { actor: inetd, domain: dom, publish: NO_CAP }),
+        Err(e) => Err(abandon(dom, inetd, e)),
     }
 }
 
@@ -1369,6 +1397,7 @@ async fn after_shard_restart(k: usize) {
     restart_running(netsup, WEB + k).await;
     if k == 0 {
         restart_running(ecosup, 0).await;
+        restart_running(inetsup, 0).await;
         restart_running(srvsup, TELNETD).await;
         restart_running(srvsup, SSHD).await;
         crate::link::shard_restarted();
@@ -1386,6 +1415,11 @@ async fn restart_shard(i: usize) {
 async fn restart_echo(i: usize) {
     let r = rt::supervisor::start(ecosup, i, start_echod_child).await;
     restarted(4, i, r, ecosup().label(i), ecosup().restarts(i));
+}
+
+async fn restart_inetd(i: usize) {
+    let r = rt::supervisor::start(inetsup, i, start_inetd_child).await;
+    restarted(5, i, r, inetsup().label(i), inetsup().restarts(i));
 }
 
 /// `#ready(disk, network)`: the shell may show its prompt.
@@ -1446,9 +1480,10 @@ fn crash(d: &Delivery) {
     }
     .or_else(|| csup().index(label).map(|i| (2, i)))
     .or_else(|| shardsup().index(label).filter(|_| b().net).map(|i| (3, i)))
-    .or_else(|| ecosup().index(label).filter(|_| b().net).map(|i| (4, i)));
+    .or_else(|| ecosup().index(label).filter(|_| b().net).map(|i| (4, i)))
+    .or_else(|| inetsup().index(label).filter(|_| b().net).map(|i| (5, i)));
     let Some((which, i)) = found else {
-        return refuse(b"no such service (try blk, fs, console, shell, net, web, web1..web3, tcpip, tcpip1..tcpip3, echod, ssh)");
+        return refuse(b"no such service (try blk, fs, console, shell, net, web, web1..web3, tcpip, tcpip1..tcpip3, echod, inetd, ssh)");
     };
     if b().crash.is_some() {
         return refuse(b"busy");
@@ -1458,7 +1493,8 @@ fn crash(d: &Delivery) {
         1 => (netsup().actor(i), netsup().gave_up()),
         2 => (csup().actor(i), csup().gave_up()),
         3 => (shardsup().actor(i), shardsup().gave_up()),
-        _ => (ecosup().actor(i), ecosup().gave_up()),
+        4 => (ecosup().actor(i), ecosup().gave_up()),
+        _ => (inetsup().actor(i), inetsup().gave_up()),
     };
     if actor == NO_CAP || gave_up {
         return refuse(b"it is not running");
@@ -1573,6 +1609,23 @@ pub fn handle(d: &'static Delivery) {
         }
         Event::GaveUp(i, why) => {
             println!("root: {} went down ({}) too often: giving up on it", ecosup().label(i), down::name(why));
+            if let Some((_, _, k)) = b.crash.take() {
+                let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
+            }
+            return;
+        }
+        Event::None => {}
+    }
+    match inetsup().handle(d) {
+        Event::Restart(i, why) => {
+            println!("root: {} went down ({}), restarting it", inetsup().label(i), down::name(why));
+            if exec().spawn(restart_inetd(i)).is_err() {
+                println!("root: no room to restart {}", inetsup().label(i));
+            }
+            return;
+        }
+        Event::GaveUp(i, why) => {
+            println!("root: {} went down ({}) too often: giving up on it", inetsup().label(i), down::name(why));
             if let Some((_, _, k)) = b.crash.take() {
                 let _ = rt::send_buf(k, NO_CAP, &Message::new(tag!("failed")), b"restarted too often: the supervisor gave up");
             }

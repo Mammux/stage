@@ -55,8 +55,9 @@ pub const SERVICES: &[&str] = &["net", "amqp"];
 pub const PROVIDED: &[&str] = &["amqp"];
 
 /// TCP ports the system serves itself, which no program may listen on:
-/// echo, SSH, telnet, the web server and links.
-pub const SYSTEM_PORTS: &[u16] = &[7, 22, 23, 80, 4433];
+/// echo, the traditional small services, SSH, telnet, the web server and
+/// links.
+pub const SYSTEM_PORTS: &[u16] = &[7, 9, 13, 17, 19, 22, 23, 37, 79, 80, 4433];
 
 /// Whether the root actor lets a program listen on `port`.
 pub fn listen_allowed(port: u16) -> bool {
@@ -310,6 +311,7 @@ mod tests {
     fn ports_programs_may_listen_on() {
         assert!(listen_allowed(5672) && listen_allowed(1024) && listen_allowed(65535));
         assert!(!listen_allowed(80) && !listen_allowed(1023) && !listen_allowed(4433));
+        assert!([9, 13, 17, 19, 37, 79].into_iter().all(|p| !listen_allowed(p)));
     }
 
     #[test]
