@@ -100,6 +100,27 @@ impl Spawn {
         self.call(SpawnRequest::Quota { kind, amount, domain }).await.map(drop)
     }
 
+    /// More CPU time for `domain` (needs BANK).
+    pub async fn grant(self, domain: CapSlot, ms: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Grant { ms, domain }).await.map(drop)
+    }
+
+    /// Suspend `domain` explicitly until `resume` (needs BANK).
+    pub async fn suspend(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Suspend { domain }).await.map(drop)
+    }
+
+    /// Clear an explicit suspend on `domain` (needs BANK).
+    pub async fn resume(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Resume { domain }).await.map(drop)
+    }
+
+    /// Set `domain`'s scheduling class (`abi::sched`), and its slice if
+    /// nonzero (needs BANK).
+    pub async fn context(self, domain: CapSlot, class: u64, slice_ms: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Context { class, slice_ms, domain }).await.map(drop)
+    }
+
     /// Destroy `domain` (needs BANK).
     pub async fn kill(self, domain: CapSlot) -> Result<(), Error> {
         self.call(SpawnRequest::Kill { domain }).await.map(drop)

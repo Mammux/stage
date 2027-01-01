@@ -22,7 +22,10 @@ when a change leaves something out or an idea for later comes up.
 * The kernel console and IRQ line actors use device registers directly
   from S-mode.
 * No resumable preemption: a handler that overruns its slice is killed,
-  not suspended. The banker cannot `#suspend` a domain.
+  not suspended. Explicit `#suspend` parks actors between handlers.
+* Scheduling classes are coarse (`NORMAL`, `LATENCY`, `BATCH`, `IDLE`)
+  and latency gets at most four picks in a row; there is no
+  period/bandwidth reservation or priority inheritance.
 * Reference counting does not collect cycles: actors that hold
   capabilities to each other live until stopped.
 * Home harts are per domain, so a program cannot pin its own workers to

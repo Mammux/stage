@@ -96,6 +96,30 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 _ => Err(Error::BadCap),
             },
+            t if t == tag!("suspend") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.suspend_explicit();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("resume") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.resume_explicit();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("context") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.set_class(d[0]);
+                    if d[1] != 0 {
+                        dom.set_slice(d[1]);
+                    }
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
             // `#name` with a domain capability (MAP) and the name as
             // payload: what the system monitor calls the domain.
             t if t == tag!("name") => match &env.caps[0] {

@@ -336,6 +336,18 @@ pub mod bank {
     pub const SLICE_MAX_MS: u64 = 1000;
 }
 
+/// Scheduling classes set with spawn `#context`.
+pub mod sched {
+    /// Normal round-robin work (the default).
+    pub const NORMAL: u64 = 0;
+    /// Wake-to-run priority: its actors are picked before normal ones.
+    pub const LATENCY: u64 = 1;
+    /// Background work: at most 4 messages per pick instead of 16.
+    pub const BATCH: u64 = 2;
+    /// Idle work: one message per pick.
+    pub const IDLE: u64 = 3;
+}
+
 /// The spawn actor.
 pub mod spawn {
     /// The badge on a spawn capability that may only start actors in a

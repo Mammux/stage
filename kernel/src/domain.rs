@@ -11,7 +11,7 @@
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use abi::layout::{IMAGE_BASE, RECV_BASE, STACK_BASE, STACK_SIZE, STACK_STRIDE};
 use abi::{Delivery, ImageHeader, IMAGE_MAGIC};
@@ -60,9 +60,12 @@ pub struct Domain {
     /// Set once the banker has been told about the quota running out;
     /// cleared when memory comes back.
     kmem_warned: AtomicBool,
-    /// Out of CPU: the domain's actors are parked instead of run.
-    pub suspended: AtomicBool,
+    /// Suspension bits: out of CPU budget or explicitly suspended. The
+    /// domain's actors are parked instead of run while any bit is set.
+    suspend: AtomicU32,
     parked: Mutex<Vec<ActorId>>,
+    /// Scheduling class (`abi::sched`).
+    class: AtomicU8,
     /// Actors created in the domain (for `#kill`).
     pub actors: Mutex<Vec<ActorId>>,
     /// Whether the event trace records this domain's sends (milestone 8).
@@ -116,8 +119,9 @@ impl Domain {
             name: Mutex::new([0; abi::snapshot::NAME]),
             grants: AtomicU32::new(0),
             kmem_warned: AtomicBool::new(false),
-            suspended: AtomicBool::new(false),
+            suspend: AtomicU32::new(0),
             parked: Mutex::new(Vec::new()),
+            class: AtomicU8::new(abi::sched::NORMAL as u8),
             actors: Mutex::new(Vec::new()),
             traced: AtomicBool::new(true),
             dead: AtomicBool::new(false),
@@ -156,7 +160,7 @@ impl Domain {
         use abi::snapshot as s;
         let clamp = |v: i64| if v == i64::MAX { s::UNLIMITED32 } else { v.clamp(0, u32::MAX as i64 - 1) as u32 };
         let mut flags = 0;
-        if self.suspended.load(Relaxed) {
+        if self.is_suspended() {
             flags |= s::SUSPENDED;
         }
         if self.traced.load(Relaxed) {
@@ -352,7 +356,8 @@ impl Domain {
             return;
         }
         let left = self.cpu_left.fetch_sub(ticks as i64, SeqCst) - ticks as i64;
-        if left <= 0 && !self.suspended.swap(true, SeqCst) {
+        const CPU_BIT: u32 = 1;
+        if left <= 0 && self.suspend.fetch_or(CPU_BIT, SeqCst) & CPU_BIT == 0 {
             self.tell_banker(abi::tag!("exhausted"), [abi::bank::CPU, used, 0], true);
         }
     }
@@ -430,6 +435,44 @@ impl Domain {
         self.caps.lock().set_limit(limit);
     }
 
+    /// The domain's scheduling class (`abi::sched`).
+    pub fn class(&self) -> u8 {
+        self.class.load(Relaxed)
+    }
+
+    /// Set the scheduling class; values outside `abi::sched` clamp to NORMAL.
+    pub fn set_class(&self, class: u64) {
+        let c = match class {
+            x if x == abi::sched::LATENCY => abi::sched::LATENCY,
+            x if x == abi::sched::BATCH => abi::sched::BATCH,
+            x if x == abi::sched::IDLE => abi::sched::IDLE,
+            _ => abi::sched::NORMAL,
+        };
+        self.class.store(c as u8, Relaxed);
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.suspend.load(SeqCst) != 0
+    }
+
+    /// Explicit suspension (`#suspend`), separate from CPU exhaustion.
+    pub fn suspend_explicit(&self) {
+        self.suspend.fetch_or(2, SeqCst);
+    }
+
+    /// Clear an explicit `#suspend` (a CPU-exhausted domain stays parked).
+    pub fn resume_explicit(&self) {
+        let parked = {
+            let mut p = self.parked.lock();
+            let bits = self.suspend.fetch_and(!2, SeqCst) & !2;
+            if bits == 0 { core::mem::take(&mut *p) } else { Vec::new() }
+        };
+        let hart = sched::current();
+        for id in parked {
+            sched::enqueue(hart, id, sched::Place::Back, self.home(), self.class());
+        }
+    }
+
     pub fn fault(self: &Arc<Self>, kind: u64, actor: ActorId, addr: u64) {
         self.tell_banker(abi::tag!("fault"), [kind, actor.index as u64, addr], false);
     }
@@ -455,12 +498,12 @@ impl Domain {
         if self.cpu_left.load(SeqCst) > 0 {
             let parked = {
                 let mut p = self.parked.lock();
-                self.suspended.store(false, SeqCst);
-                core::mem::take(&mut *p)
+                let bits = self.suspend.fetch_and(!1, SeqCst) & !1;
+                if bits == 0 { core::mem::take(&mut *p) } else { Vec::new() }
             };
             let hart = sched::current();
             for id in parked {
-                sched::enqueue(hart, id, sched::Place::Back, self.home());
+                sched::enqueue(hart, id, sched::Place::Back, self.home(), self.class());
             }
         }
     }
@@ -469,11 +512,11 @@ impl Domain {
     /// Running. If the domain is suspended, the actor is parked (it stays
     /// Queued, so senders do not queue it again) and true is returned.
     pub fn park(&self, a: &actor::Actor) -> bool {
-        if !self.suspended.load(SeqCst) {
+        if !self.is_suspended() {
             return false;
         }
         let mut p = self.parked.lock();
-        if !self.suspended.load(SeqCst) {
+        if !self.is_suspended() {
             return false;
         }
         a.status.store(actor::Status::Queued as u8, SeqCst);

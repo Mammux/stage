@@ -23,6 +23,13 @@ crate::messages! {
         Actor("actor") { word entry @ 0, word state @ 1, word bound @ 2, cap domain @ 0 },
         /// More CPU time for a domain (needs BANK).
         Grant("grant") { word ms @ 0, cap domain @ 0 },
+        /// Explicitly suspend a domain between handlers (needs BANK).
+        Suspend("suspend") { cap domain @ 0 },
+        /// Clear an explicit suspension (needs BANK).
+        Resume("resume") { cap domain @ 0 },
+        /// Set the scheduling class (`abi::sched`) and optionally the
+        /// handler slice in milliseconds (needs BANK).
+        Context("context") { word class @ 0, word slice_ms @ 1, cap domain @ 0 },
         /// Destroy a domain (needs BANK).
         Kill("kill") { cap domain @ 0 },
         /// Record what the program in `domain` was granted
@@ -131,6 +138,12 @@ mod tests {
         assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("granted"), 0x8000_0021, CapSlot(4)));
         let w = SpawnRequest::Quota { kind: abi::bank::CAPS, amount: 24, domain: CapSlot(4) }.encode();
         assert_eq!((w.message.tag, w.message.data, w.message.caps[0]), (tag!("quota"), [abi::bank::CAPS, 24, 0, 0, 0], CapSlot(4)));
+        let w = SpawnRequest::Suspend { domain: CapSlot(4) }.encode();
+        assert_eq!((w.message.tag, w.message.caps[0]), (tag!("suspend"), CapSlot(4)));
+        let w = SpawnRequest::Resume { domain: CapSlot(4) }.encode();
+        assert_eq!((w.message.tag, w.message.caps[0]), (tag!("resume"), CapSlot(4)));
+        let w = SpawnRequest::Context { class: abi::sched::LATENCY, slice_ms: 5, domain: CapSlot(4) }.encode();
+        assert_eq!((w.message.tag, w.message.data[0], w.message.data[1], w.message.caps[0]), (tag!("context"), abi::sched::LATENCY, 5, CapSlot(4)));
         let w = MemoryRequest::BufStats { domain: CapSlot(5) }.encode();
         assert_eq!((w.message.tag, w.message.caps[0]), (tag!("bufstats"), CapSlot(5)));
         let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();

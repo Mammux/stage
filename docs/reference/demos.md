@@ -19,6 +19,7 @@ runs every demo that needs no typing or network in one boot.
 | `user` | the root actor in U-mode checks forged slots, bad pointers, mint, keep, reply forwarding, `#broken`, buffers and a shared ring between two domains |
 | `bench` | ask round trips between user actors |
 | `banker` | slices, budgets, `#exhausted`, `Full` and `#writable`, the kernel-memory quota |
+| `schedule` | spawn `#context` classes, latency priority over normal work, explicit `#suspend`/`#resume` |
 | `proxy` | monitor, intention and scheduler proxies |
 | `revoke` | caretakers, transitive membrane revocation and the capability-slot quota |
 | `supervise` | a supervisor and a name server |

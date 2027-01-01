@@ -15,7 +15,9 @@ change both together.
 | `#actor(entry, state, bound)` | a domain capability with SPAWN | `#actor` + an actor capability (SEND, GRANT, KILL) |
 | `#stop` | an actor capability with KILL | `#ok` |
 | `#monitor` | an actor capability | later `#down(reason)` on the continuation, at once if already dead |
-| `#grant(ms)` | a domain capability with BANK | resumes a suspended domain |
+| `#grant(ms)` | a domain capability with BANK | adds CPU time and resumes a budget-exhausted domain (unless explicitly suspended) |
+| `#suspend` / `#resume` | a domain capability with BANK | explicit suspension between handlers; `#resume` clears only the explicit bit |
+| `#context(class, slice_ms)` | a domain capability with BANK | sets the scheduling class (`abi::sched::NORMAL`, `LATENCY`, `BATCH`, `IDLE`) and slice if nonzero |
 | `#quota(kind, amount)` | a domain capability with BANK | sets a domain quota: `abi::bank::CAPS` limits live capability slots (0 restores the hard limit); `#ok` or `#error(BadCap)` |
 | `#kill` | a domain capability with BANK | destroys the domain and its children |
 | `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
