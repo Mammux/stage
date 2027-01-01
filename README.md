@@ -7,6 +7,17 @@ TCP/IP stack, a copy-on-write file system and an SSH server, is user-mode
 actors that hold only the capabilities they were given. The reference target
 is QEMU's `virt` machine with 4 harts.
 
+<p align="center">
+  <img src="docs/images/gallery.png" alt="Stage's terminal shell and widget gallery" width="80%">
+</p>
+<p align="center"><em>Stage's compositor: a terminal shell beside the widget gallery, all user-mode actors.</em></p>
+
+<p align="center">
+  <img src="docs/images/clock.png" alt="Stage's terminal and clock app" width="48%">
+  <img src="docs/images/monitor.png" alt="Stage's system monitor showing harts, domains and message flows" width="48%">
+</p>
+<p align="center"><em>Left: the terminal and clock app. Right: the system monitor with live hart, domain and message-flow data.</em></p>
+
 ## Quick start
 
 Needs Rust 1.88 or newer (via `rustup`) and `qemu-system-riscv64` with
@@ -15,13 +26,15 @@ OpenSBI (`apt install qemu-system-misc opensbi` on Ubuntu).
 ```sh
 cargo run                                  # every non-interactive demo on 4 harts, then exit
 cargo xtask run --args demo=shell          # the interactive system
+cargo xtask run --gui                      # the graphical desktop (terminal, clock, monitor, gallery)
 ```
 
-At the `stage>` prompt, try `help`, `ls`, `run primes 25` and `ping`. From
-another terminal, `nc localhost 5555` reaches the echo service,
-`curl http://127.0.0.1:5556/` the web server, `nc localhost 5563` the
-daytime service, and `ssh -p 5557 stage@127.0.0.1` the SSH server. More
-in [getting started](docs/guide/getting-started.md).
+At the `stage>` prompt, try `help`, `ls`, `run primes 25` and `ping`. In the
+graphical desktop's terminal window, try `run clock &`, `run monitor &` and
+`run gallery &`. From another terminal, `nc localhost 5555` reaches the
+echo service, `curl http://127.0.0.1:5556/` the web server, `nc localhost
+5563` the daytime service, and `ssh -p 5557 stage@127.0.0.1` the SSH
+server. More in [getting started](docs/guide/getting-started.md).
 
 ## Status
 

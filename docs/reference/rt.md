@@ -402,13 +402,13 @@ or `Gone`.
 
 | | |
 |---|---|
-| `declare_queue(name, flags)` | `(messages, consumers)`; flags `QUEUE_PASSIVE`, `QUEUE_EXCLUSIVE`, `QUEUE_AUTO_DELETE` |
-| `declare_exchange(name, kind, passive)`, `delete_exchange`, `delete_queue`, `purge`, `bind(queue, exchange, key)`, `unbind` | as in AMQP |
-| `publish(exchange, key, body, mandatory)` | sends the body (up to 64 KiB, `MAX_BODY`) in 2 KiB pieces; answers `Published { queues, returned }` once the broker has it |
+| `declare_queue(name, flags)` | `(messages, consumers)`; flags `QUEUE_PASSIVE`, `QUEUE_EXCLUSIVE`, `QUEUE_AUTO_DELETE`, `QUEUE_DURABLE` (not with exclusive or auto-delete) |
+| `declare_exchange(name, kind, passive)`, `declare_exchange_durable(name, kind, passive, durable)`, `delete_exchange`, `delete_queue`, `purge`, `bind(queue, exchange, key)`, `unbind` | as in AMQP; durable exchanges, queues and bindings survive a broker restart |
+| `publish(exchange, key, body, mandatory)`, `publish_persistent(exchange, key, body, mandatory)` | sends the body (up to 64 KiB, `MAX_BODY`) in 2 KiB pieces; answers `Published { queues, returned }` once the broker has it, and for a persistent message taken by a durable queue once the snapshot is committed |
 | `consume(queue, prefetch, no_ack)` | a consumer number; its messages come to the `Inbox` |
 | `cancel(consumer)`, `get(queue)` | `get` answers `Got { tag, length, redelivered, remaining }`, its body coming to the inbox for consumer `GET` |
-| `ack(tag, multiple)`, `nack(tag, multiple, requeue)` | one-way |
-| `bye()` | end the session; unacknowledged messages go back |
+| `ack(tag, multiple)`, `nack(tag, multiple, requeue)` | one-way; a change to persistent messages in durable queues starts a snapshot in the background |
+| `bye()` | end the session; unacknowledged messages go back (and, if persistent in durable queues, the answer waits for the snapshot) |
 | `Inbox<N>`: `attach(&amqp)`, `take(d)`, `next(buf)`, `ready()`, `cancelled()`, `ended()` | keeps whole messages for a task; `next` gives credit back for the events a message took. Make `N` `INBOX` (64 KiB and headers), which holds whatever the session may send before it waits |
 
 ## Links to other instances (`rt::bridge`)

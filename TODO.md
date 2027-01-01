@@ -111,8 +111,12 @@ when a change leaves something out or an idea for later comes up.
 
 ## AMQP
 
-* In memory only: no durable queues or persistent messages, so a
-  restart of `amqpd` loses everything.
+* Durability is one snapshot file, `data/amqpd/state`, rewritten in full
+  after every durable change; there is no journal, so a burst of durable
+  changes rewrites the snapshot once per settled generation. Only
+  durable exchanges, queues and bindings and persistent messages in
+  durable queues are saved; durable declarations of an existing object
+  do not change its stored flags.
 * No virtual hosts besides `/`, no transactions (`tx.*`), no `headers`
   exchange, no exchange-to-exchange bindings, no TLS, and PLAIN login
   only, with passwords in clear in `data/amqpd/users`.

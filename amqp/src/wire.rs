@@ -501,6 +501,33 @@ pub fn check_properties(p: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// A message's `delivery_mode` property (2: persistent), if it has one.
+pub fn delivery_mode(p: &[u8]) -> Option<u8> {
+    let mut r = Reader::new(p);
+    let flags = r.u16().ok()?;
+    for bit in (2..16).rev() {
+        if flags & 1 << bit == 0 {
+            continue;
+        }
+        match 1u16 << bit {
+            prop::HEADERS => {
+                r.table().ok()?;
+            }
+            prop::DELIVERY_MODE => return r.u8().ok(),
+            prop::PRIORITY => {
+                r.u8().ok()?;
+            }
+            prop::TIMESTAMP => {
+                r.u64().ok()?;
+            }
+            _ => {
+                r.shortstr().ok()?;
+            }
+        }
+    }
+    None
+}
+
 /// Properties with only a content type and a delivery mode (for clients
 /// and tests); `out` gets flags and fields.
 pub fn simple_properties(w: &mut Writer, content_type: Option<&[u8]>, delivery_mode: Option<u8>) {

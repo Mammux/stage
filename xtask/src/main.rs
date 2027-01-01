@@ -816,6 +816,49 @@ fn storage_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     (ok1 && ok3, out)
 }
 
+/// AMQP durability: two boots on the same writable disk. The first makes
+/// durable exchanges, queues, bindings and persistent messages; the
+/// second checks that only those survived and that the unacknowledged
+/// message came back redelivered.
+fn amqp_durable_setup(port: u16, _: &mut dyn FnMut(&[u8])) -> String {
+    match amqp::durable_setup(amqp_port(port)) {
+        Ok(s) => s,
+        Err(e) => format!("host: amqp durable setup failed: {e}\n"),
+    }
+}
+
+fn amqp_durable_verify(port: u16, _: &mut dyn FnMut(&[u8])) -> String {
+    match amqp::durable_verify(amqp_port(port)) {
+        Ok(s) => s,
+        Err(e) => format!("host: amqp durable verify failed: {e}\n"),
+    }
+}
+
+fn amqp_durable_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
+    let disk = root().join(format!("target/amqp-durable-{smp}.img"));
+    std::fs::copy(root().join("target/disk.img"), &disk).expect("copy the disk image");
+    let limit = Duration::from_secs(t.secs);
+    let run = |pre: &'static str, marker: &'static str, talk: Talk| {
+        let port = free_port();
+        let cmd = qemu(k, smp, boot, port, None, Some(&disk));
+        run_until(cmd, limit, b"exit\n", "stage> ", Some((port, pre, marker, talk)), None)
+    };
+    let (ok1, out1) = run("run amqpd &\n", "amqpd: listening on tcp port 5672", amqp_durable_setup);
+    let (ok2, out2) = run("run amqpd &\n", "amqpd: listening on tcp port 5672", amqp_durable_verify);
+    let _ = std::fs::remove_file(&disk);
+    let mut report = String::new();
+    let mut check = |what: &str, ok: bool| report.push_str(&format!("host: amqp durable: {what}{}\n", if ok { "" } else { " FAILED" }));
+    check("setup ok", out1.contains("host: amqp durable: setup ok"));
+    check("recovered 1 durable queue(s), 2 message(s)", out2.contains("amqpd: recovered 1 durable queue(s), 2 message(s)"));
+    check("durable queue held 2 messages", out2.contains("host: amqp durable: durable queue held 2 messages"));
+    check("non-durable queue gone", out2.contains("host: amqp durable: non-durable queue gone"));
+    check("two redelivered and three kept", out2.contains("host: amqp durable: two redelivered and three kept"));
+    check("acknowledged message gone", out2.contains("host: amqp durable: acknowledged message gone"));
+    check("binding survived with four", out2.contains("host: amqp durable: binding survived with four"));
+    let out = format!("{out1}\n----- second boot -----\n{out2}\n{report}");
+    (ok1 && ok2, out)
+}
+
 /// Milestone 8: the trace of `run hello` shows the causal chain from the
 /// UART interrupt to the disk read to the reply.
 fn check_trace(out: &str) -> Result<String, String> {
@@ -2216,6 +2259,16 @@ const TESTS: &[Test] = &[
         check: None,
         net: Some(("", "stage> ", amqp_check)),
     },
+    // AMQP durability across a broker restart (two boots on one disk).
+    Test {
+        args: "demo=shell amqpdurable",
+        secs: 90,
+        input: no_input,
+        expect: "host: amqp durable: setup ok|amqpd: recovered 1 durable queue(s), 2 message(s)|host: amqp durable: durable queue held 2 messages|host: amqp durable: non-durable queue gone|host: amqp durable: two redelivered and three kept|host: amqp durable: acknowledged message gone|host: amqp durable: binding survived with four|host: amqp durable: recovered 1 durable queue(s), 2 message(s)",
+        ready: "stage> ",
+        check: None,
+        net: None,
+    },
     // SSH design, step 1: two session shells with the user profile beside
     // the console shell, ended by exit and by killing their domains.
     Test { args: "demo=sessions", secs: 90, input: no_input, expect: "sessions: all|console shell still answers", ready: "", check: None, net: None },
@@ -2359,7 +2412,9 @@ fn main() {
                     // A test whose arguments say `load=raw` gets the card on
                     // a socket of its own (named after the port).
                     let raw = args.contains("load=raw").then(|| raw_test_socket(port));
-                    let (ok, out) = if args.contains("disk=keep") {
+                    let (ok, out) = if args.contains("amqpdurable") {
+                        amqp_durable_test(&k, smp, &boot, t)
+                    } else if args.contains("disk=keep") {
                         storage_test(&k, smp, &boot, t)
                     } else if args.starts_with("demo=rwindow") {
                         rwindow_test(&k, smp, &boot)

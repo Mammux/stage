@@ -38,7 +38,7 @@ pub const UNACKED: usize = 4096;
 /// A consumer's credit when its channel asked for prefetch 0.
 pub const DEFAULT_PREFETCH: u16 = 256;
 
-const NIL: u32 = u32::MAX;
+pub(crate) const NIL: u32 = u32::MAX;
 /// No consumer (a `basic.get`).
 pub const NO_CONSUMER: u16 = u16::MAX;
 
@@ -122,36 +122,38 @@ impl Kind {
 }
 
 #[derive(Clone, Copy)]
-struct Exchange {
-    used: bool,
-    builtin: bool,
-    kind: Kind,
-    name: Name,
+pub(crate) struct Exchange {
+    pub(crate) used: bool,
+    pub(crate) builtin: bool,
+    pub(crate) durable: bool,
+    pub(crate) kind: Kind,
+    pub(crate) name: Name,
 }
 
 #[derive(Clone, Copy)]
-struct Queue {
-    used: bool,
-    gen: u16,
+pub(crate) struct Queue {
+    pub(crate) used: bool,
+    pub(crate) gen: u16,
+    pub(crate) durable: bool,
     /// For an exclusive queue, its owner.
-    owner: Option<Owner>,
-    auto_delete: bool,
+    pub(crate) owner: Option<Owner>,
+    pub(crate) auto_delete: bool,
     /// Whether it ever had a consumer (auto-delete waits for one).
-    had_consumer: bool,
-    head: u32,
-    tail: u32,
-    len: u32,
+    pub(crate) had_consumer: bool,
+    pub(crate) head: u32,
+    pub(crate) tail: u32,
+    pub(crate) len: u32,
     /// Where round robin starts looking for the next consumer.
-    rr: u16,
-    name: Name,
+    pub(crate) rr: u16,
+    pub(crate) name: Name,
 }
 
 #[derive(Clone, Copy)]
-struct Binding {
-    used: bool,
-    exchange: u16,
-    queue: u16,
-    key: Name,
+pub(crate) struct Binding {
+    pub(crate) used: bool,
+    pub(crate) exchange: u16,
+    pub(crate) queue: u16,
+    pub(crate) key: Name,
 }
 
 #[derive(Clone, Copy)]
@@ -167,33 +169,35 @@ struct Consumer {
 }
 
 #[derive(Clone, Copy)]
-struct Entry {
-    handle: Handle,
-    next: u32,
-    redelivered: bool,
+pub(crate) struct Entry {
+    pub(crate) handle: Handle,
+    pub(crate) next: u32,
+    pub(crate) redelivered: bool,
+    pub(crate) persistent: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Unacked {
-    handle: Handle,
-    next: u32,
-    tag: u64,
-    queue: u16,
-    queue_gen: u16,
-    consumer: u16,
-    consumer_gen: u16,
+pub(crate) struct Unacked {
+    pub(crate) handle: Handle,
+    pub(crate) next: u32,
+    pub(crate) tag: u64,
+    pub(crate) queue: u16,
+    pub(crate) queue_gen: u16,
+    pub(crate) consumer: u16,
+    pub(crate) consumer_gen: u16,
+    pub(crate) persistent: bool,
 }
 
 #[derive(Clone, Copy)]
-struct Chan {
+pub(crate) struct Chan {
     open: bool,
     /// `channel.flow`: deliveries paused.
     paused: bool,
     prefetch: u16,
     next_tag: u64,
     /// Unacknowledged deliveries, oldest (lowest tag) first.
-    head: u32,
-    tail: u32,
+    pub(crate) head: u32,
+    pub(crate) tail: u32,
 }
 
 const CHAN: Chan = Chan { open: false, paused: false, prefetch: 0, next_tag: 1, head: NIL, tail: NIL };
@@ -236,36 +240,39 @@ pub struct Got {
 /// The broker: `M` is the number of chunks in the message store (the
 /// most messages that can exist).
 pub struct Broker<const M: usize> {
-    exchanges: [Exchange; MAX_EXCHANGES],
-    queues: [Queue; MAX_QUEUES],
-    bindings: [Binding; MAX_BINDINGS],
+    pub(crate) exchanges: [Exchange; MAX_EXCHANGES],
+    pub(crate) queues: [Queue; MAX_QUEUES],
+    pub(crate) bindings: [Binding; MAX_BINDINGS],
     consumers: [Consumer; MAX_CONSUMERS],
-    entries: [Entry; ENTRIES],
-    free_entry: u32,
-    entries_used: u32,
-    unacked: [Unacked; UNACKED],
-    free_unacked: u32,
-    unacked_used: u32,
-    chans: [[Chan; MAX_CHANNELS]; MAX_OWNERS],
-    refs: [u16; M],
+    pub(crate) entries: [Entry; ENTRIES],
+    pub(crate) free_entry: u32,
+    pub(crate) entries_used: u32,
+    pub(crate) unacked: [Unacked; UNACKED],
+    pub(crate) free_unacked: u32,
+    pub(crate) unacked_used: u32,
+    pub(crate) chans: [[Chan; MAX_CHANNELS]; MAX_OWNERS],
+    pub(crate) refs: [u16; M],
     /// Queues that may have something to deliver.
     dirty: [u64; MAX_QUEUES / 64],
     /// Queues whose consumer's owner could not take a delivery: tried
     /// again on the next pump.
     retry: [u64; MAX_QUEUES / 64],
     /// Numbers for server-named queues and consumer tags.
-    serial: u64,
+    pub(crate) serial: u64,
     /// For requeueing in order: the entry each queue last took back in
     /// this operation.
     cursor: [u32; MAX_QUEUES],
+    /// Persistent state (durable exchanges, queues, bindings or messages)
+    /// changed since the flag was last taken.
+    pub(crate) durable_dirty: bool,
 }
 
-const EXCHANGE: Exchange = Exchange { used: false, builtin: false, kind: Kind::Direct, name: Name::EMPTY };
-const QUEUE: Queue = Queue { used: false, gen: 0, owner: None, auto_delete: false, had_consumer: false, head: NIL, tail: NIL, len: 0, rr: 0, name: Name::EMPTY };
-const BINDING: Binding = Binding { used: false, exchange: 0, queue: 0, key: Name::EMPTY };
+pub(crate) const EXCHANGE: Exchange = Exchange { used: false, builtin: false, durable: false, kind: Kind::Direct, name: Name::EMPTY };
+pub(crate) const QUEUE: Queue = Queue { used: false, gen: 0, durable: false, owner: None, auto_delete: false, had_consumer: false, head: NIL, tail: NIL, len: 0, rr: 0, name: Name::EMPTY };
+pub(crate) const BINDING: Binding = Binding { used: false, exchange: 0, queue: 0, key: Name::EMPTY };
 const CONSUMER: Consumer = Consumer { used: false, gen: 0, owner: 0, channel: 0, queue: 0, exclusive: false, credit: 0, tag: Name::EMPTY };
-const ENTRY: Entry = Entry { handle: Handle(0), next: NIL, redelivered: false };
-const UNACK: Unacked = Unacked { handle: Handle(0), next: NIL, tag: 0, queue: 0, queue_gen: 0, consumer: 0, consumer_gen: 0 };
+pub(crate) const ENTRY: Entry = Entry { handle: Handle(0), next: NIL, redelivered: false, persistent: false };
+pub(crate) const UNACK: Unacked = Unacked { handle: Handle(0), next: NIL, tag: 0, queue: 0, queue_gen: 0, consumer: 0, consumer_gen: 0, persistent: false };
 
 /// The exchanges every broker has.
 const BUILTIN: [(&[u8], Kind); 4] = [(b"", Kind::Direct), (b"amq.direct", Kind::Direct), (b"amq.fanout", Kind::Fanout), (b"amq.topic", Kind::Topic)];
@@ -320,6 +327,7 @@ impl<const M: usize> Broker<M> {
         self.dirty = [0; MAX_QUEUES / 64];
         self.retry = [0; MAX_QUEUES / 64];
         self.serial = 0;
+        self.durable_dirty = false;
         self.free_entry = NIL;
         for i in (0..ENTRIES).rev() {
             self.entries[i] = Entry { next: self.free_entry, ..ENTRY };
@@ -333,8 +341,13 @@ impl<const M: usize> Broker<M> {
         self.entries_used = 0;
         self.unacked_used = 0;
         for (i, (n, k)) in BUILTIN.iter().enumerate() {
-            self.exchanges[i] = Exchange { used: true, builtin: true, kind: *k, name: Name::new(n).unwrap() };
+            self.exchanges[i] = Exchange { used: true, builtin: true, durable: true, kind: *k, name: Name::new(n).unwrap() };
         }
+    }
+
+    /// Whether the persistent state changed since the last call.
+    pub fn take_durable_dirty(&mut self) -> bool {
+        core::mem::replace(&mut self.durable_dirty, false)
     }
 
     // ---- Counting --------------------------------------------------------
@@ -468,10 +481,16 @@ impl<const M: usize> Broker<M> {
 
     // ---- Exchanges -------------------------------------------------------
 
-    /// `exchange.declare`. 403 for a new `amq.` name, 406 for one that
-    /// exists with another type, 404 for a passive one that does not
-    /// exist, 503 for an unknown type, 506 with no room.
+    /// `exchange.declare` (non-durable). 403 for a new `amq.` name, 406
+    /// for one that exists with another type, 404 for a passive one that
+    /// does not exist, 503 for an unknown type, 506 with no room.
     pub fn declare_exchange(&mut self, name: &[u8], kind: &[u8], passive: bool) -> Result<(), u16> {
+        self.declare_exchange_with(name, kind, passive, false)
+    }
+
+    /// `exchange.declare`, with `durable`: the exchange survives a broker
+    /// restart if `durable`.
+    pub fn declare_exchange_with(&mut self, name: &[u8], kind: &[u8], passive: bool, durable: bool) -> Result<(), u16> {
         if let Some(e) = self.exchange(name) {
             if !passive && Kind::parse(kind) != Some(self.exchanges[e].kind) {
                 return Err(code::PRECONDITION_FAILED);
@@ -486,7 +505,10 @@ impl<const M: usize> Broker<M> {
         }
         let kind = Kind::parse(kind).ok_or(code::COMMAND_INVALID)?;
         let slot = self.exchanges.iter().position(|e| !e.used).ok_or(code::RESOURCE_ERROR)?;
-        self.exchanges[slot] = Exchange { used: true, builtin: false, kind, name: Name::new(name).ok_or(code::SYNTAX_ERROR)? };
+        self.exchanges[slot] = Exchange { used: true, builtin: false, durable, kind, name: Name::new(name).ok_or(code::SYNTAX_ERROR)? };
+        if durable {
+            self.durable_dirty = true;
+        }
         Ok(())
     }
 
@@ -506,17 +528,30 @@ impl<const M: usize> Broker<M> {
                 *b = BINDING;
             }
         }
+        if self.exchanges[e].durable {
+            self.durable_dirty = true;
+        }
         self.exchanges[e] = EXCHANGE;
         Ok(())
     }
 
     // ---- Queues ----------------------------------------------------------
 
-    /// `queue.declare` for `owner`: the queue's name (made up for an
-    /// empty one), its messages and its consumers. 404 for a passive one
-    /// that does not exist, 405 for another owner's exclusive queue, 403
-    /// for a new `amq.` name, 506 with no room.
+    /// `queue.declare` for `owner` (non-durable): the queue's name (made
+    /// up for an empty one), its messages and its consumers. 404 for a
+    /// passive one that does not exist, 405 for another owner's exclusive
+    /// queue, 403 for a new `amq.` name, 506 with no room.
     pub fn declare_queue(&mut self, owner: Owner, name: &[u8], passive: bool, exclusive: bool, auto_delete: bool) -> Result<(Name, u32, u32), u16> {
+        self.declare_queue_with(owner, name, passive, false, exclusive, auto_delete)
+    }
+
+    /// `queue.declare`, with `durable`: the queue, its bindings and its
+    /// persistent messages survive a broker restart if `durable` (which
+    /// cannot be exclusive or auto-delete).
+    pub fn declare_queue_with(&mut self, owner: Owner, name: &[u8], passive: bool, durable: bool, exclusive: bool, auto_delete: bool) -> Result<(Name, u32, u32), u16> {
+        if durable && (exclusive || auto_delete) {
+            return Err(code::PRECONDITION_FAILED);
+        }
         if !name.is_empty() {
             if let Some(q) = self.queue(name) {
                 let q = self.queue_for(owner, name).map(|_| q)?;
@@ -539,7 +574,10 @@ impl<const M: usize> Broker<M> {
             Name::new(name).ok_or(code::SYNTAX_ERROR)?
         };
         let gen = self.queues[slot].gen.wrapping_add(1);
-        self.queues[slot] = Queue { used: true, gen, owner: exclusive.then_some(owner), auto_delete, name: n, ..QUEUE };
+        self.queues[slot] = Queue { used: true, gen, durable, owner: exclusive.then_some(owner), auto_delete, name: n, ..QUEUE };
+        if durable {
+            self.durable_dirty = true;
+        }
         Ok((n, 0, 0))
     }
 
@@ -559,6 +597,9 @@ impl<const M: usize> Broker<M> {
         }
         let slot = self.bindings.iter().position(|b| !b.used).ok_or(code::RESOURCE_ERROR)?;
         self.bindings[slot] = Binding { used: true, exchange: e as u16, queue: q as u16, key };
+        if self.queues[q].durable && self.exchanges[e].durable {
+            self.durable_dirty = true;
+        }
         Ok(())
     }
 
@@ -566,10 +607,15 @@ impl<const M: usize> Broker<M> {
     pub fn unbind(&mut self, owner: Owner, queue: &[u8], exchange: &[u8], key: &[u8]) -> Result<(), u16> {
         let q = self.queue_for(owner, queue)?;
         let e = self.exchange(exchange).ok_or(code::NOT_FOUND)?;
+        let mut removed = false;
         for b in self.bindings.iter_mut() {
             if b.used && b.queue as usize == q && b.exchange as usize == e && b.key.as_bytes() == key {
                 *b = BINDING;
+                removed = true;
             }
+        }
+        if removed && self.queues[q].durable && self.exchanges[e].durable {
+            self.durable_dirty = true;
         }
         Ok(())
     }
@@ -582,8 +628,11 @@ impl<const M: usize> Broker<M> {
 
     fn drain(&mut self, q: usize, out: &mut impl Out) -> u32 {
         let n = self.queues[q].len;
-        while let Some((h, _)) = self.pop_entry(q) {
+        while let Some((h, _, _)) = self.pop_entry(q) {
             self.unref(h, out);
+        }
+        if n > 0 && self.queues[q].durable {
+            self.durable_dirty = true;
         }
         n
     }
@@ -610,9 +659,13 @@ impl<const M: usize> Broker<M> {
                 *b = BINDING;
             }
         }
+        let durable = self.queues[q].durable;
         let n = self.drain(q, out);
         let gen = self.queues[q].gen;
         self.queues[q] = Queue { gen, ..QUEUE };
+        if durable {
+            self.durable_dirty = true;
+        }
         n
     }
 
@@ -689,9 +742,9 @@ impl<const M: usize> Broker<M> {
         Some(e)
     }
 
-    fn push_entry(&mut self, q: usize, h: Handle, redelivered: bool) {
+    pub(crate) fn push_entry(&mut self, q: usize, h: Handle, redelivered: bool, persistent: bool) {
         let Some(e) = self.take_entry() else { return };
-        self.entries[e as usize] = Entry { handle: h, next: NIL, redelivered };
+        self.entries[e as usize] = Entry { handle: h, next: NIL, redelivered, persistent };
         let qu = &mut self.queues[q];
         if qu.tail == NIL {
             qu.head = e;
@@ -704,12 +757,12 @@ impl<const M: usize> Broker<M> {
 
     /// Put a message back near the head of `q`: after the one put back
     /// before it in the same operation (`cursor`), so order is kept.
-    fn requeue_entry(&mut self, q: usize, h: Handle) -> bool {
+    fn requeue_entry(&mut self, q: usize, h: Handle, redelivered: bool, persistent: bool) -> bool {
         let Some(e) = self.take_entry() else { return false };
         let after = self.cursor[q];
         let qu = &mut self.queues[q];
         let next = if after == NIL { qu.head } else { self.entries[after as usize].next };
-        self.entries[e as usize] = Entry { handle: h, next, redelivered: true };
+        self.entries[e as usize] = Entry { handle: h, next, redelivered, persistent };
         if after == NIL {
             qu.head = e;
         } else {
@@ -724,7 +777,7 @@ impl<const M: usize> Broker<M> {
         true
     }
 
-    fn pop_entry(&mut self, q: usize) -> Option<(Handle, bool)> {
+    fn pop_entry(&mut self, q: usize) -> Option<(Handle, bool, bool)> {
         let qu = &mut self.queues[q];
         let e = qu.head;
         if e == NIL {
@@ -742,13 +795,20 @@ impl<const M: usize> Broker<M> {
         self.entries[e as usize].next = self.free_entry;
         self.free_entry = e;
         self.entries_used -= 1;
-        Some((en.handle, en.redelivered))
+        Some((en.handle, en.redelivered, en.persistent))
     }
 
     /// `basic.publish` of the stored message `h` to `exchange` with
     /// `key`: how many queues took it. With none, the broker keeps no
     /// reference: the caller frees it (or returns it, `mandatory`).
     pub fn publish(&mut self, exchange: &[u8], key: &[u8], h: Handle) -> Result<u32, PublishError> {
+        self.publish_with(exchange, key, h, false).map(|o| o.0)
+    }
+
+    /// [`publish`](Self::publish), with `persistent` (delivery mode 2).
+    /// Returns how many queues took it and whether any was durable (so a
+    /// snapshot is needed).
+    pub fn publish_with(&mut self, exchange: &[u8], key: &[u8], h: Handle, persistent: bool) -> Result<(u32, bool), PublishError> {
         let e = self.exchange(exchange).ok_or(PublishError::Code(code::NOT_FOUND))?;
         let mut hit = [0u64; MAX_QUEUES / 64];
         if exchange.is_empty() {
@@ -770,19 +830,26 @@ impl<const M: usize> Broker<M> {
         }
         let n: u32 = hit.iter().map(|w| w.count_ones()).sum();
         if n == 0 {
-            return Ok(0);
+            return Ok((0, false));
         }
         if self.entries_used + n > ENTRIES as u32 {
             return Err(PublishError::Full);
         }
         self.refs[h.chunk()] = n as u16;
+        let mut durable = false;
         for q in 0..MAX_QUEUES {
             if hit[q / 64] & 1 << (q % 64) != 0 {
-                self.push_entry(q, h, false);
+                self.push_entry(q, h, false, persistent);
                 self.mark(q);
+                if persistent && self.queues[q].durable {
+                    durable = true;
+                }
             }
         }
-        Ok(n)
+        if durable {
+            self.durable_dirty = true;
+        }
+        Ok((n, durable))
     }
 
     fn take_unacked(&mut self, owner: Owner, channel: u16, u: Unacked) -> Option<u64> {
@@ -816,9 +883,12 @@ impl<const M: usize> Broker<M> {
             // Nothing can be handed out until something is acknowledged.
             return Ok(None);
         }
-        let Some((handle, redelivered)) = self.pop_entry(q) else { return Ok(None) };
+        let Some((handle, redelivered, persistent)) = self.pop_entry(q) else { return Ok(None) };
         let gen = self.queues[q].gen;
-        let u = Unacked { handle, next: NIL, tag: 0, queue: q as u16, queue_gen: gen, consumer: NO_CONSUMER, consumer_gen: 0 };
+        if persistent && self.queues[q].durable {
+            self.durable_dirty = true;
+        }
+        let u = Unacked { handle, next: NIL, tag: 0, queue: q as u16, queue_gen: gen, consumer: NO_CONSUMER, consumer_gen: 0, persistent };
         let tag = self.take_unacked(owner, channel, u).expect("checked above");
         Ok(Some(Got { tag, handle, redelivered, remaining: self.queues[q].len }))
     }
@@ -855,20 +925,21 @@ impl<const M: usize> Broker<M> {
             }
             let Some(ci) = self.next_consumer(q) else { break };
             let c = self.consumers[ci];
-            let (handle, redelivered) = self.pop_entry(q).expect("len > 0");
-            let u = Unacked { handle, next: NIL, tag: 0, queue: q as u16, queue_gen: self.queues[q].gen, consumer: ci as u16, consumer_gen: c.gen };
+            let (handle, redelivered, persistent) = self.pop_entry(q).expect("len > 0");
+            let u = Unacked { handle, next: NIL, tag: 0, queue: q as u16, queue_gen: self.queues[q].gen, consumer: ci as u16, consumer_gen: c.gen, persistent };
             let tag = self.take_unacked(c.owner, c.channel, u).expect("checked above");
             if !out.deliver(c.owner, c.channel, ci as u16, tag, handle, redelivered) {
                 // Its owner cannot take it now: undo, and try later.
                 self.untake_last(c.owner, c.channel);
                 self.cursor[q] = NIL;
-                self.requeue_entry(q, handle);
-                let e = self.queues[q].head as usize;
-                self.entries[e].redelivered = redelivered;
+                self.requeue_entry(q, handle, redelivered, persistent);
                 self.cursor[q] = NIL;
                 self.dirty[q / 64] &= !(1 << (q % 64));
                 self.retry[q / 64] |= 1 << (q % 64);
                 return sent;
+            }
+            if persistent && self.queues[q].durable {
+                self.durable_dirty = true;
             }
             self.consumers[ci].credit -= 1;
             self.queues[q].rr = ci as u16 + 1;
@@ -1002,6 +1073,10 @@ impl<const M: usize> Broker<M> {
     fn remove_where(&mut self, owner: Owner, channel: u16, pick: impl Fn(u64) -> bool, out: &mut impl Out) {
         self.take_where(owner, channel, pick, |b, u| {
             b.give_credit(&u);
+            let q = u.queue as usize;
+            if u.persistent && b.queues[q].used && b.queues[q].durable && b.queues[q].gen == u.queue_gen {
+                b.durable_dirty = true;
+            }
             b.unref(u.handle, out);
         });
     }
@@ -1012,7 +1087,10 @@ impl<const M: usize> Broker<M> {
             b.give_credit(&u);
             let q = u.queue as usize;
             let alive = b.queues[q].used && b.queues[q].gen == u.queue_gen;
-            if !(alive && b.requeue_entry(q, u.handle)) {
+            if alive && b.queues[q].durable && u.persistent {
+                b.durable_dirty = true;
+            }
+            if !(alive && b.requeue_entry(q, u.handle, true, u.persistent)) {
                 b.unref(u.handle, out);
             }
         });

@@ -24,7 +24,8 @@ sshcrypto/    no_std wrappers over pinned RustCrypto and dalek crates: X25519,
               ML-KEM hybrid, Ed25519, chacha20-poly1305@openssh.com, ChaCha20 RNG
 amqp/         stage-amqp, no_std: the AMQP 0-9-1 codec (wire.rs), topic matching,
               the shared message store of 2 KiB chunks (store.rs, loom-checked
-              free list) and the broker core (broker.rs); host tests
+              free list), the broker core (broker.rs) and the durable snapshot
+              format (snapshot.rs); host tests
 kernel/       the S-mode kernel binary
   build.rs        builds ../user: the root actor as a flat image, the other
                   programs as ELF files in the initial archive, target/disk.img

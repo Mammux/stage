@@ -118,6 +118,7 @@ struct Main {
     start: Option<Started>,
     listener: Option<Listener>,
     listen_ask: u64,
+    init_ask: u64,
     running: bool,
     alarm: u64,
     tick: u64,
@@ -128,7 +129,7 @@ struct Main {
     refused: u64,
 }
 
-static mut MAIN: Main = Main { caps: Caps::new(), start: None, listener: None, listen_ask: 0, running: false, alarm: 0, tick: 0, slots: [SLOT; CONNS + 1], seats: [SEAT; session::SESSIONS], sessions: 0, accepted: 0, refused: 0 };
+static mut MAIN: Main = Main { caps: Caps::new(), start: None, listener: None, listen_ask: 0, init_ask: 0, running: false, alarm: 0, tick: 0, slots: [SLOT; CONNS + 1], seats: [SEAT; session::SESSIONS], sessions: 0, accepted: 0, refused: 0 };
 
 fn m() -> &'static mut Main {
     // SAFETY: only the main actor (state 0) touches it.
@@ -228,11 +229,24 @@ fn wire(i: usize) {
 
 fn broker_up() {
     let b = team().cap(0);
+    let m = m();
+    m.init_ask = 0;
     if let Ok(me) = rt::mint(b, BROKER_MORE, rights::SEND) {
         let mut msg = Message::new(tag!("init"));
         msg.caps[0] = me;
-        let _ = rt::send(b, NO_CAP, &msg);
+        if let Some(data) = m.caps.data() {
+            msg.caps[1] = data.0;
+        }
+        m.init_ask = rt::send(b, REPLY_NEW, &msg).unwrap_or(0);
     }
+    if m.init_ask == 0 {
+        // No data capability (or no broker mailbox): ready at once.
+        wire_all_and_listen();
+    }
+}
+
+/// Once the broker has loaded its durable state: wire the actors and listen.
+fn wire_all_and_listen() {
     for i in 1..MEMBERS {
         wire(i);
     }
@@ -413,6 +427,13 @@ fn main_handle(d: &'static Delivery) {
         say(format_args!("amqpd: listening on tcp port {}\r\n", PORT));
         return;
     }
+    if d.badge != 0 && d.badge == m.init_ask {
+        m.init_ask = 0;
+        if d.kind != kind::REPLY || d.tag != tag!("ok") {
+            return fail("could not recover the broker state");
+        }
+        return wire_all_and_listen();
+    }
     if d.badge != 0 {
         if let Some(i) = (1..=CONNS).find(|&i| m.slots[i].route == d.badge) {
             return routed(i, d);
@@ -432,18 +453,12 @@ fn main_handle(d: &'static Delivery) {
     }
     match team().handle(d) {
         Event::None => {}
-        Event::Up(0) => {
-            broker_up();
-            for i in 1..MEMBERS {
-                if team().is_up(i) {
-                    wire(i);
-                }
-            }
-        }
+        Event::Up(0) => broker_up(),
         Event::Up(i) => wire(i),
         Event::Down { member: 0, .. } => {
             // Everything the broker knew is gone: so are the connections
             // and the sessions.
+            m.init_ask = 0;
             for i in 1..MEMBERS {
                 team().kill(i);
             }
