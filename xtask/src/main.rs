@@ -383,6 +383,32 @@ rm -r archive\rrm -r keep\rrmdir docs\rls\rexit\r";
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
 /// host can compare across boots.
+/// Wait until a guest shell has printed `stage> `, sending an empty line
+/// now and then. The UART is shared byte at a time with kernel logs, so a
+/// first prompt that races a boot log can be split; after the input the
+/// shell prints a fresh prompt.
+fn wait_prompt(child: &mut std::process::Child, out: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>, limit: Duration) -> bool {
+    use std::io::Write;
+    let start = Instant::now();
+    let mut last_line = Instant::now() - Duration::from_millis(250);
+    loop {
+        if String::from_utf8_lossy(&out.lock().unwrap()).contains("stage> ") {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        if last_line.elapsed() >= Duration::from_millis(250) {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(b"\r");
+                let _ = stdin.flush();
+            }
+            last_line = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Networked messages (`demo=link`, named links): four QEMUs on QEMU's
 /// user network, all 10.0.2.15. `beta` accepts links (`link=listen`) on
 /// a free host port its QEMU forwards to port 4433; the others connect to
@@ -442,15 +468,14 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let mallory = std::fs::read(root().join("target/link/untrusted/mallory.seed")).unwrap_or_default();
     let hex: String = mallory.iter().map(|b| format!("{b:02x}")).collect();
     let (mut impostor, impostor_out) = spawn(qemu(k, smp, &format!("{boot} name=gamma linkkey={hex}"), free_port(), None, None));
-    let mut ok = wait(&peer_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let mut ok = wait_prompt(&mut peer, &peer_out, Duration::from_secs(60));
     let connect = format!("link connect {link_port}\r");
-    ok &= wait(&gamma_out, "stage> ", Duration::from_secs(60));
+    ok &= wait_prompt(&mut gamma, &gamma_out, Duration::from_secs(60));
     typed(&mut gamma, &connect);
     ok &= wait(&gamma_out, "link: up with beta", Duration::from_secs(30));
-    ok &= wait(&impostor_out, "stage> ", Duration::from_secs(60));
+    ok &= wait_prompt(&mut impostor, &impostor_out, Duration::from_secs(60));
     typed(&mut impostor, &connect);
     let _ = wait(&impostor_out, "link: refused", Duration::from_secs(30));
-    ok &= wait(&peer_out, "stage> ", Duration::from_secs(30));
     // Programs on gamma for beta, the last killed by its CPU budget; then
     // one on beta for gamma, ended when beta tampers with the link.
     typed(&mut peer, "links\rls gamma:\rgamma:run hello\rgamma:run beta:hello\rgamma:run burn\r");
@@ -597,7 +622,7 @@ fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
     let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
     let beta_boot = boot.replace("demo=rwindow", "demo=shell");
     let (mut beta, beta_out) = spawn(qemu_with(k, smp, &format!("{beta_boot} name=beta link=listen"), free_port(), None, None, &fwd));
-    let mut ok = wait(&beta_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let mut ok = wait_prompt(&mut beta, &beta_out, Duration::from_secs(60));
     let port = free_port();
     let (mut alpha, alpha_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), port, None, None));
     ok &= wait(&alpha_out, "rwindow: ready", Duration::from_secs(60));

@@ -1278,11 +1278,12 @@ fn wire(console: CapSlot, console_dom: CapSlot, shell: CapSlot, shell_dom: CapSl
     grant_shell(shell, shell_dom)?;
     start_console_driver(console)?;
     b().shell = shell;
-    ready(shell).map_err(|_| "ready")?;
     csup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
     csup().adopt(CONSOLE, Child { actor: console, domain: console_dom, publish: NO_CAP }).map_err(|_| "adopt console")?;
     csup().adopt(SHELL, Child { actor: shell, domain: shell_dom, publish: NO_CAP }).map_err(|_| "adopt shell")?;
     println!("root: console driver and shell wired up");
+    // Last, so the log lines above do not mix with the shell's first prompt.
+    ready(shell).map_err(|_| "ready")?;
     b().booted = true;
     Ok(())
 }
