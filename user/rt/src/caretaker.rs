@@ -39,8 +39,10 @@
 //! same caretaker. A file-system `#dir` answer is one case of this; a
 //! returned actor capability is another. Revoking or retargeting the
 //! caretaker drops the wrapped capabilities too, so every capability
-//! obtained through it goes stale at once. (Only capabilities that can be
-//! used as an actor target are meaningfully forwarded this way; carry
+//! obtained through it goes stale at once. Display windows, file writers,
+//! GPU modes and link registry proxies stay direct because their lifetime
+//! is observed by `#unreferenced`. (Only capabilities that can be used as
+//! an actor target are meaningfully forwarded this way; carry
 //! domain/buffer/DMA capabilities through a separate capability when they
 //! must cross a caretaker.)
 //!
@@ -64,7 +66,7 @@
 //! [`caretaker`] does both as one `async` step on an [`exec`](crate::exec)
 //! executor. [`revoke`] sends `#revoke` through the revoke capability.
 
-use abi::{kind, rights, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
+use abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, REPLY_NEW};
 use protocols::caretaker::{Request, Response};
 use protocols::domain::SpawnRequest;
 use protocols::fs::Response as FsError;
@@ -223,17 +225,19 @@ impl Caretaker {
 
     /// Pass a one-way message from a client on to the target unchanged;
     /// asks get our own continuation so the answer can go through the
-    /// membrane.
+    /// membrane, except requests whose answer carries a capability whose
+    /// lifetime is observed by `#unreferenced` (windows, file writers,
+    /// framebuffers) or a link registry proxy, which stay direct.
     fn forward_to(&mut self, target: CapSlot, d: &Delivery) {
         if self.revoked || target == NO_CAP {
             return refuse(d, Error::Dead);
         }
-        if d.reply != NO_CAP {
+        if d.reply != NO_CAP && !stays_direct(d.tag) {
             return self.intercept(target, d);
         }
         self.forwarded += 1;
         // SAFETY: the payload belongs to this delivery.
-        let e = crate::send_buf_done(target, NO_CAP, &crate::proxy::message(d), unsafe { d.payload() });
+        let e = crate::send_buf_done(target, d.reply, &crate::proxy::message(d), unsafe { d.payload() });
         // Only a failed send returns: the target is gone or full.
         self.forwarded -= 1;
         refuse(d, e);
@@ -329,6 +333,15 @@ impl Caretaker {
             }
         }
     }
+}
+
+/// Whether a request's answer keeps its capability outside the membrane:
+/// display windows (`#window`, `#listwindow`), file writers (`#create`),
+/// the GPU framebuffer (`#mode`) and a link registry proxy (`#peer`).
+/// Their lifetime is observed by the kernel's `#unreferenced`; a wrapped
+/// copy held here would outlive the client's own copy.
+fn stays_direct(t: u64) -> bool {
+    t == tag!("window") || t == tag!("listwindow") || t == tag!("create") || t == tag!("mode") || t == tag!("peer")
 }
 
 /// Answer a kept client continuation with `#error(e)` and drop it.

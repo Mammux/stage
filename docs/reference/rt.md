@@ -243,7 +243,10 @@ new forward badge of the same caretaker, so revoking or retargeting the
 caretaker revokes them too. The wrapped table has 16 entries per
 caretaker and 8 asks may be in flight. A wrapped capability is forwarded
 as an actor capability; other capability kinds are kept and revoked too
-but cannot be used as a message target through the membrane.
+but cannot be used as a message target through the membrane. Display
+windows, file writers, GPU framebuffers and link registry proxies stay
+direct (not wrapped), because kernel `#unreferenced` observes their
+lifetime when the client drops them.
 
 ```rust
 // In the grantor, on an rt::exec task:

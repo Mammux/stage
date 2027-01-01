@@ -1166,6 +1166,12 @@ fn ms() -> u64 {
 }
 
 async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
+    let mut peer_name = [0u8; 16];
+    let mut peer_name_len = 0usize;
+    if let Some(l) = links().table.iter().find(|l| l.ctl == ctl) {
+        peer_name_len = l.name_len;
+        peer_name[..peer_name_len].copy_from_slice(&l.name[..peer_name_len]);
+    }
     // 1. The peer's registry, and what it publishes.
     let registry = Bridge(ctl).peer().await.map_err(|_| "no registry proxy")?;
     let lecho = rt::nameserver::lookup(registry, tag!("lecho"), false).await.map_err(|_| "lecho not found")?;
@@ -1279,14 +1285,8 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     }
     println!("link: sends to the dead link's proxies fail with Dead: {}", dead);
     // 8. Runtime revocation removes the peer from this instance's trust table.
-    let peer = links().table.iter().find(|l| l.ctl == ctl).map(|l| {
-        let mut n = [0u8; 16];
-        let len = l.name_len;
-        n[..len].copy_from_slice(&l.name[..len]);
-        (n, len)
-    });
     let before = links().n_trust;
-    let revoked = peer.is_some_and(|(n, len)| remove_trust(&n[..len]) && links().n_trust + 1 == before);
+    let revoked = peer_name_len > 0 && remove_trust(&peer_name[..peer_name_len]) && links().n_trust + 1 == before;
     println!("link: runtime revocation removed the peer from peers: {}", revoked);
     if ok == 100 && hello && exports == 0 && refused && ran && ran_primes && broken && dead && rekeyed && echo_after_rekey && revoked && d.tag == tag!("echo") && d.data[0] == 42 && hidden.is_err() && tallied == TALLY {
         println!("link: all checks passed");

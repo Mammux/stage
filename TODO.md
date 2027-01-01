@@ -44,9 +44,10 @@ when a change leaves something out or an idea for later comes up.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
 * Caretakers wrap capabilities returned in answers (16 per caretaker),
-  but only actor-target capabilities can be forwarded through the
-  membrane; other capability kinds cannot be used through a wrapped
-  handle.
+  but display windows, file writers, GPU framebuffers and link registry
+  proxies stay direct because their lifetime is observed by
+  `#unreferenced`; only actor-target capabilities can be forwarded
+  through the membrane.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 
