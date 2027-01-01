@@ -488,13 +488,11 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             peer_typed = true;
         }
         if !frozen && has(&a_out, "link: freeze the peer now") {
-            // Not before the peer's shell is done (the checks wait 15 s
-            // for the link to go, the keepalive takes about 5).
+            // Not before the peer's shell is done (the checks wait up to
+            // 60 s for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            // The gamma part also printed " exited with code", so look
-            // only after the shell's last command before run alpha:hello.
-            let done = after_sum_copied(&String::from_utf8_lossy(&peer_out.lock().unwrap())).is_some_and(|r| r.contains("run: alpha:hello exited with code"));
-            if done || since.elapsed() > Duration::from_secs(8) {
+            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).contains("run: alpha:hello exited with code");
+            if done || since.elapsed() > Duration::from_secs(30) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
             }

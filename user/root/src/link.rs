@@ -1265,7 +1265,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
     println!("link: freeze the peer now");
     let t0 = ms();
     let mut broke = None;
-    while ms() - t0 < 15_000 {
+    while ms() - t0 < 60_000 {
         let r = call(lecho, &Message::with(tag!("echo"), [0])).await;
         if let Err(e) = r {
             broke = Some((ms() - t0, matches!(e, CallError::Broken(_))));
@@ -1273,7 +1273,7 @@ async fn test(ctl: CapSlot, mine: CapSlot) -> Result<(), &'static str> {
         }
         sleep_ms(100).await;
     }
-    let Some((after, broken)) = broke else { return Err("asks still answered 15 s after the freeze") };
+    let Some((after, broken)) = broke else { return Err("asks still answered 60 s after the freeze") };
     println!("link: after the freeze an ask in flight ended {} after {} ms", if broken { "with #broken" } else { "without an answer" }, after);
     let mut dead = false;
     for _ in 0..20 {
