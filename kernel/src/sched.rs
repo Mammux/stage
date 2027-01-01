@@ -28,6 +28,9 @@ pub const RING_SIZE: usize = 256;
 /// After this many consecutive picks from the LIFO slot, the hart takes
 /// the oldest actor from its FIFO queue instead.
 pub const LIFO_LIMIT: u32 = 3;
+/// After this many consecutive picks from the latency queue, one normal
+/// pick gets a turn so priority work cannot starve the system.
+pub const HIGH_LIMIT: u32 = 4;
 const EMPTY: u64 = u64::MAX;
 
 pub struct Hart {
@@ -36,6 +39,9 @@ pub struct Hart {
     pub runq: LocalQueue,
     /// Used when the ring is full; thieves may take from it too.
     pub overflow: Mutex<VecDeque<u64>>,
+    /// Latency-class actors, picked before normal work on this hart.
+    high: Mutex<VecDeque<u64>>,
+    high_streak: AtomicU32,
     /// Most recently woken actor (packed id, or EMPTY). Owner only; not stealable.
     lifo: AtomicU64,
     lifo_streak: AtomicU32,
@@ -87,6 +93,8 @@ impl Hart {
             id,
             runq: LocalQueue::new(RING_SIZE),
             overflow: Mutex::new(VecDeque::new()),
+            high: Mutex::new(VecDeque::with_capacity(256)),
+            high_streak: AtomicU32::new(0),
             lifo: AtomicU64::new(EMPTY),
             lifo_streak: AtomicU32::new(0),
             idle: AtomicBool::new(false),
@@ -193,9 +201,14 @@ pub enum Place {
 ///
 /// An actor with a home hart goes to that hart's pinned queue instead,
 /// and an idle home hart gets an IPI.
-pub fn enqueue(hart: &Hart, id: ActorId, place: Place, home: Option<usize>) {
+pub fn enqueue(hart: &Hart, id: ActorId, place: Place, home: Option<usize>, class: u8) {
+    let high = class == abi::sched::LATENCY as u8;
     if let Some(h) = home.and_then(|h| harts().get(h)) {
-        h.pinned.lock().push_back(id.pack());
+        if high {
+            h.high.lock().push_back(id.pack());
+        } else {
+            h.pinned.lock().push_back(id.pack());
+        }
         if h.id != hart.id {
             // Pairs with the fence in `idle`: either we see its flag, or it
             // sees our push.
@@ -206,6 +219,11 @@ pub fn enqueue(hart: &Hart, id: ActorId, place: Place, home: Option<usize>) {
         }
         return;
     }
+    if high {
+        hart.high.lock().push_back(id.pack());
+        wake_one(hart);
+        return;
+    }
     let displaced = match place {
         Place::Next => hart.lifo.swap(id.pack(), Relaxed),
         Place::Back => id.pack(),
@@ -213,7 +231,7 @@ pub fn enqueue(hart: &Hart, id: ActorId, place: Place, home: Option<usize>) {
     if displaced != EMPTY {
         push_back(hart, displaced);
     }
-    if !hart.runq.is_empty() {
+    if !hart.runq.is_empty() || !hart.high.lock().is_empty() {
         wake_one(hart);
     }
 }
@@ -279,6 +297,15 @@ fn take_lifo(hart: &Hart) -> Option<ActorId> {
 }
 
 fn next(hart: &Hart) -> Option<ActorId> {
+    let streak = hart.high_streak.load(Relaxed);
+    if streak < HIGH_LIMIT {
+        if let Some(v) = hart.high.lock().pop_front() {
+            hart.high_streak.store(streak + 1, Relaxed);
+            return Some(ActorId::unpack(v));
+        }
+    } else {
+        hart.high_streak.store(0, Relaxed);
+    }
     if let Some(id) = take_lifo(hart) {
         return Some(id);
     }
@@ -314,7 +341,13 @@ fn run_actor(hart: &Hart, id: ActorId) {
         return; // killed while queued
     }
     let mut cx = Ctx { hart, me: id };
-    for _ in 0..BATCH {
+    let class = a.domain.as_ref().map_or(abi::sched::NORMAL as u8, |d| d.class());
+    let batch = match class as u64 {
+        x if x == abi::sched::BATCH => 4,
+        x if x == abi::sched::IDLE => 1,
+        _ => BATCH,
+    };
+    for _ in 0..batch {
         // A domain out of CPU budget runs nothing until its banker grants more.
         if let Some(d) = &a.domain {
             if d.park(a) {
@@ -345,7 +378,7 @@ fn run_actor(hart: &Hart, id: ActorId) {
     if a.has_work()
         && a.status.compare_exchange(Status::Idle as u8, Status::Queued as u8, SeqCst, SeqCst).is_ok()
     {
-        enqueue(hart, id, Place::Back, a.domain.as_ref().and_then(|d| d.home()));
+        enqueue(hart, id, Place::Back, a.domain.as_ref().and_then(|d| d.home()), class);
     }
 }
 

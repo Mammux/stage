@@ -96,6 +96,37 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 }
                 _ => Err(Error::BadCap),
             },
+            t if t == tag!("suspend") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.suspend_explicit();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("resume") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.resume_explicit();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("context") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.set_class(d[0]);
+                    if d[1] != 0 {
+                        dom.set_slice(d[1]);
+                    }
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("quiesce") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => {
+                    dom.quiesce();
+                    ok()
+                }
+                _ => Err(Error::BadCap),
+            },
             // `#name` with a domain capability (MAP) and the name as
             // payload: what the system monitor calls the domain.
             t if t == tag!("name") => match &env.caps[0] {
@@ -112,6 +143,16 @@ pub fn spawn_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                     dom.set_grants(d[0] as u32);
                     ok()
                 }
+                _ => Err(Error::BadCap),
+            },
+            t if t == tag!("quota") => match &env.caps[0] {
+                Some(Cap::Domain(dom, r)) if r & rights::BANK != 0 => match d[0] {
+                    abi::bank::CAPS => {
+                        dom.set_cap_limit(d[1] as usize);
+                        ok()
+                    }
+                    _ => Err(Error::BadCap),
+                },
                 _ => Err(Error::BadCap),
             },
             t if t == tag!("kill") => match &env.caps[0] {
@@ -200,6 +241,27 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
             _ => None,
         };
         let va = d[0] as usize;
+        // `#read(va, len)`: payload back in the reply (checkpointing).
+        if env.msg.tag == tag!("read") {
+            let Some(dom) = env.caps[0].take().and_then(|c| match c {
+                Cap::Domain(dom, r) if r & rights::MAP != 0 => Some(dom),
+                _ => None,
+            }) else {
+                return answer(reply, Err(Error::BadCap));
+            };
+            let len = (d[1] as usize).min(abi::PAYLOAD_MAX);
+            let mut buf = [0u8; abi::PAYLOAD_MAX];
+            match dom.read_user(va, &mut buf[..len]) {
+                Ok(()) => {
+                    if let Some(r) = reply {
+                        let payload = buf[..len].to_vec().into_boxed_slice();
+                        r.send_with(Message::new(tag!("data")), [None, None], None, Some(payload), None);
+                    }
+                }
+                Err(e) => answer(reply, Err(e)),
+            }
+            return;
+        }
         // Buffers (design review 2, change K).
         if env.msg.tag == tag!("share") {
             // `#share(rights)` with a buffer: it comes back with a second
@@ -242,6 +304,20 @@ pub fn memory_behaviour() -> impl FnMut(&mut Ctx, Envelope) + Send {
                 let domains = crate::domain::LIVE.load(core::sync::atomic::Ordering::Relaxed);
                 Ok((Message::with(tag!("counts"), [crate::actor::live() as u64, domains]), None))
             }
+            (t, Some(dom)) if t == tag!("pages") => match dom.space.table.lock().next_user_page(d[0] as usize) {
+                Some((va, flags)) => Ok((Message::with(tag!("page"), [va as u64, flags]), None)),
+                None => Ok((Message::new(tag!("empty")), None)),
+            },
+            (t, Some(dom)) if t == tag!("bufstats") => Ok((
+                Message::with(
+                    tag!("bufstats"),
+                    [
+                        dom.buf_owned.load(core::sync::atomic::Ordering::Relaxed),
+                        dom.buf_mapped.load(core::sync::atomic::Ordering::Relaxed),
+                    ],
+                ),
+                None,
+            )),
             (t, Some(dom)) if t == tag!("alloc_buf") => match crate::buf::Buffer::new(&dom, d[0] as usize) {
                 Some(b) => {
                     let m = Message::with(tag!("buf"), [b.va as u64, b.pages() as u64]);

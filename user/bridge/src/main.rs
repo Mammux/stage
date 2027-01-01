@@ -57,7 +57,7 @@
 use rt::abi::{kind, rights, tag, CapSlot, Delivery, Error, Message, NO_CAP, PAYLOAD_MAX, REPLY_NEW};
 use rt::bridge::{Proxy, CLIENT};
 use rt::println;
-use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, BARRIER, CONNECT, CONTROL, TRUST_ENTRY};
+use rt::protocols::bridge::{pack_name, ProxyRequest, Request, Response, ACCEPT, BARRIER, CONNECT, CONTROL, TRUST_ENTRY, TRUST_HEADER};
 use rt::protocols::domain::{SpawnReply, SpawnRequest};
 use rt::protocols::link::{CapDesc, Frame, LinkError, Msg, FRAME_MAX, REGISTRY, VERSION};
 use sshcrypto::cipher::{ChachaPoly, TAG_LEN};
@@ -110,6 +110,8 @@ const SILENCE_S: u64 = 5;
 const MAX_TRUST: usize = 32;
 /// The longest `Hello` frame.
 const HELLO_MAX: usize = 4 + 1 + 5 + 16 + 64;
+/// Frame type byte of `Rekey` (matching `protocols::link`).
+const REKEY: u8 = 11;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Wait {
@@ -160,8 +162,10 @@ struct Bridge {
     keys: CapSlot,
     key_ask: u64,
     key: Option<[u8; 32]>,
-    /// The instances we link with: (zero-padded name, public key).
-    trust: [([u8; 16], [u8; 32]); MAX_TRUST],
+    /// The CA that signs peer certificates (zero: legacy exact-key pins).
+    ca_key: [u8; 32],
+    /// The instances we link with: (zero-padded name, public key, CA cert).
+    trust: [([u8; 16], [u8; 32], [u8; 64]); MAX_TRUST],
     n_trust: usize,
     // The handshake (see `protocols::link`).
     entropy: CapSlot,
@@ -177,12 +181,26 @@ struct Bridge {
     /// The transcript hash, and our ask to the keeper to sign it.
     h: Option<[u8; 32]>,
     sign_ask: u64,
+    /// The current transcript hash, updated by each in-band rekey.
+    link_h: [u8; 32],
     /// The keys, by direction, until our `Auth` goes (tx) and the peer's
     /// checks (rx).
     keys_out: Option<[u8; 64]>,
     keys_in: Option<[u8; 64]>,
     authed: bool,
     auth_sent: bool,
+    /// In-band rekey state: our random ask, ephemeral secret/public, the
+    /// peer's ephemeral, the next keys, and sequencing flags.
+    rekey_active: bool,
+    rekey_reply: CapSlot,
+    rekey_ask: u64,
+    rekey_secret: Option<[u8; 32]>,
+    rekey_my_eph: Option<[u8; 32]>,
+    rekey_peer_eph: Option<[u8; 32]>,
+    rekey_new: Option<([u8; 32], [u8; 64], [u8; 64])>,
+    rekey_pending: bool,
+    rekey_sent: bool,
+    rekey_wait: bool,
     /// Sealing: control frames in the queue before `ctl_plain_end` go as
     /// they are; each after is sealed into `out` just before it is sent.
     tx_cipher: Option<ChachaPoly>,
@@ -266,7 +284,8 @@ static mut B: Bridge = Bridge {
     keys: NO_CAP,
     key_ask: 0,
     key: None,
-    trust: [([0; 16], [0; 32]); MAX_TRUST],
+    ca_key: [0; 32],
+    trust: [([0; 16], [0; 32], [0; 64]); MAX_TRUST],
     n_trust: 0,
     entropy: NO_CAP,
     eph_ask: 0,
@@ -278,10 +297,21 @@ static mut B: Bridge = Bridge {
     peer_key: [0; 32],
     h: None,
     sign_ask: 0,
+    link_h: [0; 32],
     keys_out: None,
     keys_in: None,
     authed: false,
     auth_sent: false,
+    rekey_active: false,
+    rekey_reply: NO_CAP,
+    rekey_ask: 0,
+    rekey_secret: None,
+    rekey_my_eph: None,
+    rekey_peer_eph: None,
+    rekey_new: None,
+    rekey_pending: false,
+    rekey_sent: false,
+    rekey_wait: false,
     tx_cipher: None,
     tx_seq: 0,
     rx_cipher: None,
@@ -564,6 +594,9 @@ fn pump() {
             s.out_pos = 0;
             s.out_len = 0;
         }
+        if s.rekey_wait {
+            return;
+        }
         // Pick the next frame: controls first, then data with credit.
         let data = if s.ctl_len > 0 {
             false
@@ -580,6 +613,7 @@ fn pump() {
         } else {
             s.out[..n].copy_from_slice(&s.ctl[..n]);
         }
+        let from_rekey = !data && s.out[4] == REKEY;
         let plain = !data && (s.tx_cipher.is_none() || n <= s.ctl_plain_end);
         let wire = if plain {
             n
@@ -608,6 +642,15 @@ fn pump() {
         }
         s.out_len = wire;
         s.out_pos = 0;
+        if from_rekey {
+            s.rekey_pending = false;
+            s.rekey_sent = true;
+            if s.rekey_new.is_some() {
+                finish_rekey();
+            } else {
+                s.rekey_wait = true;
+            }
+        }
     }
 }
 
@@ -842,12 +885,20 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             }
             let mut padded = [0u8; 16];
             padded[..name.len()].copy_from_slice(name);
-            let known = s.trust[..s.n_trust].iter().find(|t| t.0 == padded);
-            if known.map(|t| t.1) != Some(key) {
+            let known = trusted(s, &padded);
+            if known.map(|t| t.0) != Some(key) {
                 println!("bridge: refused {}: {}", core::str::from_utf8(name).unwrap_or("?"), if known.is_some() { "its key is not the one in peers" } else { "not in peers" });
                 queue_ctl(&Frame::Bye { reason: 2 });
                 pump();
                 lose(if known.is_some() { "refused: its key is not the one in peers" } else { "refused: not in peers" });
+                return Ok(Done::Next);
+            }
+            let cert = known.map(|t| t.1).unwrap_or([0; 64]);
+            if cert != [0; 64] && (s.ca_key == [0; 32] || !sshcrypto::link::verify_cert(&s.ca_key, name, &key, &cert)) {
+                println!("bridge: refused {}: its certificate does not verify", core::str::from_utf8(name).unwrap_or("?"));
+                queue_ctl(&Frame::Bye { reason: 2 });
+                pump();
+                lose("refused: its certificate does not verify");
                 return Ok(Done::Next);
             }
             s.peer_credit = credit;
@@ -897,6 +948,10 @@ fn frame(f: &Frame) -> Result<Done, LinkError> {
             Ok(Done::Next)
         }
         Frame::Pong { .. } => Ok(Done::Next),
+        Frame::Rekey { eph } => {
+            on_rekey(eph);
+            Ok(Done::Next)
+        }
         Frame::Bye { reason } => {
             lose(match reason {
                 2 => "refused by the peer: this instance's name or key is not in its peers",
@@ -1165,6 +1220,7 @@ fn transcript(peer_eph: Option<[u8; 32]>) {
     let (c2a, a2c) = sshcrypto::link::keys(&shared, &h);
     (s.keys_out, s.keys_in) = if connecting { (Some(c2a), Some(a2c)) } else { (Some(a2c), Some(c2a)) };
     s.h = Some(h);
+    s.link_h = h;
     match rt::send_buf(s.keys, REPLY_NEW, &Message::new(tag!("linksign")), &h) {
         Ok(badge) => s.sign_ask = badge,
         Err(_) => lose("the key keeper did not answer"),
@@ -1182,6 +1238,85 @@ fn signed(sig: &[u8]) {
     s.auth_sent = true;
     pump();
     up_if_ready();
+}
+
+/// Look up a zero-padded name in the trust table.
+fn trusted(s: &Bridge, name: &[u8; 16]) -> Option<([u8; 32], [u8; 64])> {
+    let e = s.trust[..s.n_trust].iter().find(|t| &t.0 == name)?;
+    Some((e.1, e.2))
+}
+
+/// Derive the next keys once both new ephemerals are known.
+fn try_rekey_keys() {
+    let s = b();
+    if s.rekey_new.is_some() {
+        return;
+    }
+    let (Some(secret), Some(my), Some(peer)) = (s.rekey_secret, s.rekey_my_eph, s.rekey_peer_eph) else { return };
+    let Ok((_, shared)) = sshcrypto::kex::x25519(secret, &peer) else {
+        return lose("rekey: the peer's X25519 key is weak");
+    };
+    let connecting = s.mode == CONNECT;
+    let (conn, acc) = if connecting { (my, peer) } else { (peer, my) };
+    let (h, c2a, a2c) = sshcrypto::link::rekey_keys(&shared, &s.link_h, &conn, &acc);
+    s.rekey_new = Some((h, c2a, a2c));
+}
+
+/// Install the derived keys once our own `Rekey` frame has gone out.
+fn finish_rekey() {
+    let s = b();
+    let (Some((h, c2a, a2c)), true) = (s.rekey_new, s.rekey_sent) else { return };
+    let (tx, rx) = if s.mode == CONNECT { (c2a, a2c) } else { (a2c, c2a) };
+    s.tx_cipher = Some(ChachaPoly::new(&tx));
+    s.rx_cipher = Some(ChachaPoly::new(&rx));
+    s.tx_seq = 0;
+    s.rx_seq = 0;
+    s.link_h = h;
+    s.rekey_active = false;
+    s.rekey_pending = false;
+    s.rekey_sent = false;
+    s.rekey_wait = false;
+    s.rekey_secret = None;
+    s.rekey_my_eph = None;
+    s.rekey_peer_eph = None;
+    s.rekey_new = None;
+    s.rekey_ask = 0;
+    let reply = core::mem::replace(&mut s.rekey_reply, NO_CAP);
+    if reply != NO_CAP {
+        let _ = rt::respond(reply, Response::Ok);
+    }
+    println!("bridge: rekeyed link with {}, sealed with fresh keys", peer_name());
+}
+
+/// A `Rekey` frame arrived.
+fn on_rekey(eph: [u8; 32]) {
+    let s = b();
+    if !s.authed || s.lost {
+        return;
+    }
+    if s.rekey_peer_eph.is_some() {
+        return lose("a duplicate rekey request");
+    }
+    s.rekey_peer_eph = Some(eph);
+    if s.rekey_secret.is_some() {
+        try_rekey_keys();
+        if s.lost {
+            return;
+        }
+        if s.rekey_sent {
+            finish_rekey();
+            pump();
+        }
+    } else if s.rekey_active {
+        // Our entropy request is still in flight; its answer completes this.
+    } else {
+        s.rekey_active = true;
+        let ask = rt::send(s.entropy, REPLY_NEW, &Message::with(tag!("random"), [32])).unwrap_or(0);
+        if ask == 0 {
+            return lose("rekey: no entropy source");
+        }
+        s.rekey_ask = ask;
+    }
 }
 
 /// Both `Auth` frames done: the link is up.
@@ -1250,6 +1385,20 @@ fn lose(why: &'static str) {
         e += 1;
     }
     drop_all(core::mem::replace(&mut s.held, [NO_CAP; 2]));
+    // Rekey state dies with the link.
+    let rekey_reply = core::mem::replace(&mut s.rekey_reply, NO_CAP);
+    if rekey_reply != NO_CAP {
+        refuse(rekey_reply, Error::Dead);
+    }
+    s.rekey_active = false;
+    s.rekey_ask = 0;
+    s.rekey_secret = None;
+    s.rekey_my_eph = None;
+    s.rekey_peer_eph = None;
+    s.rekey_new = None;
+    s.rekey_pending = false;
+    s.rekey_sent = false;
+    s.rekey_wait = false;
     s.answers = [(0, 0); MAX_ANSWERS];
     if s.conn != NO_CAP {
         let _ = rt::send(s.conn, NO_CAP, &Message::new(tag!("close")));
@@ -1341,10 +1490,46 @@ fn control(d: &Delivery) {
             s.tamper = true;
             let _ = rt::respond(d.reply, Response::Ok);
         }
+        Request::Rekey => {
+            if !s.up || s.lost {
+                refuse(d.reply, Error::Dead);
+            } else if s.rekey_active || s.rekey_pending || s.rekey_reply != NO_CAP {
+                refuse(d.reply, Error::Full);
+            } else if let Ok(k) = rt::keep(d.reply) {
+                s.rekey_active = true;
+                s.rekey_reply = k;
+                s.rekey_ask = rt::send(s.entropy, REPLY_NEW, &Message::with(tag!("random"), [32])).unwrap_or(0);
+                if s.rekey_ask == 0 {
+                    s.rekey_active = false;
+                    let k = core::mem::replace(&mut s.rekey_reply, NO_CAP);
+                    refuse(k, Error::Dead);
+                }
+            }
+        }
         Request::Trust { peers } => {
-            for e in peers.chunks_exact(TRUST_ENTRY).take(MAX_TRUST - s.n_trust) {
-                s.trust[s.n_trust] = (e[..16].try_into().unwrap(), e[16..].try_into().unwrap());
+            if peers.len() < TRUST_HEADER || (peers.len() - TRUST_HEADER) % TRUST_ENTRY != 0 {
+                return refuse(d.reply, Error::BadCap);
+            }
+            s.ca_key.copy_from_slice(&peers[..TRUST_HEADER]);
+            s.n_trust = 0;
+            for e in peers[TRUST_HEADER..].chunks_exact(TRUST_ENTRY).take(MAX_TRUST) {
+                s.trust[s.n_trust] = (e[..16].try_into().unwrap(), e[16..48].try_into().unwrap(), e[48..112].try_into().unwrap());
                 s.n_trust += 1;
+            }
+            // If the link is already up, its peer must still be trusted.
+            if s.up && s.peer_name != [0; 2] {
+                let mut padded = [0u8; 16];
+                padded[..8].copy_from_slice(&s.peer_name[0].to_le_bytes());
+                padded[8..].copy_from_slice(&s.peer_name[1].to_le_bytes());
+                let known = trusted(s, &padded);
+                let ok = known.is_some_and(|(key, cert)| {
+                    key == s.peer_key && (cert == [0; 64] || (s.ca_key != [0; 32] && sshcrypto::link::verify_cert(&s.ca_key, core::str::from_utf8(&padded).unwrap_or("").trim_end_matches('\0').as_bytes(), &key, &cert)))
+                });
+                if !ok {
+                    queue_ctl(&Frame::Bye { reason: 2 });
+                    pump();
+                    lose("peer was revoked");
+                }
             }
         }
         Request::Publish { name } => {
@@ -1490,6 +1675,29 @@ fn handle(_state: usize, d: &Delivery) {
                 }
                 _ => lose("no random bytes for the link key exchange"),
             }
+            return;
+        }
+        if s.rekey_ask != 0 && d.badge == s.rekey_ask {
+            s.rekey_ask = 0;
+            // SAFETY: the payload belongs to this delivery.
+            let Ok(secret) = <[u8; 32]>::try_from(unsafe { d.payload() }) else {
+                return lose("rekey: no random bytes");
+            };
+            if d.tag != tag!("random") {
+                return lose("rekey: no random bytes");
+            }
+            let Ok((eph, _)) = sshcrypto::kex::x25519(secret, &[9; 32]) else {
+                return lose("rekey: X25519 failed");
+            };
+            s.rekey_secret = Some(secret);
+            s.rekey_my_eph = Some(eph);
+            try_rekey_keys();
+            if s.lost {
+                return;
+            }
+            queue_ctl(&Frame::Rekey { eph });
+            s.rekey_pending = true;
+            pump();
             return;
         }
         if s.sign_ask != 0 && d.badge == s.sign_ask {

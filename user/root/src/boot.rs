@@ -149,6 +149,7 @@ pub struct Boot {
     /// A real-time clock (the clock app), read by `wall::start`.
     pub rtc: bool,
     pub gui_test: u64,
+    checkpoint_test: bool,
     /// A link to another Stage instance (`link=` at boot, `link.rs`).
     link: u64,
 }
@@ -196,6 +197,7 @@ static mut B: Boot = Boot {
     inputs: 0,
     rtc: false,
     gui_test: 0,
+    checkpoint_test: false,
     link: 0,
 };
 
@@ -1276,11 +1278,12 @@ fn wire(console: CapSlot, console_dom: CapSlot, shell: CapSlot, shell_dom: CapSl
     grant_shell(shell, shell_dom)?;
     start_console_driver(console)?;
     b().shell = shell;
-    ready(shell).map_err(|_| "ready")?;
     csup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
     csup().adopt(CONSOLE, Child { actor: console, domain: console_dom, publish: NO_CAP }).map_err(|_| "adopt console")?;
     csup().adopt(SHELL, Child { actor: shell, domain: shell_dom, publish: NO_CAP }).map_err(|_| "adopt shell")?;
     println!("root: console driver and shell wired up");
+    // Last, so the log lines above do not mix with the shell's first prompt.
+    ready(shell).map_err(|_| "ready")?;
     b().booted = true;
     Ok(())
 }
@@ -1411,6 +1414,9 @@ async fn boot_task() {
         // A GUI demo's test, or the terminal when the screen is shown.
         crate::gui::test().await;
     }
+    if b().checkpoint_test {
+        crate::checkpoint::test().await;
+    }
 }
 
 /// `#crash` from the shell: make the named child fault, and answer once
@@ -1488,6 +1494,7 @@ pub fn handle(d: &'static Delivery) {
         b.gpu = d.data[2] & rt::abi::boot::GPU != 0;
         b.inputs = (d.data[2] >> rt::abi::boot::INPUT_SHIFT) & 3;
         b.gui_test = d.data[2] & rt::abi::boot::GUI_TESTS;
+        b.checkpoint_test = d.data[2] & rt::abi::boot::CHECKPOINT_TEST != 0;
         b.rtc = d.data[2] & rt::abi::boot::RTC != 0;
         b.keymap = (d.data[2] >> rt::abi::boot::KEYMAP_SHIFT) & 3;
         let s = d.data[2] >> rt::abi::boot::SCREEN_SHIFT;

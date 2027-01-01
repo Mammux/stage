@@ -166,12 +166,14 @@ pub fn make(target: &Path) -> ([u8; 32], Vec<u8>) {
 const LINK_NAMES: &[&str] = &["alpha", "beta", "gamma", "delta"];
 
 /// Link host keys (named links, step 3), in `target/link/`: `NAME.seed`
-/// for each name, made once and kept, and `untrusted/mallory.seed`, a key
-/// no instance trusts, for the refusal test. Returns `peers` for the disk:
-/// `NAME HEX run cpu_ms=10000 pages=1024 kmem=262144` (the Ed25519 public
-/// key and policy) for every seed in `target/link/`, so every instance
-/// from this build trusts the others and may run default-budget programs.
-/// xtask passes an instance its seed as `linkkey=HEX` at boot.
+/// for each name, made once and kept, `ca/ca.seed` for the build's CA, and
+/// `untrusted/mallory.seed`, a key no instance trusts, for the refusal
+/// test. Returns `peers` for the disk: a `ca HEX` line followed by
+/// `NAME HEX sig=HEX run cpu_ms=10000 pages=1024 kmem=262144` (the Ed25519
+/// public key, CA certificate and policy) for every seed in
+/// `target/link/`, so every instance from this build trusts the others and
+/// may run default-budget programs. xtask passes an instance its seed as
+/// `linkkey=HEX` at boot.
 pub fn make_link(target: &Path) -> Vec<u8> {
     println!("cargo:rerun-if-env-changed=STAGE_LINK_NAMES");
     let dir = target.join("link");
@@ -182,6 +184,11 @@ pub fn make_link(target: &Path) -> Vec<u8> {
         seed(&dir, name);
     }
     seed(&dir.join("untrusted"), "mallory");
+    let ca_dir = dir.join("ca");
+    fs::create_dir_all(&ca_dir).unwrap();
+    let ca_seed = seed(&ca_dir, "ca");
+    let ca_public = sshcrypto::ed25519::public(&ca_seed);
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let mut names: Vec<String> = fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -189,12 +196,17 @@ pub fn make_link(target: &Path) -> Vec<u8> {
         .filter(|n| ok(n))
         .collect();
     names.sort();
-    let mut peers = String::from("# Instances this one links with: name, Ed25519 public key (hex), and policy.\n# Policy: run|no-run cpu_ms=N pages=N kmem=N (defaults: run 10000 1024 262144).\n");
+    let mut peers = format!(
+        "# Instances this one links with: CA public key, then name, Ed25519 public key (hex), CA cert, and policy.\n# Policy: run|no-run cpu_ms=N pages=N kmem=N (defaults: run 10000 1024 262144).\nca {}\n",
+        hex(&ca_public)
+    );
     for name in names {
         let public = sshcrypto::ed25519::public(&seed(&dir, &name));
+        let cert = sshcrypto::link::certify(&ca_seed, name.as_bytes(), &public);
         peers.push_str(&format!(
-            "{name} {} run cpu_ms=10000 pages=1024 kmem=262144\n",
-            public.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            "{name} {} sig={} run cpu_ms=10000 pages=1024 kmem=262144\n",
+            hex(&public),
+            hex(&cert)
         ));
     }
     peers.into_bytes()

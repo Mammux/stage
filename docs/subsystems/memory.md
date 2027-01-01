@@ -39,6 +39,16 @@ handler stack with a guard gap below it. The memory actor's
 `#stack(kib)` grows a domain's handler stacks up to 48 KiB, charged to
 its page budget (ML-KEM in the SSH server needs more than 16 KiB).
 
+## Capability-slot quota
+
+Besides the hard limit of 4,096 slots and the kernel-memory charge for
+growing the table, a domain has a live-capability quota set with spawn
+`#quota(abi::bank::CAPS, n)` (needs BANK; 0 restores 4,096). Existing
+capabilities stay; a new one fails with `Full` once `n` are live. The
+kernel tracks the live count in `CapTable`, crediting tickets when a slot
+is taken or dropped. `demo=revoke` fills a domain to its limit with mints
+and checks the reset.
+
 ## Kernel-memory quota
 
 Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,
@@ -64,7 +74,7 @@ Each domain has a kernel-memory quota in bytes (`abi::bank::DEFAULT_KMEM`,
 Buffers carry bulk data between domains without copying.
 
 * The memory actor's `#alloc_buf(pages)` (with a MAP domain capability)
-  takes up to 1,024 frames from the domain's page budget and answers
+  takes up to 2,048 frames from the domain's page budget and answers
   `#buf(address, pages)` with a buffer capability (`WRITE`).
 * Every buffer has one address in the buffer region
   (`abi::layout::BUF_BASE`), the same in every domain, so pointers into
@@ -80,6 +90,29 @@ Buffers carry bulk data between domains without copying.
   same frames (with at most its rights, `0` for read-only), for a ring
   between two domains. `#free` drops a capability; when the last one goes
   the frames return to the frame allocator and the page budget.
+* Each domain tracks buffer pages it paid for (`buf_owned`) and buffer
+  pages currently mapped into it (`buf_mapped`); memory `#bufstats` with
+  a MAP domain capability answers `(owned, mapped)`.
+* The `ring` crate is a small general SPSC ring over a shared buffer: one
+  header page and eight data pages, 32 slots of up to 1 KiB, with atomic
+  head/tail/close words. The producer copies each message once into a
+  slot; the consumer peeks, reads the slot in place and advances the head.
+  `ring::PAGES` is 9, so a domain allocates and shares a 9-page buffer for
+  one ring. `demo=user` runs a ring between the root and victim domains
+  and checks `#bufstats`; the network stack's socket and frame rings
+  (`sockring`) are separate and larger, tuned for TCP shards
+  ([network.md](network.md)).
 
-The socket and frame rings of the network stack (`sockring`) are built on
-shared buffers; see [network.md](network.md).
+## Checkpoint and restore
+
+Spawn `#quiesce(domain)` sets the explicit suspension bit and waits until
+no actor of the domain is `Running`. Memory `#pages(after)` walks mapped
+user pages in ascending address order, `#read(va, len)` returns up to
+2 KiB of a page, and `#load(va)` writes it back. `demo=checkpoint` uses
+these to freeze a `migrant` domain, copy its mapped pages (below the
+handler stacks) into a buffer, kill the domain, load the same ELF into a
+fresh domain, write the pages back before `#start`, and continue the
+program's state. The mechanism is page-level and assumes the restored
+domain has the same ELF mapping; capability tables, mailboxes, timers and
+link questions are not serialized, and migration over a link is not yet
+wired to it.

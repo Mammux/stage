@@ -42,6 +42,14 @@ the host and under loom.
   overflow queue for when the ring is full. A newly woken actor goes into
   the sending hart's LIFO slot, pushing any previous occupant to the back
   of the ring. An actor that used up its batch also goes to the back.
+* **Scheduling classes.** Spawn `#context(class, slice_ms)` sets a
+  domain's class (`abi::sched`): `NORMAL` is the queue above,
+  `LATENCY` actors go to a per-hart high queue picked before normal work
+  (at most 4 picks in a row, so normal/timer work cannot starve),
+  `BATCH` runs at most 4 messages per pick instead of 16, and `IDLE` runs
+  one. One-shot messages overrun as before: there is no resumable
+  preemption. `#suspend`/`#resume` set an explicit suspension bit next to
+  CPU exhaustion; both park actors through the same parked list.
 * **Home harts.** `#domain` data word 4 is a home hart + 1 (0 for none).
   An actor of a domain with a home hart is queued on that hart's pinned
   queue, which no other hart steals from, and a wake-up from another hart

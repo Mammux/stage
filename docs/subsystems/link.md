@@ -68,8 +68,10 @@ Version 2 of the wire authenticates both ends and seals the link
 
 1. Both send `Hello`: version, credit, name, Ed25519 link host key and a
    fresh X25519 public key (32 random bytes from the entropy actor). A
-   receiver refuses a name and key that are not a pair in its `Trust`
-   list (`Bye(2)`; the other side reports "refused by the peer").
+   receiver refuses a name and key that are not in its `Trust` list, or
+   whose CA certificate (`sig=`) does not verify under the trust list's CA
+   key (`Bye(2)`; the other side reports "refused by the peer"). Legacy
+   entries without a certificate are exact-key pins.
 2. Both compute the X25519 secret and `H`, SHA-256 over the two `Hello`
    frames as sent (connecting side first) and the secret. Each asks the
    key keeper to sign `H` (`#linksign`, which signs
@@ -87,6 +89,20 @@ Version 2 of the wire authenticates both ends and seals the link
 Until the peer's `Auth` checks, a bridge accepts only `Hello`, `Auth`,
 `Ping`, `Pong` and `Bye`, and the link is not up: `Init` and `Peer` wait.
 
+### In-band rekeying
+
+Once up, `link rekey NAME` (bridge `Request::Rekey`) starts a rekey. Each
+side gets 32 fresh bytes from the entropy actor, derives an X25519
+ephemeral and sends `Rekey` under the old keys. The initiator pauses
+sending after its `Rekey`; the responder sends its `Rekey` after earlier
+queued frames and switches when that frame leaves. Both derive new keys
+from the new X25519 shared secret, the old transcript hash and both
+ephemerals in connecting/accepting order (`sshcrypto::link::rekey_keys`),
+reset sealed-frame sequence numbers to 0 and continue. The control reply
+`Ok` is sent once the new keys are in use; a weak ephemeral ends the
+link. If the peer was revoked in the meantime, the control `Trust` update
+closes the link (`Bye(2)`).
+
 ## The wire
 
 Frames are defined in `user/protocols/src/link.rs` and pinned by host
@@ -103,6 +119,7 @@ tests: a 4-byte little-endian length, a type byte and the fields. At most
 | `Drop` | export, count | the sender holds no proxy for the export any more |
 | `Credit` | n | n more `Deliver` frames may come |
 | `Ping`, `Pong` | nonce | keepalive |
+| `Rekey` | X25519 ephemeral (32 bytes) | fresh key exchange under the old keys |
 | `Bye` | reason | the link ends (1: a malformed frame, 2: refused) |
 
 A capability in a message is a descriptor: none, `Export(id)` (a new
@@ -173,25 +190,32 @@ not retried.
 
 ## Keys
 
-* **Seeds.** `kernel/build_keys.rs` makes `target/link/NAME.seed` for
-  alpha, beta, gamma, delta and the names in `STAGE_LINK_NAMES` (xtask
-  sets it for `run --args name=X`), and `untrusted/mallory.seed` for the
-  tests, then writes the disk's `peers`: `NAME HEX` plus the default
-  policy (`run cpu_ms=10000 pages=1024 kmem=262144`) for every seed in
-  `target/link/`. xtask adds `linkkey=HEX` to the boot arguments of a
-  named instance; the kernel puts it in the secrets page (bytes 32..64,
-  the name at 64..80) and prints `linkkey=...` in its log.
+* **Seeds and CA.** `kernel/build_keys.rs` makes `target/link/NAME.seed`
+  for alpha, beta, gamma, delta and the names in `STAGE_LINK_NAMES`
+  (xtask sets it for `run --args name=X`), `target/link/ca/ca.seed` for
+  the build's certificate authority, and `untrusted/mallory.seed` for the
+  tests. It writes the disk's `peers`: a `ca HEX` line with the CA public
+  key, then for every top-level seed `NAME HEX sig=HEX` (the CA's Ed25519
+  certificate over the name and key, context `"stage link cert\0"`) plus
+  the default policy (`run cpu_ms=10000 pages=1024 kmem=262144`). xtask
+  adds `linkkey=HEX` to the boot arguments of a named instance; the
+  kernel puts it in the secrets page (bytes 32..64, the name at 64..80)
+  and prints `linkkey=...` in its log.
 * **The keeper.** Root sends `sshkeys` 64 bytes at `#start`: the SSH
   seed, then the link seed. A capability badged `LINK_ONLY` (bit 40) may
   only `#linkpublic` and `#linksign`; no other may use the link key.
   Each bridge gets one, and a capability to the entropy actor.
-* **Trust and policy.** Root reads `peers` once and passes the pinned
-  names and keys to each bridge (`Trust`, 48-byte entries) before `Names`
-  starts the link; the wire format does not change. Root keeps each
-  entry's policy (`run`/`no-run`, `cpu_ms=N`, `pages=N`, `kmem=N`,
-  defaulting to `run`, 10 s, 1,024 pages and 256 KiB for old
-  `NAME HEX` lines) and applies it when the peer's name is known. The
-  generated file writes the defaults explicitly.
+* **Trust and policy.** Root reads `peers` once and passes the CA key
+  (32 bytes) plus pinned entries (112 bytes each: 16-byte name, public
+  key, 64-byte certificate) to each bridge (`Trust`) before `Names` starts
+  the link. Root keeps each entry's policy (`run`/`no-run`, `cpu_ms=N`,
+  `pages=N`, `kmem=N`, defaulting to `run`, 10 s, 1,024 pages and 256 KiB
+  for old `NAME HEX` lines) and applies it when the peer's name is known.
+  The generated file writes the defaults explicitly. `link revoke NAME`
+  removes an entry at runtime, resends the trust table to every bridge
+  and closes the link to that name; bridges verify the peer again when
+  the table changes. The file itself is not rewritten, so a restart of
+  the instance restores the build-time trust list.
 
 ## Root's side
 

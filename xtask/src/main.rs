@@ -383,6 +383,32 @@ rm -r archive\rrm -r keep\rrmdir docs\rls\rexit\r";
 /// Direction 13: three boots on one writable copy of the disk image. The
 /// output is all three, plus `host: storage:` lines for what only the
 /// host can compare across boots.
+/// Wait until a guest shell has printed `stage> `, sending an empty line
+/// now and then. The UART is shared byte at a time with kernel logs, so a
+/// first prompt that races a boot log can be split; after the input the
+/// shell prints a fresh prompt.
+fn wait_prompt(child: &mut std::process::Child, out: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>, limit: Duration) -> bool {
+    use std::io::Write;
+    let start = Instant::now();
+    let mut last_line = Instant::now() - Duration::from_millis(250);
+    loop {
+        if String::from_utf8_lossy(&out.lock().unwrap()).contains("stage> ") {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        if last_line.elapsed() >= Duration::from_millis(250) {
+            if let Some(stdin) = child.stdin.as_mut() {
+                let _ = stdin.write_all(b"\r");
+                let _ = stdin.flush();
+            }
+            last_line = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Networked messages (`demo=link`, named links): four QEMUs on QEMU's
 /// user network, all 10.0.2.15. `beta` accepts links (`link=listen`) on
 /// a free host port its QEMU forwards to port 4433; the others connect to
@@ -442,15 +468,14 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
     let mallory = std::fs::read(root().join("target/link/untrusted/mallory.seed")).unwrap_or_default();
     let hex: String = mallory.iter().map(|b| format!("{b:02x}")).collect();
     let (mut impostor, impostor_out) = spawn(qemu(k, smp, &format!("{boot} name=gamma linkkey={hex}"), free_port(), None, None));
-    let mut ok = wait(&peer_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let mut ok = wait_prompt(&mut peer, &peer_out, Duration::from_secs(60));
     let connect = format!("link connect {link_port}\r");
-    ok &= wait(&gamma_out, "stage> ", Duration::from_secs(60));
+    ok &= wait_prompt(&mut gamma, &gamma_out, Duration::from_secs(60));
     typed(&mut gamma, &connect);
     ok &= wait(&gamma_out, "link: up with beta", Duration::from_secs(30));
-    ok &= wait(&impostor_out, "stage> ", Duration::from_secs(60));
+    ok &= wait_prompt(&mut impostor, &impostor_out, Duration::from_secs(60));
     typed(&mut impostor, &connect);
     let _ = wait(&impostor_out, "link: refused", Duration::from_secs(30));
-    ok &= wait(&peer_out, "stage> ", Duration::from_secs(30));
     // Programs on gamma for beta, the last killed by its CPU budget; then
     // one on beta for gamma, ended when beta tampers with the link.
     typed(&mut peer, "links\rls gamma:\rgamma:run hello\rgamma:run beta:hello\rgamma:run burn\r");
@@ -488,13 +513,11 @@ fn link_test(k: &PathBuf, smp: u32, boot: &str, t: &Test) -> (bool, String) {
             peer_typed = true;
         }
         if !frozen && has(&a_out, "link: freeze the peer now") {
-            // Not before the peer's shell is done (the checks wait 15 s
-            // for the link to go, the keepalive takes about 5).
+            // Not before the peer's shell is done (the checks wait up to
+            // 60 s for the link to go, the keepalive takes about 5).
             let since = *asked.get_or_insert_with(Instant::now);
-            // The gamma part also printed " exited with code", so look
-            // only after the shell's last command before run alpha:hello.
-            let done = after_sum_copied(&String::from_utf8_lossy(&peer_out.lock().unwrap())).is_some_and(|r| r.contains("run: alpha:hello exited with code"));
-            if done || since.elapsed() > Duration::from_secs(8) {
+            let done = String::from_utf8_lossy(&peer_out.lock().unwrap()).contains("run: alpha:hello exited with code");
+            if done || since.elapsed() > Duration::from_secs(30) {
                 let _ = Command::new("kill").args(["-STOP", &peer.id().to_string()]).status();
                 frozen = true;
             }
@@ -599,7 +622,7 @@ fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
     let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
     let beta_boot = boot.replace("demo=rwindow", "demo=shell");
     let (mut beta, beta_out) = spawn(qemu_with(k, smp, &format!("{beta_boot} name=beta link=listen"), free_port(), None, None, &fwd));
-    let mut ok = wait(&beta_out, "accepts links on tcp port 4433", Duration::from_secs(60));
+    let mut ok = wait_prompt(&mut beta, &beta_out, Duration::from_secs(60));
     let port = free_port();
     let (mut alpha, alpha_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), port, None, None));
     ok &= wait(&alpha_out, "rwindow: ready", Duration::from_secs(60));
@@ -2030,6 +2053,8 @@ const TESTS: &[Test] = &[
     Test { args: "demo=reclaim", secs: 120, input: no_input, expect: "RESULT reclaim", ready: "", check: None, net: None },
     Test { args: "demo=unref", secs: 120, input: no_input, expect: "RESULT unref", ready: "", check: None, net: None },
     Test { args: "demo=banker", secs: 120, input: no_input, expect: "all five parts pass: true", ready: "", check: None, net: None },
+    Test { args: "demo=schedule", secs: 30, input: no_input, expect: "RESULT schedule: context, latency class, suspend and resume ok: true", ready: "", check: None, net: None },
+    Test { args: "demo=checkpoint", secs: 60, input: no_input, expect: "RESULT checkpoint: restored domain memory and continued state: true", ready: "", check: None, net: None },
     Test {
         args: "demo=shell trace=on",
         secs: 60,
@@ -2219,7 +2244,7 @@ const TESTS: &[Test] = &[
         args: "demo=link",
         secs: 240,
         input: no_input,
-        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|link up with beta|link up with alpha|host: link: gamma linked to beta from its shell, keys checked and sealed\n|host: link: beta's links lists gamma up\n|host: link: beta's shell listed gamma's disk with ls gamma:\n|host: link: an impostor with gamma's name and another key is refused\n|host: link: a tampered frame fails its check and ends the link\n|host: link: beta's links then lists gamma lost\n|host: link: beta's shell listed alpha's disk with ls alpha:\n|host: link: beta's shell read alpha's readme with cat alpha:readme\n|host: link: cp alpha:readme copied reads back the same\n|host: link: write alpha:fromb is refused: the published fs is read-only\n",
+        expect: "link: found the peer's lecho and fs through its registry|100 of 100 asks to the peer's lecho answered in order|hello among them: true|answered 42|the peer counted 5000|not found: true|the peer holds 0 export(s)|ended with #broken|fail with Dead: true|link: all checks passed|bridge: link lost (nothing from the peer for 5 s)|link up with beta|link up with alpha|host: link: gamma linked to beta from its shell, keys checked and sealed\n|host: link: beta's links lists gamma up\n|host: link: beta's shell listed gamma's disk with ls gamma:\n|host: link: an impostor with gamma's name and another key is refused\n|host: link: a tampered frame fails its check and ends the link\n|host: link: the tampered link reconnected as session 2 and beta's links lists it up\n|host: link: beta's shell listed alpha's disk with ls alpha:\n|host: link: beta's shell read alpha's readme with cat alpha:readme\n|host: link: cp alpha:readme copied reads back the same\n|host: link: write alpha:fromb is refused: the published fs is read-only\n",
         ready: "",
         check: None,
         net: None,
@@ -2580,15 +2605,24 @@ fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: 
     if let Some(mut stdin) = child.stdin.take() {
         let (input, ready, out, talked) = (input.to_vec(), ready.as_bytes().to_vec(), out.clone(), talked.clone());
         std::thread::spawn(move || {
-            let start = Instant::now();
-            while !out.lock().unwrap().windows(ready.len().max(1)).any(|w| w == ready.as_slice()) {
-                if start.elapsed() > Duration::from_secs(60) {
+            let wait_ready = || {
+                let start = Instant::now();
+                while !out.lock().unwrap().windows(ready.len().max(1)).any(|w| w == ready.as_slice()) {
+                    if start.elapsed() > Duration::from_secs(60) {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                true
+            };
+            if let Some((port, pre, marker, talk)) = net {
+                // A host check with no command to type waits for its own
+                // marker: the console prompt can be split by a log line
+                // while the root actor is still starting devices.
+                if !pre.is_empty() && !wait_ready() {
                     talked.store(true, std::sync::atomic::Ordering::SeqCst);
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if let Some((port, pre, marker, talk)) = net {
                 let _ = stdin.write_all(pre.as_bytes());
                 let _ = stdin.flush();
                 let start = Instant::now();
@@ -2600,6 +2634,9 @@ fn run_until(mut cmd: Command, limit: Duration, input: &[u8], ready: &str, net: 
                     let _ = stdin.flush();
                 });
                 out.lock().unwrap().extend_from_slice(report.as_bytes());
+            } else if !wait_ready() {
+                talked.store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
             }
             talked.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = stdin.write_all(&input);

@@ -22,7 +22,10 @@ when a change leaves something out or an idea for later comes up.
 * The kernel console and IRQ line actors use device registers directly
   from S-mode.
 * No resumable preemption: a handler that overruns its slice is killed,
-  not suspended. The banker cannot `#suspend` a domain.
+  not suspended. Explicit `#suspend` parks actors between handlers.
+* Scheduling classes are coarse (`NORMAL`, `LATENCY`, `BATCH`, `IDLE`)
+  and latency gets at most four picks in a row; there is no
+  period/bandwidth reservation or priority inheritance.
 * Reference counting does not collect cycles: actors that hold
   capabilities to each other live until stopped.
 * Home harts are per domain, so a program cannot pin its own workers to
@@ -35,12 +38,16 @@ when a change leaves something out or an idea for later comes up.
 
 * The root actor's flat image is one RWX region. Its ELF loader fills
   segments with `#load` payloads rather than shared buffers.
-* Disk data reaches its reader as payloads copied out of the driver's
-  DMA buffers, not through shared buffers.
-* Caretakers are not transitive: capabilities that come back through a
-  caretaker are not wrapped. A membrane would do it.
+* Disk data still reaches its reader as payloads copied out of the
+  driver's DMA buffers; the general shared ring (`ring`) is used by
+  `demo=user` and `sockring` by the network stack, not yet by `blk`/`fs`.
 * Proxies have no per-request async helper for waiting on answers of
   their own.
+* Caretakers wrap capabilities returned in answers (16 per caretaker),
+  but display windows, file writers, GPU framebuffers and link registry
+  proxies stay direct because their lifetime is observed by
+  `#unreferenced`; only actor-target capabilities can be forwarded
+  through the membrane.
 * Wire format v1 cannot tell a missing file from a missing write right
   on `#remove` (`FsError::NotFoundOrNotPermitted`).
 
@@ -50,6 +57,10 @@ when a change leaves something out or an idea for later comes up.
   than every free run cannot move, so free space can still stay
   fragmented when only such files sit between small holes.
 * No appending in place.
+* Domain checkpoint/restore copies mapped user pages into a root buffer
+  for a domain reloaded from the same ELF (`demo=checkpoint`); capability
+  tables, mailboxes, timers and link questions are not serialized, and
+  live migration over links is not wired to it yet.
 * At most 511 files and directories on a disk in all.
 * One disk only.
 
@@ -136,13 +147,13 @@ when a change leaves something out or an idea for later comes up.
 
 ### Trust and keys
 
-* Trust is a `peers` file made at build time: every instance of a build
-  trusts every name in its `target/link/`, and anyone holding that
-  directory can be any of those names.
-* No keys signed by a trusted signing key (CA) instead of listed one by
-  one in `peers`.
-* No revoking a key short of a new build, and no rekeying of a
-  long-lived link.
+* Trust is a `peers` file made at build time from a build-local CA
+  (`target/link/ca/ca.seed`): every instance trusts that CA and its
+  peers, and anyone holding the directory can sign peer keys. `link
+  revoke NAME` removes a peer at runtime but does not rewrite the file,
+  and certificates have no expiry, serial or external chain.
+* Links rekey in band (`link rekey`), but there is no automatic periodic
+  rekey or certificate renewal.
 
 ### Running programs across links
 

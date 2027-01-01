@@ -48,7 +48,13 @@ as `primes` instead work in rounds of a few milliseconds.
   parked actors, or `#kill`, which destroys the domain.
 * Faults go to the banker as `#fault(kind, actor, addr)`. The banker in
   the demo is a user actor, so policy lives in user space.
-* Not done yet: `#suspend` from the banker.
+* Explicit suspension is separate from CPU exhaustion: spawn
+  `#suspend(domain)` parks the domain's actors between handlers and
+  `#resume(domain)` clears that bit; a domain still out of CPU budget
+  stays parked until `#grant`, and a domain granted more CPU stays parked
+  while explicitly suspended. Both need a domain capability with BANK.
+  Sends into a suspended domain queue in its mailboxes (bounded as
+  usual). `demo=schedule` checks suspend, resume and the latency class.
 
 ## `#writable`
 

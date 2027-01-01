@@ -106,6 +106,7 @@ impl Buffer {
                 }
             }
         }
+        payer.buf_owned.fetch_add(pages as u64, Relaxed);
         LIVE.fetch_add(1, Relaxed);
         Some(Arc::new(Buffer { va, frames, payer: Arc::downgrade(payer), homes: Mutex::new(Vec::new()) }))
     }
@@ -152,11 +153,15 @@ impl Buffer {
             }
         };
         let h = &mut homes[i];
-        let remap = h.caps == 0 || (write && h.writers == 0);
+        let first = h.caps == 0;
+        let remap = first || (write && h.writers == 0);
         h.caps += 1;
         h.writers += write as u32;
         if remap {
             self.map(dom, h.writers > 0);
+            if first {
+                dom.buf_mapped.fetch_add(self.frames.len() as u64, Relaxed);
+            }
         }
     }
 
@@ -176,6 +181,7 @@ impl Buffer {
         if h.caps == 0 {
             homes.swap_remove(i);
             self.unmap(&dom);
+            dom.buf_mapped.fetch_sub(self.frames.len() as u64, Relaxed);
         } else if write && h.writers == 0 {
             // Down to read-only: the old writable entries must go first.
             self.unmap(&dom);
@@ -194,6 +200,7 @@ impl Drop for Buffer {
         give_range(self.va, self.frames.len());
         if let Some(d) = self.payer.upgrade() {
             d.credit_pages(self.frames.len() as u64);
+            d.buf_owned.fetch_sub(self.frames.len() as u64, Relaxed);
         }
         LIVE.fetch_sub(1, Relaxed);
     }

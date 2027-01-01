@@ -18,6 +18,8 @@ lockfree/     no_std lock-free Mailbox (Vyukov MPSC, bounded), per-hart node Poo
               and a loom model of the actor status protocol (protocol_model.rs)
 sockring/     shared-memory socket and frame rings between the network stack,
               the driver and httpd; host and loom tests
+ring/         small single-producer/single-consumer shared-memory ring over
+              a buffer capability (9 pages, 32 slots); host tests
 sshcrypto/    no_std wrappers over pinned RustCrypto and dalek crates: X25519,
               ML-KEM hybrid, Ed25519, chacha20-poly1305@openssh.com, ChaCha20 RNG
 amqp/         stage-amqp, no_std: the AMQP 0-9-1 codec (wire.rs), topic matching,

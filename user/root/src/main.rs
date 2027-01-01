@@ -10,6 +10,7 @@ use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Messa
 use rt::println;
 
 mod boot;
+mod checkpoint;
 mod proxies;
 mod revoke;
 mod run;
@@ -57,9 +58,11 @@ const MEMORY: CapSlot = CapSlot(7);
 const MY_DOMAIN: CapSlot = CapSlot(8);
 const PEER: CapSlot = CapSlot(9);
 const PROBE: CapSlot = CapSlot(10);
-const BUF_PAGES: u64 = 2;
+const DOMAIN_STATS: CapSlot = CapSlot(11);
+const BUF_PAGES: u64 = ring::PAGES as u64;
 static mut BUF: CapSlot = NO_CAP;
 static mut BUF_VA: usize = 0;
+static mut RING_SUM: u64 = 0;
 
 static mut STEP: u64 = 0;
 static mut EXPECT: u64 = 0;
@@ -210,14 +213,52 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
             // SAFETY: still mapped here, because we kept the original.
             let first = unsafe { (BUF_VA as *const u8).read_volatile() };
             check(d.data[0] == 0xAB && first == 0xAB, "both domains see the shared buffer")?;
+            // Share it writable again for a zero-copy ring between domains.
+            let mut m = Message::with(tag!("share"), [rights::WRITE as u64]);
+            m.caps[0] = unsafe { BUF };
+            ask(MEMORY, &m)
+        }
+        12 if matches(tag!("buf")) => {
+            let b = rt::keep(d.caps[0]).map_err(|_| ())?;
+            let copy = rt::keep(d.caps[1]).map_err(|_| ())?;
+            unsafe { BUF = b };
+            check(d.cap_addr[0] == unsafe { BUF_VA } as u64 && d.cap_addr[1] == unsafe { BUF_VA } as u64, "#share(WRITE) maps the same buffer writable")?;
+            // The buffer was filled with a byte pattern earlier: clear the
+            // ring header page before initialising the shared ring.
+            let header = unsafe { core::slice::from_raw_parts_mut(unsafe { BUF_VA } as *mut u8, 4096) };
+            header.fill(0);
+            let mut data = [0u8; 128];
+            for (i, x) in data.iter_mut().enumerate() {
+                *x = (i * 3) as u8;
+            }
+            let ring = unsafe { ring::Ring::at(unsafe { BUF_VA }) };
+            check(ring.producer().push(&data), "the producer put a slot in the shared ring")?;
+            unsafe { RING_SUM = data.iter().map(|&x| x as u64).sum() };
+            let mut m = Message::new(tag!("ring"));
+            m.caps[0] = copy;
+            ask(PEER, &m)
+        }
+        13 if matches(tag!("ringed")) => {
+            check(d.data[0] == unsafe { RING_SUM } && d.data[1] == 128, "the other domain read the slot directly from the shared ring")?;
+            let ring = unsafe { ring::Ring::at(unsafe { BUF_VA }) };
+            check(ring.consumer().peek().is_none(), "the consumer advanced the shared ring head")?;
+            ask(PEER, &Message::new(tag!("unring")))
+        }
+        14 if matches(tag!("unringed")) => {
+            let mut m = Message::new(tag!("bufstats"));
+            m.caps[0] = DOMAIN_STATS;
+            ask(MEMORY, &m)
+        }
+        15 if matches(tag!("bufstats")) => {
+            check(d.data[0] == BUF_PAGES && d.data[1] == BUF_PAGES, "#bufstats counts owned and mapped buffer pages")?;
             let mut m = Message::new(tag!("free"));
             m.caps[0] = unsafe { BUF };
             ask(MEMORY, &m)
         }
-        12 if matches(tag!("ok")) => {
+        16 if matches(tag!("ok")) => {
             ask(PROBE, &Message::with(tag!("mapped"), [unsafe { BUF_VA } as u64]))
         }
-        13 if matches(tag!("mapped")) => {
+        17 if matches(tag!("mapped")) => {
             check(d.data[0] == 0, "#free unmaps it")?;
             report(true, step);
             Ok(())
@@ -234,9 +275,33 @@ fn advance(step: u64, d: &Delivery) -> Result<(), ()> {
 /// the first byte of a shared one (`#peek`).
 static mut HELD: CapSlot = NO_CAP;
 static mut HELD_VA: u64 = 0;
+static mut RING_BUF: CapSlot = NO_CAP;
 fn bufpeer(_state: usize, d: &Delivery) {
     if d.tag == tag!("hold") {
         unsafe { (HELD, HELD_VA) = (rt::keep(d.caps[0]).expect("keep"), d.cap_addr[0]) };
+        return;
+    }
+    if d.tag == tag!("unring") {
+        let c = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(RING_BUF), NO_CAP) };
+        let _ = rt::drop_cap(c);
+        let _ = rt::send(d.reply, NO_CAP, &Message::new(tag!("unringed")));
+        return;
+    }
+    if d.tag == tag!("ring") {
+        let cap = rt::keep(d.caps[0]).expect("keep ring");
+        let va = d.cap_addr[0] as usize;
+        unsafe { *core::ptr::addr_of_mut!(RING_BUF) = cap };
+        let ring = unsafe { ring::Ring::at(va) };
+        let consumer = ring.consumer();
+        let Some(slot) = consumer.peek() else {
+            let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringed"), [0, 0]));
+            return;
+        };
+        let bytes = unsafe { consumer.bytes(slot) };
+        let sum = bytes.iter().map(|&x| x as u64).sum::<u64>();
+        let len = bytes.len() as u64;
+        consumer.advance();
+        let _ = rt::send(d.reply, NO_CAP, &Message::with(tag!("ringed"), [sum, len]));
         return;
     }
     let k = d.reply;

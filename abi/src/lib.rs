@@ -261,6 +261,8 @@ pub mod boot {
     /// `demo=ui`: the GUI toolkit's widget gallery, started from a
     /// terminal.
     pub const UI_TEST: u64 = 1 << 24;
+    /// `demo=checkpoint`: domain checkpoint/restore.
+    pub const CHECKPOINT_TEST: u64 = 1 << 25;
     /// Every GUI test bit.
     pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST | CLOCK_TEST | DRAWLIST_TEST | RWINDOW_TEST | MONITOR_TEST | UI_TEST;
     /// A real-time clock is there: its registers follow the input
@@ -317,6 +319,10 @@ pub mod bank {
     /// Kernel memory: envelopes, payloads, reservations and cap tables
     /// (design review 2, change G).
     pub const KMEM: u64 = 3;
+    /// Live capability slots in a domain; set with spawn `#quota(CAPS, n)`
+    /// (0 means the hard limit). This is a quota of slots, besides the
+    /// kernel-memory charge for growing the table.
+    pub const CAPS: u64 = 4;
     /// A new domain's kernel-memory quota in bytes, unless `#domain` names
     /// another (data word 2).
     pub const DEFAULT_KMEM: u64 = 1 << 20;
@@ -330,6 +336,18 @@ pub mod bank {
     /// The range a slice is clamped to.
     pub const SLICE_MIN_MS: u64 = 1;
     pub const SLICE_MAX_MS: u64 = 1000;
+}
+
+/// Scheduling classes set with spawn `#context`.
+pub mod sched {
+    /// Normal round-robin work (the default).
+    pub const NORMAL: u64 = 0;
+    /// Wake-to-run priority: its actors are picked before normal ones.
+    pub const LATENCY: u64 = 1;
+    /// Background work: at most 4 messages per pick instead of 16.
+    pub const BATCH: u64 = 2;
+    /// Idle work: one message per pick.
+    pub const IDLE: u64 = 3;
 }
 
 /// The spawn actor.

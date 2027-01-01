@@ -27,8 +27,11 @@ pub const fn addr(ip: u32, port: u16) -> u64 {
     (ip as u64) << 16 | port as u64
 }
 
-/// Bytes of one `Trust` entry: a zero-padded name, then a public key.
-pub const TRUST_ENTRY: usize = 16 + 32;
+/// Bytes of the `Trust` payload before the entries: the CA public key.
+pub const TRUST_HEADER: usize = 32;
+/// Bytes of one `Trust` entry: a zero-padded name, an Ed25519 public key
+/// and a 64-byte CA certificate (all zero in a legacy pin).
+pub const TRUST_ENTRY: usize = 16 + 32 + 64;
 
 /// An instance name of up to 16 bytes as two words, zero-padded.
 pub fn pack_name(name: &[u8]) -> [u64; 2] {
@@ -65,10 +68,11 @@ crate::messages! {
         /// link host key (`#linkpublic`, `#linksign`), and the entropy
         /// actor, for the link's X25519 secret. Before `Names`.
         Keys("keys") { cap keys @ 0, cap entropy @ 1 },
-        /// The instances this one links with: entries of [`TRUST_ENTRY`]
-        /// bytes, a zero-padded 16-byte name and an Ed25519 public key.
-        /// A peer whose name and key are not among them is refused.
-        /// Before `Names`.
+        /// The CA public key ([`TRUST_HEADER`] bytes), then entries of
+        /// [`TRUST_ENTRY`] bytes: a zero-padded 16-byte name, an Ed25519
+        /// public key and its 64-byte CA certificate. A peer whose name,
+        /// key or certificate does not verify is refused. Sent again to
+        /// replace the table when a peer is revoked. Before `Names`.
         Trust("trust") { payload peers },
         /// The peer may look up `name` (a `tag!`) through the registry.
         Publish("publish") { word name @ 0 },
@@ -94,6 +98,9 @@ crate::messages! {
         /// Test hook: flip a bit of the next frame sent sealed, so the
         /// peer's check fails and it ends the link. Answered `Ok`.
         Tamper("tamper") {},
+        /// Rekey the sealed link in band with fresh X25519 ephemerals.
+        /// Answered `Ok` once the new keys are in use.
+        Rekey("rekey") {},
     }
 }
 

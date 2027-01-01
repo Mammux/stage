@@ -94,6 +94,38 @@ impl Spawn {
         }
     }
 
+    /// Set a quota on `domain` (needs BANK): `kind` is an `abi::bank`
+    /// resource such as `CAPS`; `amount` 0 restores the hard limit.
+    pub async fn quota(self, domain: CapSlot, kind: u64, amount: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Quota { kind, amount, domain }).await.map(drop)
+    }
+
+    /// More CPU time for `domain` (needs BANK).
+    pub async fn grant(self, domain: CapSlot, ms: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Grant { ms, domain }).await.map(drop)
+    }
+
+    /// Suspend `domain` explicitly until `resume` (needs BANK).
+    pub async fn suspend(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Suspend { domain }).await.map(drop)
+    }
+
+    /// Clear an explicit suspend on `domain` (needs BANK).
+    pub async fn resume(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Resume { domain }).await.map(drop)
+    }
+
+    /// Set `domain`'s scheduling class (`abi::sched`), and its slice if
+    /// nonzero (needs BANK).
+    pub async fn context(self, domain: CapSlot, class: u64, slice_ms: u64) -> Result<(), Error> {
+        self.call(SpawnRequest::Context { class, slice_ms, domain }).await.map(drop)
+    }
+
+    /// Suspend `domain` and wait until none of its actors is running.
+    pub async fn quiesce(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Quiesce { domain }).await.map(drop)
+    }
+
     /// Destroy `domain` (needs BANK).
     pub async fn kill(self, domain: CapSlot) -> Result<(), Error> {
         self.call(SpawnRequest::Kill { domain }).await.map(drop)
@@ -184,6 +216,44 @@ impl Memory {
                 let buf = keep(buf)?;
                 Ok((buf, keep(copy)?))
             }
+            _ => Err(Error::BadCap),
+        }
+    }
+
+    /// Drop a buffer capability (`#free`).
+    pub async fn free(self, buf: CapSlot) -> Result<(), Error> {
+        self.call(MemoryRequest::Free { buf }).await.map(drop)
+    }
+
+    /// Buffer pages owned by and mapped into `domain`.
+    pub async fn bufstats(self, domain: CapSlot) -> Result<(u64, u64), Error> {
+        match self.call(MemoryRequest::BufStats { domain }).await? {
+            MemoryReply::BufStats { owned, mapped } => Ok((owned, mapped)),
+            _ => Err(Error::BadCap),
+        }
+    }
+
+    /// Copy the payload to `va` in `domain` (the loader's way in).
+    pub async fn load(self, domain: CapSlot, va: u64, data: &[u8]) -> Result<(), Error> {
+        self.call(MemoryRequest::Load { va, domain, data }).await.map(drop)
+    }
+
+    /// The first mapped user page above `after`: (va, flags).
+    pub async fn next_page(self, domain: CapSlot, after: u64) -> Result<Option<(u64, u64)>, Error> {
+        match self.call(MemoryRequest::Pages { after, domain }).await? {
+            MemoryReply::Page { va, flags } => Ok(Some((va, flags))),
+            MemoryReply::Empty {} => Ok(None),
+            _ => Err(Error::BadCap),
+        }
+    }
+
+    /// Read up to 2 KiB at `va` in `domain` into `out`; returns its length.
+    pub async fn read(self, domain: CapSlot, va: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let len = out.len().min(abi::PAYLOAD_MAX) as u64;
+        let d = ask(self.0, MemoryRequest::Read { va, len, domain }.encode()).await?;
+        match MemoryReply::decode(&d, &[]).map_err(decode_err)? {
+            MemoryReply::Data {} => Ok(d.copy_payload(out)),
+            MemoryReply::Error { code: c } => Err(code(c)),
             _ => Err(Error::BadCap),
         }
     }

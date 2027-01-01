@@ -290,11 +290,22 @@ impl Drop for ReplyCap {
 pub struct CapTable {
     slots: Vec<Option<Cap>>,
     free: Vec<u32>,
+    /// Capabilities live in the table (not slots ever allocated).
+    live: usize,
+    /// The most capabilities that may be live at once (`#quota`).
+    limit: usize,
 }
 
 impl CapTable {
     pub const fn new() -> Self {
-        CapTable { slots: Vec::new(), free: Vec::new() }
+        CapTable { slots: Vec::new(), free: Vec::new(), live: 0, limit: MAX_SLOTS }
+    }
+
+    /// Set the live-capability limit (0 restores `MAX_SLOTS`). Existing
+    /// capabilities stay; new ones fail with `Full` until the count is
+    /// below the limit.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = if limit == 0 { MAX_SLOTS } else { limit.min(MAX_SLOTS) };
     }
 
     /// Bytes of kernel heap the table's two vectors hold now.
@@ -357,8 +368,12 @@ impl CapTable {
     /// Insert a capability. A new slot charges its backing storage to
     /// `payer`'s kernel-memory quota; a reused slot is already paid for.
     pub fn insert(&mut self, cap: Cap, payer: &Arc<Domain>) -> Result<CapSlot, Cap> {
+        if self.live >= self.limit {
+            return Err(cap);
+        }
         if let Some(i) = self.free.pop() {
             self.slots[i as usize] = Some(cap);
+            self.live += 1;
             return Ok(CapSlot(i));
         }
         if self.slots.len() >= MAX_SLOTS {
@@ -377,6 +392,7 @@ impl CapTable {
             }
         }
         self.slots.push(Some(cap));
+        self.live += 1;
         Ok(CapSlot(self.slots.len() as u32 - 1))
     }
 
@@ -387,6 +403,7 @@ impl CapTable {
     pub fn take(&mut self, s: CapSlot) -> Option<Cap> {
         let c = self.slots.get_mut(s.0 as usize)?.take()?;
         self.free.push(s.0);
+        self.live -= 1;
         Some(c)
     }
 
@@ -397,6 +414,7 @@ impl CapTable {
             if s.as_ref().is_some_and(&mut f) {
                 out.push(s.take().unwrap());
                 self.free.push(i as u32);
+                self.live -= 1;
             }
         }
         out
@@ -408,6 +426,7 @@ impl CapTable {
             self.free.swap_remove(pos);
         }
         self.slots[s.0 as usize] = Some(cap);
+        self.live += 1;
     }
 }
 

@@ -138,6 +138,48 @@ impl PageTable {
         let pte = self.walk(va - off, false).ok()??;
         (*pte & PTE_V != 0).then(|| (pte_pa(*pte) + off, *pte & 0x3ff))
     }
+
+    /// The first mapped user page at or above `after + 1`: (va, flags).
+    pub fn next_user_page(&self, after: usize) -> Option<(usize, u64)> {
+        fn descend(t: &[u64; 512], level: usize, base: usize, after: usize) -> Option<(usize, u64)> {
+            for i in 0..512 {
+                let span = 1usize << (12 + 9 * level);
+                let va = base + i * span;
+                if va + span <= after {
+                    continue;
+                }
+                let pte = t[i];
+                if pte & PTE_V == 0 {
+                    continue;
+                }
+                if level == 0 {
+                    if is_leaf(pte) && va > after {
+                        return Some((va, pte & 0x3ff));
+                    }
+                } else if !is_leaf(pte) {
+                    if let Some(found) = descend(table(pte_pa(pte)), level - 1, va, after) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        let root = table(self.root);
+        for i in 0..256 {
+            let va = i << 30;
+            if va + (1 << 30) <= after {
+                continue;
+            }
+            let pte = root[i];
+            if pte & PTE_V == 0 || is_leaf(pte) {
+                continue;
+            }
+            if let Some(found) = descend(table(pte_pa(pte)), 1, va, after) {
+                return Some(found);
+            }
+        }
+        None
+    }
 }
 
 impl Drop for PageTable {

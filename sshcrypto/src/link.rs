@@ -13,6 +13,34 @@ use crate::sha256;
 
 /// What a link host key signs: this, then the 32-byte transcript hash.
 pub const CONTEXT: &[u8] = b"stage link v2 auth\0";
+/// Context for a CA's certificate over a peer's name and host key.
+pub const CERT_CONTEXT: &[u8] = b"stage link cert\0";
+/// Context for the transcript of an in-band rekey.
+pub const REKEY_CONTEXT: &[u8] = b"stage link rekey\0";
+
+fn cert_digest(name: &[u8], key: &[u8; 32]) -> [u8; 32] {
+    let n = [name.len() as u8];
+    sha256(&[CERT_CONTEXT, &n, name, key])
+}
+
+/// Sign a peer certificate for `name` and `key` with the CA seed.
+pub fn certify(seed: &[u8; 32], name: &[u8], key: &[u8; 32]) -> [u8; 64] {
+    crate::ed25519::sign(seed, &cert_digest(name, key))
+}
+
+/// Is `sig` a valid CA certificate for `name` and `key`?
+pub fn verify_cert(ca_public: &[u8], name: &[u8], key: &[u8; 32], sig: &[u8]) -> bool {
+    crate::ed25519::verify(ca_public, &cert_digest(name, key), sig)
+}
+
+/// Derive the next transcript hash and directional keys after a rekey:
+/// fresh X25519 shared secret, the old transcript hash, and both new
+/// ephemeral public keys in connecting/accepting order.
+pub fn rekey_keys(shared: &[u8; 32], old_h: &[u8; 32], connecting_eph: &[u8; 32], accepting_eph: &[u8; 32]) -> ([u8; 32], [u8; 64], [u8; 64]) {
+    let h = sha256(&[REKEY_CONTEXT, old_h, connecting_eph, accepting_eph]);
+    let (c2a, a2c) = keys(shared, &h);
+    (h, c2a, a2c)
+}
 
 /// The bytes a host key signs for transcript hash `h`.
 pub fn to_sign(h: &[u8; 32]) -> [u8; 51] {
@@ -79,6 +107,26 @@ mod tests {
         assert!(!verify(&public, &other, &sig));
         // Not a plain signature of the hash (what the SSH keeper signs).
         assert!(!crate::ed25519::verify(&public, &ha, &sig));
+        // CA certificates bind a name and host key; another name or key fails.
+        let ca = [9u8; 32];
+        let ca_pub = crate::ed25519::public(&ca);
+        let cert = certify(&ca, b"alpha", &public);
+        assert!(verify_cert(&ca_pub, b"alpha", &public, &cert));
+        assert!(!verify_cert(&ca_pub, b"beta", &public, &cert));
+        let other_key = crate::ed25519::public(&[8u8; 32]);
+        assert!(!verify_cert(&ca_pub, b"alpha", &other_key, &cert));
+        // A rekey yields the same keys on both sides and differs from the old.
+        let (sa2, sb2) = ([3u8; 32], [4u8; 32]);
+        let (pa2, _) = x25519(sa2, &[9; 32]).unwrap();
+        let (pb2, _) = x25519(sb2, &[9; 32]).unwrap();
+        let (_, ka2) = x25519(sa2, &pb2).unwrap();
+        let (_, kb2) = x25519(sb2, &pa2).unwrap();
+        assert_eq!(ka2, kb2);
+        let (h1, c1, a1) = rekey_keys(&ka2, &ha, &pa2, &pb2);
+        let (h2, c2, a2) = rekey_keys(&kb2, &ha, &pa2, &pb2);
+        assert_eq!((h1, c1, a1), (h2, c2, a2));
+        assert_ne!(h1, ha);
+        assert_ne!(c1, keys(&ka, &ha).0);
         // Keys differ by direction; a frame sealed one way opens the same
         // way only.
         let (c2a, a2c) = keys(&ka, &ha);

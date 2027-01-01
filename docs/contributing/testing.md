@@ -8,7 +8,7 @@ before you open a pull request.
 
 | Command | What it covers |
 |---|---|
-| `cargo test-host` | host unit tests for `abi`, `lockfree`, `sockring`, `sshcrypto` |
+| `cargo test-host` | host unit tests for `abi`, `lockfree`, `sockring`, `ring`, `amqp`, `sshcrypto` and `xtask` |
 | `cargo test --manifest-path user/Cargo.toml -p stage-protocols --target host-tuple` | protocol codecs and pinned wire layouts |
 | `RUSTFLAGS="--cfg loom" cargo test --target host-tuple -p stage-lockfree --release` | loom models of the mailbox, pools and actor status protocol |
 | `cargo xtask test --release` | every demo in QEMU at `-smp 1` and `-smp 4` |

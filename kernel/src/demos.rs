@@ -94,9 +94,11 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "monitor" => shell_demo(cx, done, tb, abi::boot::MONITOR_TEST),
         "ui" => shell_demo(cx, done, tb, abi::boot::UI_TEST),
         "drawlist" => shell_demo(cx, done, tb, abi::boot::DRAWLIST_TEST),
+        "checkpoint" => shell_demo(cx, done, tb, abi::boot::CHECKPOINT_TEST),
         "rwindow" => shell_demo(cx, done, tb, abi::boot::RWINDOW_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),
+        "schedule" => schedule_demo(cx, done, tb),
         "proxy" => proxy_demo(cx, done),
         "revoke" => revoke_demo(cx, done),
         "supervise" => supervise_demo(cx, done, tb),
@@ -642,9 +644,9 @@ fn revoke_demo(cx: &mut Ctx, done: ActorId) {
     let reporter = cx.spawn(move |cx, env| {
         if env.msg.tag == tag!("done") {
             let d = env.msg.data;
-            let ok = d[0] == 1 && d[1] == 14;
+            let ok = d[0] == 1 && d[1] == 18;
             kprintln!(
-                "RESULT revoke: {} of 14 checks ran, all passed: {}; the server answered {} request(s), none after its caretaker was revoked",
+                "RESULT revoke: {} of 18 checks ran, all passed: {}; the server answered {} request(s), none after its caretaker was revoked",
                 d[1], d[0] == 1, d[2]
             );
             cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
@@ -903,7 +905,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
                 );
                 ok &= good;
                 kprintln!("banker: part 4, {FLOOD} messages of {} bytes from a domain with {} KiB of kernel memory", abi::PAYLOAD_MAX, QUOTA / 1024);
-                z.suspended.store(true, core::sync::atomic::Ordering::SeqCst);
+                z.suspend_explicit();
                 *f.banker.lock() = Some(actor::ActorRef::new(me));
                 let m = Message::with(tag!("flood"), [FLOOD]);
                 // The answer comes through a continuation: replies never
@@ -924,7 +926,7 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
             t if t == tag!("flooded") && phase == 4 => {
                 flooded = Some((d[0], d[1]));
                 // Let the sink run: it drains, and every byte goes back.
-                z.grant(0);
+                z.resume_explicit();
                 cx.send(sink, Some(me), Message::with(tag!("ping"), [0])).unwrap();
                 phase = 5;
                 return;
@@ -1013,6 +1015,112 @@ fn banker_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
     let _ = p.caps.lock().insert(actor_cap(consumer), &p);
     let _ = p.caps.lock().insert(actor_cap(reporter), &p);
     cx.send(banker, None, Message::with(tag!("config"), [30, 2])).unwrap();
+    cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
+}
+
+/// Scheduling contexts, explicit suspend/resume and latency class: two
+/// burnout domains pinned to hart 0 (the first LATENCY, the second NORMAL)
+/// plus a supervisor actor that drives spawn `#context`, `#suspend` and
+/// `#resume` through the real spawn requests.
+fn schedule_demo(cx: &mut Ctx, done: ActorId, tb: u64) {
+    use crate::cap::{ActorCap, Cap, ReplyCap};
+    use crate::domain::Domain;
+    use crate::user;
+
+    let svc = crate::SERVICES.get().unwrap();
+    let mk = |class: u64| {
+        let d = Domain::new().expect("out of memory");
+        let h = d.load_image(USER_IMAGE).expect("bad user image");
+        let actor = user::spawn(&d, h.entries[6] as usize, 0);
+        d.home.store(0, core::sync::atomic::Ordering::SeqCst);
+        d.set_class(class);
+        let _ = d.caps.lock().insert(Cap::Actor(ActorCap::new(actor, abi::rights::ALL, 0)), &d);
+        (d, actor)
+    };
+    let (hi, hi_actor) = mk(abi::sched::NORMAL);
+    let (lo, lo_actor) = mk(abi::sched::NORMAL);
+    let mut phase = 0u32;
+    let mut ok = true;
+    let mut hi_used = 0u64;
+    let mut hi_susp = 0u64;
+    let mut hi_resumed = 0u64;
+    let mut lo_used = 0u64;
+    let reporter = cx.spawn(move |cx, env| {
+        let me = cx.me;
+        let send_ctx = |cx: &mut Ctx, dom: &alloc::sync::Arc<Domain>, class: u64, badge: u64| {
+            let m = Message::with(tag!("context"), [class, 0]);
+            let mut e = actor::envelope(cx.hart, m, None);
+            e.reply = Some(ReplyCap::new(cx.me, badge));
+            e.caps[0] = Some(Cap::Domain(dom.clone(), abi::rights::BANK));
+            let _ = actor::send(cx.hart, svc.spawn, e);
+        };
+        let send_susp = |cx: &mut Ctx, dom: &alloc::sync::Arc<Domain>, resume: bool, badge: u64| {
+            let m = Message::new(if resume { tag!("resume") } else { tag!("suspend") });
+            let mut e = actor::envelope(cx.hart, m, None);
+            e.reply = Some(ReplyCap::new(cx.me, badge));
+            e.caps[0] = Some(Cap::Domain(dom.clone(), abi::rights::BANK));
+            let _ = actor::send(cx.hart, svc.spawn, e);
+        };
+        let arm = |cx: &mut Ctx, ticks: u64, tag: u64| {
+            let _ = cx.send(svc.timer, Some(me), Message::with(tag!("after"), [ticks, tag, 0, 0]));
+        };
+        match env.msg.tag {
+            t if t == tag!("start") => {
+                send_ctx(cx, &hi, abi::sched::LATENCY, 1);
+                phase = 1;
+            }
+            t if t == tag!("ok") => match phase {
+                1 => {
+                    ok &= hi.class() as u64 == abi::sched::LATENCY;
+                    send_ctx(cx, &lo, abi::sched::NORMAL, 2);
+                    phase = 2;
+                }
+                2 => {
+                    ok &= lo.class() as u64 == abi::sched::NORMAL;
+                    let _ = cx.send(hi_actor, None, Message::with(tag!("burn"), [0]));
+                    let _ = cx.send(lo_actor, None, Message::with(tag!("burn"), [0]));
+                    arm(cx, tb / 50, tag!("wake1"));
+                    phase = 3;
+                }
+                4 => {
+                    hi_susp = hi.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                    arm(cx, tb / 100, tag!("wake2"));
+                    phase = 5;
+                }
+                6 => {
+                    hi_resumed = hi.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                    arm(cx, tb / 100, tag!("wake3"));
+                    phase = 7;
+                }
+                _ => {}
+            },
+            t if t == tag!("wake1") && phase == 3 => {
+                hi_used = hi.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                lo_used = lo.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                ok &= hi_used > tb / 200 && hi_used > lo_used * 2;
+                send_susp(cx, &hi, false, 3);
+                phase = 4;
+            }
+            t if t == tag!("wake2") && phase == 5 => {
+                let now = hi.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                ok &= hi.is_suspended() && now <= hi_susp.saturating_add(tb / 1000);
+                send_susp(cx, &hi, true, 4);
+                phase = 6;
+            }
+            t if t == tag!("wake3") && phase == 7 => {
+                let now = hi.cpu_used.load(core::sync::atomic::Ordering::Relaxed);
+                ok &= !hi.is_suspended() && now > hi_resumed.saturating_add(tb / 1000);
+                hi.destroy();
+                lo.destroy();
+                kprintln!(
+                    "RESULT schedule: context, latency class, suspend and resume ok: {ok} (hi {hi_used} ticks, lo {lo_used}, paused {hi_susp} -> {now})"
+                );
+                cx.send(done, None, Message::with(tag!("done"), [ok as u64])).unwrap();
+                phase = 8;
+            }
+            _ => {}
+        }
+    });
     cx.send(reporter, None, Message::new(tag!("start"))).unwrap();
 }
 
@@ -1269,6 +1377,8 @@ fn user_demo(cx: &mut Ctx, done: ActorId) {
         for id in [peer, map_probe] {
             let _ = t.insert(Cap::Actor(crate::cap::ActorCap::new(id, abi::rights::ALL, 0)), &root_dom);
         }
+        // Slot 11: one more MAP-only domain cap, consumed by #bufstats.
+        let _ = t.insert(Cap::Domain(root_dom.clone(), abi::rights::MAP), &root_dom);
     }
     kprintln!("user: root domain {} and victim domain {} loaded ({} byte image)", root_dom.id, victim_dom.id, USER_IMAGE.len());
 
