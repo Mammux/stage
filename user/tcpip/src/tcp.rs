@@ -43,7 +43,7 @@ pub const SENDBUF: usize = 16384;
 /// Receive window offered at the start, until the client says otherwise.
 pub const WINDOW: usize = 4096;
 pub const MSS: usize = 1460;
-const MAX_LISTENERS: usize = 8;
+const MAX_LISTENERS: usize = 20;
 /// Active opens waiting for their SYN-ACK at once.
 const MAX_CONNECTS: usize = 8;
 /// Retransmissions of a SYN before `#connect` gives up: after 1 + 2 + 4
@@ -2064,16 +2064,13 @@ impl Stack {
             return Err(Error::BadCap);
         }
         if let Some(l) = self.listener_for(port) {
-            let old = &self.tcp.listeners[l];
-            if old.owner != 0 {
-                if rt::send(old.cap, NO_CAP, &Message::with(tag!("listener"), [port as u64])) != Err(Error::Dead) {
-                    return Err(Error::Full);
-                }
-                self.unlisten(l);
-            } else if owner != 0 {
-                // The system's own port.
+            let old = self.tcp.listeners[l];
+            // A listener whose actor is dead (a restarted built-in service,
+            // or a dead program) gives the port up; a live one keeps it.
+            if rt::send(old.cap, NO_CAP, &Message::with(tag!("listener"), [port as u64])) != Err(Error::Dead) {
                 return Err(Error::Full);
             }
+            self.unlisten(l);
         }
         let slot = self.tcp.listeners.iter().position(|l| l.cap == NO_CAP).ok_or(Error::Full)?;
         let cap = rt::keep(cap)?;

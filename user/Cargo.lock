@@ -637,6 +637,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-inetd"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-input"
 version = "0.1.0"
 dependencies = [
@@ -678,6 +685,13 @@ dependencies = [
 
 [[package]]
 name = "stage-notes"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
+name = "stage-ping"
 version = "0.1.0"
 dependencies = [
  "stage-rt",

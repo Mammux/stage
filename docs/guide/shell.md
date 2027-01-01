@@ -30,7 +30,7 @@ command runs, typed input queues; when it ends, the prompt comes back.
 | `rm [-r] <path>` | removes a file or an empty directory; with `-r`, a directory and everything in it, in one step | writable file system |
 | `revoke` | revokes the shell's file system capability; `ls` then fails with `Dead` | console or admin |
 | `crash` | makes a helper actor in the shell's domain fault; the shell survives | |
-| `crash blk\|fs\|console\|shell\|net\|web\|web1..web3\|tcpip\|tcpip1..tcpip3\|echod` | makes that service fault; its supervisor restarts it and the command answers once it is back. Restarting `shell` prints a fresh prompt; restarting `tcpip` or `tcpip1..3` loses that shard's connections but re-registers the built-in listeners | console or admin |
+| `crash blk\|fs\|console\|shell\|net\|web\|web1..web3\|tcpip\|tcpip1..tcpip3\|echod\|inetd` | makes that service fault; its supervisor restarts it and the command answers once it is back. Restarting `shell` prints a fresh prompt; restarting `tcpip` or `tcpip1..3` loses that shard's connections but re-registers the built-in listeners | console or admin |
 | `crash ssh` | kills the oldest logged-in SSH connection's domain | console or admin |
 | `spin` | starts a helper that never returns; the kernel kills it after its slice | |
 | `names` | lists the name server's entries | admin |
@@ -100,6 +100,7 @@ Each instance runs one program at a time for each linked instance.
 | `notes [add TEXT \| www]` | keeps notes in a directory of its own, `data/notes` (its manifest asks for `data` and a read-only `www`): `notes` prints them, `notes add TEXT` adds one, `notes www` lists `www` and shows that writing there is refused |
 | `nc HOST PORT [TEXT]` | a small netcat (its manifest asks for `service("net")`): pings HOST (an address or a DNS name), connects to HOST:PORT, sends TEXT and a newline, prints what comes back until the peer closes. `nc -u HOST PORT [TEXT]` sends one UDP datagram and prints its reply; `nc resolve [SERVER PORT] HOST` resolves an IPv4 address (default server 10.0.2.3); `nc check` shows that the stack refuses `#listen` and `#lossy` through its capability; `nc crash HOST PORT` dies with the connection open, which the stack then resets. The host is 10.0.2.2 |
 | `nc -l` | listens on TCP port 7000 (its manifest also asks for `listen(7000)`), greets the one connection it takes and prints what comes back. From the host: `nc localhost 5561` |
+| `ping [HOST] [COUNT]` | sends COUNT (default 4, at most 100) ICMP echo requests to HOST (default 10.0.2.2, an address or DNS name) and prints each round trip and a summary; its manifest asks for `service("net")` |
 | `amqpd` | the AMQP 0-9-1 broker on port 5672 (manifest `listen(5672)` and `provide("amqp")`); start it with `run amqpd &` ([guide](amqp.md)) |
 | `amqpcat sub\|pub\|get ...` | a client of `amqpd` (its manifest asks for `service("amqp")`): `sub QUEUE N [crash]` consumes N messages, `pub QUEUE N TEXT` publishes TEXT N times (`#SIZE`: SIZE bytes), `get QUEUE` takes one. Not run without `amqpd` |
 | `spew` | writes 1 MiB to its terminal (for throughput) |
@@ -110,7 +111,10 @@ Each instance runs one program at a time for each linked instance.
 | `term [COLS ROWS]` | a terminal window running a shell of its own; `run term &` from the terminal window, or `beta:run term &` for a shell on the linked instance `beta` in a window here. PageUp/PageDown scroll back through 200 lines of history; basic ANSI cursor and erase sequences, SGR colours and styles, the alternate screen and cursor visibility work. The close box types `exit`, and once the shell has exited it closes the window |
 
 `ls` shows everything else on the disk: the web server's directory
-`www`, `authorized_keys`, and whatever you have written.
+`www`, `authorized_keys`, and whatever you have written. The network
+itself also serves echo (7), discard (9), daytime (13), qotd (17),
+chargen (19), time (37) and finger (79); from the host their forwarded
+ports are listed in [networking.md](networking.md).
 
 ## The editor
 

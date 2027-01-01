@@ -1001,7 +1001,7 @@ fn run(cmd: &str) {
     }
     match word {
         "help" => {
-            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
+            say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|inetd|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
             say!("links: links, link connect [IP:]PORT, link close NAME; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");

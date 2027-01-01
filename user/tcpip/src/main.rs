@@ -117,7 +117,7 @@ pub(crate) const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 
 const FRAME_MAX: usize = 1514;
-const LISTENERS: usize = 8;
+const LISTENERS: usize = 16;
 /// The DNS server on QEMU's user network, and the local port our
 /// resolver sends from (kept out of program binds).
 const DNS_SERVER: u32 = 0x0a00_0203;
@@ -678,10 +678,9 @@ impl Stack {
         };
         if let Some(i) = self.udp_bind.iter().position(|b| b.cap != NO_CAP && b.port == port) {
             let old = self.udp_bind[i];
-            if old.owner == 0 {
-                return Err(Error::Full);
-            }
             let notice = Message::with(tag!("udp_listener"), [port as u64]);
+            // A dead owner of the port (a restarted built-in service, or a
+            // dead program) gives it up; a live one keeps it.
             if rt::send(old.cap, NO_CAP, &notice) != Err(Error::Dead) {
                 return Err(Error::Full);
             }

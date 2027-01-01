@@ -96,6 +96,11 @@ when a change leaves something out or an idea for later comes up.
 * No IP fragments or options, and no DHCP.
 * No answering pings from the host (QEMU's user network does not pass
   them in).
+* The small services in `user/inetd` have no access control or rate
+  limits; fingerd answers from three built-in profiles only (no passwd
+  file, `.plan` files or forwarding); UDP chargen's datagram length is
+  deterministic; `run ping` is IPv4 only and sends its echoes back to
+  back without an interval.
 * Restarting a stack shard loses its connections, routed sessions, open
   listeners and listeners' registrations; built-in services re-register,
   but a running disk program must re-listen or reconnect itself (its

@@ -101,7 +101,7 @@ for something unknown is not run.
 | `data` | a read-write directory of its own, `data/NAME`, made on first run (`Setup::Data`) |
 | `dir("PATH")` | a read-only view of an existing directory (`Setup::Dir`; at most two) |
 | `service("NAME")` | a client capability for a system service (`Setup::Service`; at most two), with a capability to the program itself for the service's events. Root knows two: `net`, the TCP/IP stack for `#connect` and `#ping` only ([Using the network](#using-the-network)), and `amqp`, a session of the running AMQP broker ([guide](amqp.md#using-it-from-a-program)); without `amqpd` running, a program that asks for `amqp` is not started |
-| `listen(PORT)` | the TCP/IP stack, for listening on PORT only (`Setup::Listen`): a port from 1024 that no system service uses (not 7, 22, 23, 80 or 4433); any other port means the program is not run ([Using the network](#using-the-network)) |
+| `listen(PORT)` | the TCP/IP stack, for listening on PORT only (`Setup::Listen`): a port from 1024 that no system service uses (not 7, 9, 13, 17, 19, 22, 23, 37, 79, 80 or 4433); any other port means the program is not run ([Using the network](#using-the-network)) |
 | `provide("NAME")` | nothing granted: root asks this program for the sessions of service NAME (only `amqp`, which `amqpd` provides) |
 
 `rt::program::Caps` collects all of it: call `caps.take(d)` in the

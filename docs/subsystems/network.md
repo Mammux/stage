@@ -1,7 +1,7 @@
 # The network
 
 For contributors working on `user/net`, `user/tcpip`, `sockring`,
-`user/echod` and `user/httpd`. How to reach the guest from the host is in
+`user/echod`, `user/inetd`, `user/httpd` and `user/ping`. How to reach the guest from the host is in
 [guide/networking.md](../guide/networking.md); how this was built, step by
 step, is in [history/web-server-steps.md](../history/web-server-steps.md).
 The crate comments of `user/tcpip` and `user/net` go into more detail.
@@ -15,10 +15,10 @@ own domain.
                 |
         net (driver) ---- frame rings (sockring::frame) ----+
                 |                                            |
-   tcpip shard 0 (ARP, ICMP, UDP, port 7, 22, 23)    tcpip shards 1..3
-        |        |           |                               |
-     echod    telnetd/sshd   httpd worker 0           httpd workers 1..3
-                             (socket ring)              (socket rings)
+   tcpip shard 0 (ARP, ICMP, UDP, ports 7, 9, 13, 17, 19, 22, 23, 37, 79)    tcpip shards 1..3
+        |        |           |                   |                               |
+     echod    inetd   telnetd/sshd   httpd worker 0                    httpd workers 1..3
+                                  (socket ring)                       (socket rings)
 ```
 
 ## The driver
@@ -32,8 +32,8 @@ ring entries.
 * **Steering.** A TCP segment for port 80 goes to shard
   `hash(source address, source port) mod shards` with a keyed hash that
   root picks once (so a restarted driver steers the same way). ARP goes
-  to every shard; everything else (ICMP, UDP, ports 7, 22 and 23) to
-  shard 0.
+  to every shard; everything else (ICMP, UDP, ports 7, 9, 13, 17, 19,
+  22, 23, 37 and 79) to shard 0.
 * **Frame rings.** Frames go between the driver and each shard through a
   shared-memory ring with the socket rings' layout: received frames as
   `FRAME` completions in receive chunks, which come back as `FREE`, and
@@ -75,7 +75,7 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
 * **Bounded work.** A handler run sends at most 96 frames and messages;
   the rest waits for a `#more` it sends itself, so a thousand timers
   falling due together cannot overrun the slice.
-* The stack and `echod` run with 4 MiB of kernel memory each, and the
+* The stack, `echod` and `inetd` run with 4 MiB of kernel memory each, and the
   network domains with a 100 ms slice.
 
 ## Connections as capabilities
@@ -127,6 +127,43 @@ static address on QEMU's user network, 10.0.2.15/24 with gateway
   opens already wait. The link bridge
   ([link.md](link.md)) uses it.
 
+## Traditional small services
+
+`user/echod` serves echo on TCP and UDP port 7 (RFC 862), with routed
+connections and the load-tested routing path described below.
+`user/inetd` is a second built-in actor on shard 0, supervised and
+restarted with the shard like `echod`; root starts it with a stack
+capability and the wall-clock epoch:
+
+| Port | Service | RFC | TCP | UDP |
+|---|---|---|---|---|
+| 9 | discard | 863 | drains and closes | drops datagrams |
+| 13 | daytime | 867 | `Www Mmm dd hh:mm:ss yyyy\r\n`, then closes | the same line |
+| 17 | quote of the day | 865 | one quote, then closes | one quote |
+| 19 | chargen | 864 | printable 72-column lines until the peer closes | one printable datagram of 80 to 511 bytes |
+| 37 | time | 868 | seconds since 1900 as four big-endian bytes | the same four bytes |
+| 79 | finger | 1288 | answers one query line and closes | |
+
+Each TCP listener and UDP socket is registered through a capability to
+`inetd` with a badge naming its port, so its events identify their
+service. Connections live in a 16-slot table; read-window credit is
+returned as data is consumed, and chargen sends its next chunk only as
+`#sent` acknowledges earlier bytes. `inetd` logs the first few
+connections and every thousandth. `crash inetd` faults it and root's
+supervisor starts a fresh one; a `tcpip` shard restart also restarts it
+so it re-registers all its ports.
+
+Finger has no passwd database or `.plan` files on Stage: it answers
+with the three built-in profiles (`root`, `user` and `admin`), lists them
+for an empty query, and answers "no such user" for anything else; a
+query containing `@` reports that remote forwarding is not supported.
+
+`user/ping` is a disk program whose manifest asks for `service("net")`.
+`run ping [HOST] [COUNT]` resolves `HOST` (default 10.0.2.2, the
+gateway) and sends `COUNT` (default 4, at most 100) ICMP echo requests
+back to back through `rt::net::Net::ping`, printing each round trip and
+a summary. The stack itself still answers incoming ICMP echo requests.
+
 ## Socket rings and the web server
 
 `sockring` is a crate of its own, tested on the host and under loom. One
@@ -156,7 +193,7 @@ completion queue of 2,048 entries, and receive and transmit arenas of
   badge-preserving proxy, so existing client capabilities (shell,
   programs, the link bridge) reach the new shard with their original
   badges. Root restarts the built-in services bound to that shard: its
-  web worker, and for shard 0 `echod`, `telnetd`, `sshd` and the
+  web worker, and for shard 0 `echod`, `inetd`, `telnetd`, `sshd` and the
   instance's link listener (existing links are marked lost; outbound ones
   reconnect).
 

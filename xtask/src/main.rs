@@ -27,6 +27,7 @@ mod font;
 mod gui;
 mod load;
 mod raw;
+mod services;
 mod trace;
 
 const TARGET: &str = "riscv64gc-unknown-none-elf";
@@ -157,19 +158,43 @@ fn listen_port(port: u16) -> u16 {
     port + 6
 }
 
+/// The host ports forwarded to the traditional small services on shard 0
+/// (`user/inetd`): discard 9 (+7), daytime 13 (+8), qotd 17 (+9),
+/// chargen 19 (+10), time 37 (+11) and finger 79 (+12).
+fn discard_port(port: u16) -> u16 {
+    port + 7
+}
+fn daytime_port(port: u16) -> u16 {
+    port + 8
+}
+fn qotd_port(port: u16) -> u16 {
+    port + 9
+}
+fn chargen_port(port: u16) -> u16 {
+    port + 10
+}
+fn time_port(port: u16) -> u16 {
+    port + 11
+}
+fn finger_port(port: u16) -> u16 {
+    port + 12
+}
+
 /// The Unix socket of the network card in raw-frame mode:
 /// `STAGE_RAW_SOCKET`, or `target/net.sock`.
 fn raw_socket() -> PathBuf {
     env::var("STAGE_RAW_SOCKET").map(PathBuf::from).unwrap_or_else(|_| root().join("target/net.sock"))
 }
 
-/// A port no one on the host is listening on, with the six after it
-/// free too (web server, SSH, telnet, link, AMQP, `nc -l`), for a test
-/// run.
+/// A port no one on the host is listening on, with the twelve after it
+/// free too (web server, SSH, telnet, link, AMQP, `nc -l` and the small
+/// services), for a test run.
 fn free_port() -> u16 {
     for _ in 0..20 {
         let Ok(p) = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()) else { break };
-        if p < u16::MAX - 6 && (1..=6).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok()) {
+        let tcp = (0..=12).all(|k| std::net::TcpListener::bind(("127.0.0.1", p + k)).is_ok());
+        let udp = (0..=12).all(|k| std::net::UdpSocket::bind(("127.0.0.1", p + k)).is_ok());
+        if p < u16::MAX - 12 && tcp && udp {
             return p;
         }
     }
@@ -235,7 +260,31 @@ fn qemu_with(kernel: &PathBuf, smp: u32, args: &str, port: u16, raw: Option<&Pat
         .args(["-netdev"])
         .arg(match raw {
             Some(p) => format!("stream,id=net0,server=on,addr.type=unix,addr.path={}", p.display()),
-            None => format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7,hostfwd=tcp:127.0.0.1:{}-:80,hostfwd=tcp:127.0.0.1:{}-:22,hostfwd=tcp:127.0.0.1:{}-:23,hostfwd=tcp:127.0.0.1:{}-:5672,hostfwd=tcp:127.0.0.1:{}-:7000{extra}", http_port(port), ssh_port(port), telnet_port(port), amqp_port(port), listen_port(port)),
+            None => {
+                let mut fwd = format!("user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:7,hostfwd=udp:127.0.0.1:{port}-:7");
+                for (proto, host, guest) in [
+                    ("tcp", http_port(port), 80),
+                    ("tcp", ssh_port(port), 22),
+                    ("tcp", telnet_port(port), 23),
+                    ("tcp", amqp_port(port), 5672),
+                    ("tcp", listen_port(port), 7000),
+                    ("tcp", discard_port(port), 9),
+                    ("udp", discard_port(port), 9),
+                    ("tcp", daytime_port(port), 13),
+                    ("udp", daytime_port(port), 13),
+                    ("tcp", qotd_port(port), 17),
+                    ("udp", qotd_port(port), 17),
+                    ("tcp", chargen_port(port), 19),
+                    ("udp", chargen_port(port), 19),
+                    ("tcp", time_port(port), 37),
+                    ("udp", time_port(port), 37),
+                    ("tcp", finger_port(port), 79),
+                ] {
+                    fwd.push_str(&format!(",hostfwd={proto}:127.0.0.1:{host}-:{guest}"));
+                }
+                fwd.push_str(extra);
+                fwd
+            }
         })
         .args(["-device", "virtio-net-device,netdev=net0"])
         // SSH design, step 4: an entropy source (QEMU's own random
@@ -1624,6 +1673,10 @@ fn nc_check(base: u16, type_: &mut dyn FnMut(&[u8])) -> String {
     r.unwrap_or_else(|e| format!("\nhost: nc failed: {e}\n"))
 }
 
+fn services_input() -> Vec<u8> {
+    b"exit\n".to_vec()
+}
+
 fn amqp_input() -> Vec<u8> {
     b"exit\r".to_vec()
 }
@@ -2184,6 +2237,17 @@ const TESTS: &[Test] = &[
         check: None,
         net: Some(("", "stage> ", nc_check)),
     },
+    // Traditional internet small services on shard 0 (`user/inetd`) and
+    // the `ping` disk program.
+    Test {
+        args: "demo=net services",
+        secs: 120,
+        input: services_input,
+        expect: "root: run ping: grants console service net|ping: PING 10.0.2.2 (10.0.2.2)|ping: 2 packets transmitted, 2 received, 0% packet loss|run: ping exited with code 0|host: services: tcp echo: echoed 11 bytes|host: services: udp echo: echoed 14 bytes|host: services: tcp discard: drained|host: services: tcp daytime: \"|host: services: tcp qotd: \"Fortune favors the bold.\"|host: services: tcp chargen: 1024 bytes of printable rows|host: services: tcp time: |host: services: tcp finger root: root's profile|host: services: tcp finger list: root, user and admin|host: services: tcp finger unknown: no such user|host: services: udp discard: no reply|host: services: udp daytime: \"|host: services: udp qotd: \"Fortune favors the bold.\"|host: services: udp chargen: |host: services: udp time: |host: services: after crash inetd: the service is back|host: services: all checks passed",
+        ready: "stage> ",
+        check: None,
+        net: Some(("", "stage> ", services::services_check)),
+    },
     // AMQP: `amqpd` (manifest `listen(5672)`) speaks AMQP 0-9-1 with
     // clients on the host.
     Test {
@@ -2289,11 +2353,13 @@ fn main() {
             match &raw {
                 Some(p) => println!("network: frames on {} (cargo xtask rawload)", p.display()),
                 None => println!(
-                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} SSH, port {} telnet",
+                    "network: host port {} reaches the echo service (TCP and UDP port 7), port {} the web server, port {} SSH, port {} telnet; ports {}-{} discard, daytime, qotd, chargen, time and finger",
                     net_port(),
                     http_port(net_port()),
                     ssh_port(net_port()),
-                    telnet_port(net_port())
+                    telnet_port(net_port()),
+                    discard_port(net_port()),
+                    finger_port(net_port())
                 ),
             }
             // A linked or named instance (`link=`, `name=`) gets the

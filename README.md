@@ -32,9 +32,9 @@ cargo xtask run --gui                      # the graphical desktop (terminal, cl
 At the `stage>` prompt, try `help`, `ls`, `run primes 25` and `ping`. In the
 graphical desktop's terminal window, try `run clock &`, `run monitor &` and
 `run gallery &`. From another terminal, `nc localhost 5555` reaches the
-echo service, `curl http://127.0.0.1:5556/` the web server, and
-`ssh -p 5557 stage@127.0.0.1` the SSH server. More in
-[getting started](docs/guide/getting-started.md).
+echo service, `curl http://127.0.0.1:5556/` the web server, `nc localhost
+5563` the daytime service, and `ssh -p 5557 stage@127.0.0.1` the SSH
+server. More in [getting started](docs/guide/getting-started.md).
 
 ## Status
 

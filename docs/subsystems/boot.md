@@ -54,16 +54,17 @@ boot, one `ask` after another:
   driver by name. The shell reaches the file system through a caretaker,
   which the start function points at every new file system.
 * **Network.** One stack shard per hart (at most 4), the virtio-net driver,
-  `echod` and one `httpd` worker per shard. Separate supervisors hold the
+  `echod`, `inetd` (discard, daytime, qotd, chargen, time and finger)
+  and one `httpd` worker per shard. Separate supervisors hold the
   driver and web workers (`net`, `web`, `web1` to `web3`), each shard
-  (`tcpip`, `tcpip1` to `tcpip3`) and `echod`. Clients reach a shard
+  (`tcpip`, `tcpip1` to `tcpip3`), `echod` and `inetd`. Clients reach a shard
   through a badge-preserving proxy in the root domain, so their
   capabilities survive a shard restart; the proxy re-mints the shard
   capability with the client's badge and root points it at each new
   shard. A driver restart attaches fresh frame rings to the existing
   shards. A shard restart reattaches its ring, marks root's links lost
   and replaced, and restarts the web worker on that shard plus, for shard
-  0, `echod`, `telnetd` and `sshd`, so they re-register their listeners.
+  0, `echod`, `inetd`, `telnetd` and `sshd`, so they re-register their listeners.
 * **Remote shells.** The entropy driver and actor, the key keeper, and a
   third supervisor for `telnetd` and `sshd`.
 * Only then does the shell get `#ready`.
