@@ -10,6 +10,7 @@ use rt::abi::{rights, tag, window, BrokenReason, CapSlot, Delivery, Error, Messa
 use rt::println;
 
 mod boot;
+mod checkpoint;
 mod proxies;
 mod revoke;
 mod run;

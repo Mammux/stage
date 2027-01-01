@@ -648,6 +648,13 @@ name = "stage-lisp"
 version = "0.1.0"
 
 [[package]]
+name = "stage-migrant"
+version = "0.1.0"
+dependencies = [
+ "stage-rt",
+]
+
+[[package]]
 name = "stage-monitor"
 version = "0.1.0"
 dependencies = [

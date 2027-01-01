@@ -121,6 +121,11 @@ impl Spawn {
         self.call(SpawnRequest::Context { class, slice_ms, domain }).await.map(drop)
     }
 
+    /// Suspend `domain` and wait until none of its actors is running.
+    pub async fn quiesce(self, domain: CapSlot) -> Result<(), Error> {
+        self.call(SpawnRequest::Quiesce { domain }).await.map(drop)
+    }
+
     /// Destroy `domain` (needs BANK).
     pub async fn kill(self, domain: CapSlot) -> Result<(), Error> {
         self.call(SpawnRequest::Kill { domain }).await.map(drop)
@@ -224,6 +229,31 @@ impl Memory {
     pub async fn bufstats(self, domain: CapSlot) -> Result<(u64, u64), Error> {
         match self.call(MemoryRequest::BufStats { domain }).await? {
             MemoryReply::BufStats { owned, mapped } => Ok((owned, mapped)),
+            _ => Err(Error::BadCap),
+        }
+    }
+
+    /// Copy the payload to `va` in `domain` (the loader's way in).
+    pub async fn load(self, domain: CapSlot, va: u64, data: &[u8]) -> Result<(), Error> {
+        self.call(MemoryRequest::Load { va, domain, data }).await.map(drop)
+    }
+
+    /// The first mapped user page above `after`: (va, flags).
+    pub async fn next_page(self, domain: CapSlot, after: u64) -> Result<Option<(u64, u64)>, Error> {
+        match self.call(MemoryRequest::Pages { after, domain }).await? {
+            MemoryReply::Page { va, flags } => Ok(Some((va, flags))),
+            MemoryReply::Empty {} => Ok(None),
+            _ => Err(Error::BadCap),
+        }
+    }
+
+    /// Read up to 2 KiB at `va` in `domain` into `out`; returns its length.
+    pub async fn read(self, domain: CapSlot, va: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let len = out.len().min(abi::PAYLOAD_MAX) as u64;
+        let d = ask(self.0, MemoryRequest::Read { va, len, domain }.encode()).await?;
+        match MemoryReply::decode(&d, &[]).map_err(decode_err)? {
+            MemoryReply::Data {} => Ok(d.copy_payload(out)),
+            MemoryReply::Error { code: c } => Err(code(c)),
             _ => Err(Error::BadCap),
         }
     }

@@ -94,6 +94,7 @@ fn launch(cx: &mut Ctx, name: &str, done: ActorId, tb: u64) -> bool {
         "monitor" => shell_demo(cx, done, tb, abi::boot::MONITOR_TEST),
         "ui" => shell_demo(cx, done, tb, abi::boot::UI_TEST),
         "drawlist" => shell_demo(cx, done, tb, abi::boot::DRAWLIST_TEST),
+        "checkpoint" => shell_demo(cx, done, tb, abi::boot::CHECKPOINT_TEST),
         "rwindow" => shell_demo(cx, done, tb, abi::boot::RWINDOW_TEST),
         "bench" => bench_demo(cx, done, tb),
         "banker" => banker_demo(cx, done, tb),

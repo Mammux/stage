@@ -102,3 +102,17 @@ Buffers carry bulk data between domains without copying.
   and checks `#bufstats`; the network stack's socket and frame rings
   (`sockring`) are separate and larger, tuned for TCP shards
   ([network.md](network.md)).
+
+## Checkpoint and restore
+
+Spawn `#quiesce(domain)` sets the explicit suspension bit and waits until
+no actor of the domain is `Running`. Memory `#pages(after)` walks mapped
+user pages in ascending address order, `#read(va, len)` returns up to
+2 KiB of a page, and `#load(va)` writes it back. `demo=checkpoint` uses
+these to freeze a `migrant` domain, copy its mapped pages (below the
+handler stacks) into a buffer, kill the domain, load the same ELF into a
+fresh domain, write the pages back before `#start`, and continue the
+program's state. The mechanism is page-level and assumes the restored
+domain has the same ELF mapping; capability tables, mailboxes, timers and
+link questions are not serialized, and migration over a link is not yet
+wired to it.

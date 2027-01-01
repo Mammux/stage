@@ -261,6 +261,8 @@ pub mod boot {
     /// `demo=ui`: the GUI toolkit's widget gallery, started from a
     /// terminal.
     pub const UI_TEST: u64 = 1 << 24;
+    /// `demo=checkpoint`: domain checkpoint/restore.
+    pub const CHECKPOINT_TEST: u64 = 1 << 25;
     /// Every GUI test bit.
     pub const GUI_TESTS: u64 = GPU_TEST | WINDOWS_TEST | INPUT_TEST | TERM_TEST | WINREVOKE_TEST | WINRESTART_TEST | EMBED_TEST | CLOCK_TEST | DRAWLIST_TEST | RWINDOW_TEST | MONITOR_TEST | UI_TEST;
     /// A real-time clock is there: its registers follow the input

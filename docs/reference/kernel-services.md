@@ -18,6 +18,7 @@ change both together.
 | `#grant(ms)` | a domain capability with BANK | adds CPU time and resumes a budget-exhausted domain (unless explicitly suspended) |
 | `#suspend` / `#resume` | a domain capability with BANK | explicit suspension between handlers; `#resume` clears only the explicit bit |
 | `#context(class, slice_ms)` | a domain capability with BANK | sets the scheduling class (`abi::sched::NORMAL`, `LATENCY`, `BATCH`, `IDLE`) and slice if nonzero |
+| `#quiesce` | a domain capability with BANK | suspends the domain and waits until none of its actors is running |
 | `#quota(kind, amount)` | a domain capability with BANK | sets a domain quota: `abi::bank::CAPS` limits live capability slots (0 restores the hard limit); `#ok` or `#error(BadCap)` |
 | `#kill` | a domain capability with BANK | destroys the domain and its children |
 | `#trace(on)` | a domain capability | sets whether the domain's sends are traced |
@@ -44,6 +45,8 @@ Requests name a domain in caps[0] and need MAP on it.
 | `#phys(va)` | caps[1] the DMA capability | `#phys(address)`: the physical address behind `va` |
 | `#alloc_buf(pages)` | | `#buf(address, pages)` + a buffer capability, up to 2,048 pages (8 MiB) |
 | `#bufstats` | caps[0] a domain | `#bufstats(owned_pages, mapped_pages)` for that domain |
+| `#pages(after)` | caps[0] a domain | `#page(va, flags)` for the next mapped user page above `after`, or `#empty` |
+| `#read(va, len)` | caps[0] a domain | `#data` with up to 2 KiB of its memory |
 | `#stack(kib)` | | grows each hart's handler stack, up to 48 KiB |
 | `#sync` | | replies once everything sent before has been done |
 | `#stats` | | `#stats(heap bytes, frames in use, frames, live buffers, pooled envelope bytes)` |

@@ -30,6 +30,8 @@ crate::messages! {
         /// Set the scheduling class (`abi::sched`) and optionally the
         /// handler slice in milliseconds (needs BANK).
         Context("context") { word class @ 0, word slice_ms @ 1, cap domain @ 0 },
+        /// Suspend and wait until no actor of the domain is running.
+        Quiesce("quiesce") { cap domain @ 0 },
         /// Destroy a domain (needs BANK).
         Kill("kill") { cap domain @ 0 },
         /// Record what the program in `domain` was granted
@@ -90,6 +92,10 @@ crate::messages! {
         Free("free") { cap buf @ 0 },
         /// Buffer pages owned (charged to) and mapped into `domain`.
         BufStats("bufstats") { cap domain @ 0 },
+        /// The first mapped user page above `after`, or `#empty`.
+        Pages("pages") { word after @ 0, cap domain @ 0 },
+        /// Up to 2 KiB of `domain`'s memory at `va`; answered `#data`.
+        Read("read") { word va @ 0, word len @ 1, cap domain @ 0 },
         /// Answers once everything sent before is done.
         Sync("sync") {},
         Stats("stats") {},
@@ -108,6 +114,12 @@ crate::messages! {
         Buf("buf") { word va @ 0, word pages @ 1, cap buf @ 0, cap copy @ 1 },
         /// Buffer pages owned and currently mapped in a domain.
         BufStats("bufstats") { word owned @ 0, word mapped @ 1 },
+        /// Next mapped user page and its low PTE flags.
+        Page("page") { word va @ 0, word flags @ 1 },
+        /// No more mapped pages.
+        Empty("empty") {},
+        /// `#read` succeeded; payload holds the bytes.
+        Data("data") {},
         /// Kernel heap bytes in use, frames in use, frames, live buffers,
         /// bytes of pooled envelope nodes.
         Stats("stats") { word heap @ 0, word frames_used @ 1, word frames @ 2, word buffers @ 3, word pooled @ 4 },
@@ -146,6 +158,10 @@ mod tests {
         assert_eq!((w.message.tag, w.message.data[0], w.message.data[1], w.message.caps[0]), (tag!("context"), abi::sched::LATENCY, 5, CapSlot(4)));
         let w = MemoryRequest::BufStats { domain: CapSlot(5) }.encode();
         assert_eq!((w.message.tag, w.message.caps[0]), (tag!("bufstats"), CapSlot(5)));
+        let w = MemoryRequest::Pages { after: 0x1000, domain: CapSlot(5) }.encode();
+        assert_eq!((w.message.tag, w.message.data[0], w.message.caps[0]), (tag!("pages"), 0x1000, CapSlot(5)));
+        let w = MemoryRequest::Read { va: 0x2000, len: 2048, domain: CapSlot(5) }.encode();
+        assert_eq!((w.message.tag, w.message.data[0], w.message.data[1], w.message.caps[0]), (tag!("read"), 0x2000, 2048, CapSlot(5)));
         let w = NameRequest::Name { domain: CapSlot(4), name: b"clock" }.encode();
         assert_eq!((w.message.tag, w.message.caps[0], w.payload), (tag!("name"), CapSlot(4), &b"clock"[..]));
     }

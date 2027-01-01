@@ -56,6 +56,10 @@ when a change leaves something out or an idea for later comes up.
   than every free run cannot move, so free space can still stay
   fragmented when only such files sit between small holes.
 * No appending in place.
+* Domain checkpoint/restore copies mapped user pages into a root buffer
+  for a domain reloaded from the same ELF (`demo=checkpoint`); capability
+  tables, mailboxes, timers and link questions are not serialized, and
+  live migration over links is not wired to it yet.
 * At most 511 files and directories on a disk in all.
 * One disk only.
 

@@ -20,6 +20,7 @@ runs every demo that needs no typing or network in one boot.
 | `bench` | ask round trips between user actors |
 | `banker` | slices, budgets, `#exhausted`, `Full` and `#writable`, the kernel-memory quota |
 | `schedule` | spawn `#context` classes, latency priority over normal work, explicit `#suspend`/`#resume` |
+| `checkpoint` | quiesce a domain, copy its mapped pages, destroy it, reload the ELF, restore its memory and continue state |
 | `proxy` | monitor, intention and scheduler proxies |
 | `revoke` | caretakers, transitive membrane revocation and the capability-slot quota |
 | `supervise` | a supervisor and a name server |

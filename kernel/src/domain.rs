@@ -460,6 +460,23 @@ impl Domain {
         self.suspend.fetch_or(2, SeqCst);
     }
 
+    /// Suspend and wait until none of the domain's actors is running, so
+    /// its memory and mailbox state can be read.
+    pub fn quiesce(&self) {
+        self.suspend_explicit();
+        let ids = self.actors.lock().clone();
+        for id in ids {
+            loop {
+                let running = actor::get(id).is_ok_and(|a| a.status() == actor::Status::Running);
+                if !running {
+                    break;
+                }
+                crate::arch::interrupt_window();
+                core::hint::spin_loop();
+            }
+        }
+    }
+
     /// Clear an explicit `#suspend` (a CPU-exhausted domain stays parked).
     pub fn resume_explicit(&self) {
         let parked = {
