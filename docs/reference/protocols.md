@@ -70,6 +70,7 @@ the layout.
 | `manifest` | not messages: the text a program's `rt::manifest!` puts in its ELF section `.stage.manifest`, one need a line (`workers`, `timer`, `window`, `shells`, `observe`, `data`, `dir PATH`, `service NAME`, `listen PORT`, `provide NAME`; `SERVICES` lists the names root grants, `PROVIDED` the services a program may provide, `listen_allowed` the ports); `Manifest::of_elf` finds and parses it (no section: only the console) | (root's loader) |
 | `names` | name server: `take`, `register`, `unregister`, `lookup`, `list`; `ok`, `found`, `none`, `names` | `rt::nameserver` (`register`, `lookup`) |
 | `caretaker` | caretaker set-up and revoke capability: `take`, `retarget`, `revoke` | `rt::caretaker` (`retarget`, `revoke`) |
+| `users` | users service: `keys` (principal -> `keys(role, count)` with concatenated 32-byte Ed25519 keys), `open` (principal -> `opened(sid, transient)` with the namespace capability), `end(sid)`, `delegate(scope, peer)`, `undelegate(peer)`, `home(name)` -> `home` capability; badge helpers `session_badge`, `peer_badge` ([subsystems/users.md](../subsystems/users.md)) | sessions use it through `rt::protocols::users` |
 | `proxy` | what proxies send: `observed` notices, `violation` and `error` refusals | `rt::proxy` |
 | `grant` | `#grant` with two named capabilities | `rt::names` |
 | `gpu` | GPU driver: `mode`, `flush`, `cursor` | `rt::gpu::Gpu` |

@@ -132,6 +132,11 @@ pub struct Boot {
     /// The host key's keeper (SSH design, step 5), and whether to test it
     /// and time the cryptography after boot (`demo=keys`).
     pub sshkeys: CapSlot,
+    /// The users service (local accounts, namespaces, delegations), its
+    /// domain, and the namespace capability of each live user session.
+    pub users: CapSlot,
+    users_dom: CapSlot,
+    pub(crate) session_fs: [CapSlot; MAX_USER_SESSIONS],
     /// This instance's name for links (`name=` at boot, else "stage").
     pub name: [u8; 16],
     pub name_len: usize,
@@ -158,6 +163,45 @@ pub struct Boot {
 impl Boot {
     pub fn names(&self) -> Option<Names> {
         self.names
+    }
+}
+
+/// Start the users service: accounts, session namespaces and delegations.
+/// It gets the name-server lookup capability, the writable disk, the
+/// read-only hidden view of the disk (for `/system`), the spawn actor and
+/// its own domain (for namespace and caretaker actors).
+async fn start_users() -> Result<(), Error> {
+    let (dom, users) = load_program("users").await?;
+    let up = async {
+        let names = b().names.ok_or(Error::BadCap)?.client()?;
+        let actor_fs = sup().actor(FS);
+        let fs = rt::mint(actor_fs, CLIENT | WRITE | 22, rights::SEND)?;
+        let sysfs = rt::mint(actor_fs, CLIENT | rt::abi::fs::HIDE_PRIVATE | 22, rights::SEND | rights::GRANT)?;
+        let spawn = only(SPAWN, rights::SEND | rights::GRANT);
+        let domain = only(dom, rights::SPAWN | rights::GRANT);
+        let copied = [names, fs, sysfs, spawn, domain];
+        let granted = (|| {
+            named(users, [(tag!("names"), names), (tag!("fs"), fs)])?;
+            named(users, [(tag!("sysfs"), sysfs), (tag!("spawn"), spawn)])?;
+            named(users, [(tag!("domain"), domain), (0, NO_CAP)])
+        })();
+        for c in copied {
+            if c != NO_CAP {
+                let _ = rt::drop_cap(c);
+            }
+        }
+        granted.map_err(|_| Error::BadCap)?;
+        let d = call(users, &Message::new(tag!("start"))).await?;
+        if d.tag != tag!("ok") {
+            return Err(Error::BadCap);
+        }
+        b().users = users;
+        b().users_dom = dom;
+        Ok(())
+    };
+    match up.await {
+        Ok(()) => Ok(()),
+        Err(e) => Err(abandon(dom, users, e)),
     }
 }
 
@@ -188,6 +232,9 @@ static mut B: Boot = Boot {
     entropy: NO_CAP,
     entropy_test: false,
     sshkeys: NO_CAP,
+    users: NO_CAP,
+    users_dom: NO_CAP,
+    session_fs: [NO_CAP; MAX_USER_SESSIONS],
     name: [0; 16],
     name_len: 0,
     keys_test: false,
@@ -217,6 +264,8 @@ static mut ECHOSUP: Supervisor<1> = Supervisor::new(["echod"]);
 /// The traditional small services (discard, daytime, qotd, chargen,
 /// time and finger), also re-listening when shard 0 restarts.
 static mut INETDSUP: Supervisor<1> = Supervisor::new(["inetd"]);
+/// Live user sessions whose filesystem namespace root holds for `#run`.
+pub const MAX_USER_SESSIONS: usize = 8;
 /// The remote shell servers (SSH design, steps 3 and 6): telnet and SSH.
 static mut SRVSUP: Supervisor<2> = Supervisor::new(["telnetd", "sshd"]);
 const TELNETD: usize = 0;
@@ -426,7 +475,7 @@ pub const ROOT_SERVER: u64 = CLIENT | 8;
 
 /// May a request with this badge `#revoke` and `#crash`?
 pub fn admin(badge: u64) -> bool {
-    badge == ROOT_CONSOLE || badge == ROOT_ADMIN
+    badge == ROOT_CONSOLE || badge == ROOT_ADMIN || crate::users::session_admin(badge)
 }
 
 /// The stack's badge bit for a statistics-only client (`tcpip`'s
@@ -754,6 +803,9 @@ async fn boot() -> Result<(), &'static str> {
         crate::gui::start().await.map_err(|_| "start the GUI")?;
     }
     start_sshkeys().await.map_err(|_| "start the host key keeper")?;
+    if b().disk {
+        start_users().await.map_err(|_| "start the users service")?;
+    }
     if b().net {
         srvsup().configure(SPAWN, NO_CAP, INTENSITY, PERIOD_S * b().timebase);
         if !b().telnet_off {
@@ -819,8 +871,9 @@ async fn start_sshd() -> Result<Child, Error> {
             if net && w[2] != NO_CAP { rt::mint(w[2], CLIENT | 18, g)? } else { NO_CAP },
             if net && w[3] != NO_CAP { rt::mint(w[3], CLIENT | 18, g)? } else { NO_CAP },
             fsw,
+            if b().users != NO_CAP { rt::mint(b().users, 0, rights::SEND | rights::GRANT)? } else { NO_CAP },
         ];
-        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3, fsw] = copied;
+        let [own, me, spawn, keys, entropy, timer, memory, fs, user, admin, stats, full, names, tracer, n1, n2, n3, w0, w1, w2, w3, fsw, users] = copied;
         let granted = (|| {
             named(t, [(tag!("stack"), net_client(0, 15)), (tag!("root"), client(SELF, ROOT_SERVER & !CLIENT))])?;
             named(t, [(tag!("domain"), own), (tag!("self"), me)])?;
@@ -833,7 +886,8 @@ async fn start_sshd() -> Result<Child, Error> {
             named(t, [(tag!("net1"), n1), (tag!("net2"), n2)])?;
             named(t, [(tag!("net3"), n3), (tag!("web"), w0)])?;
             named(t, [(tag!("web1"), w1), (tag!("web2"), w2)])?;
-            named(t, [(tag!("web3"), w3), (tag!("fsw"), fsw)])
+            named(t, [(tag!("web3"), w3), (tag!("fsw"), fsw)])?;
+            named(t, [(tag!("users"), users), (0, NO_CAP)])
         })();
         for c in copied {
             if c != NO_CAP {
@@ -1675,6 +1729,9 @@ pub fn handle(d: &'static Delivery) {
     }
     if d.tag == tag!("shell") && d.is_request() && (d.badge == ROOT_SHELLS || d.badge == ROOT_GUEST_SHELLS) {
         return crate::gui::shell_for(d);
+    }
+    if crate::users::deliver(d) {
+        return;
     }
     crate::run::handle(d)
 }

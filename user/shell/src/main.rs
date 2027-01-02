@@ -731,6 +731,28 @@ async fn link_revoke(name: [u8; 128], len: usize) {
     }
 }
 
+/// `delegate PEER` / `undelegate PEER`: grant or revoke a linked peer's
+/// access to this local account's home directory.
+async fn delegate(peer: [u8; 128], len: usize, add: bool) {
+    use rt::protocols::users::Request as UsersRequest;
+    let name = core::str::from_utf8(&peer[..len]).unwrap_or("?");
+    let req = if add { UsersRequest::Delegate { scope: 0, peer: &peer[..len] } } else { UsersRequest::Undelegate { peer: &peer[..len] } };
+    let wire = req.encode();
+    let what = if add { "delegate" } else { "undelegate" };
+    let Ok(a) = ask_buf(cap(tag!("users")), &wire.message, wire.payload) else {
+        say!("{}: no answer", what);
+        return;
+    };
+    let d = a.await;
+    if d.tag == tag!("ok") {
+        say!("{}: {} {}", what, if add { "granted home to" } else { "revoked home from" }, name);
+    } else if d.tag == tag!("error") {
+        say!("{} {}: failed (#{})", what, name, d.data[0]);
+    } else {
+        say!("{} {}: no answer", what, name);
+    }
+}
+
 async fn revoke() {
     match call(cap(tag!("root")), &Message::new(tag!("revoke"))).await {
         Ok(d) if d.tag == tag!("ok") => say!("revoke: the root actor revoked our file system capability"),
@@ -942,6 +964,7 @@ fn needs(word: &str, rest: &str) -> Option<u64> {
     Some(match word {
         "ls" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" => tag!("fs"),
         "run" | "revoke" | "links" | "link" => tag!("root"),
+        "delegate" | "undelegate" => tag!("users"),
         "crash" if !rest.trim().is_empty() => tag!("root"),
         "crash" | "spin" => tag!("spawn"),
         "trace" => tag!("tracer"),
@@ -1003,7 +1026,7 @@ fn run(cmd: &str) {
         "help" => {
             say!("commands: help, echo <text>, time, lisp, crash [blk|fs|console|shell|net|web|web1..3|tcpip|tcpip1..3|echod|inetd|ssh], spin, ls, run <program> [&], revoke, names, trace on|off|dump|filter, ping [address], netstat, netloss <n>, push <text>, mem, exit");
             say!("files: ls [dir], write <file> <text>, cat <file>, cp <from> <to>, mv <from> <to>, sum <file>, rm [-r] <path>, mkdir <dir>, rmdir <dir>, cd [dir], pwd");
-            say!("links: links, link connect [IP:]PORT, link close NAME; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
+            say!("links: links, link connect [IP:]PORT, link close NAME, delegate PEER, undelegate PEER; linked instances' disks: HOST:<file>, e.g. ls beta:, cat beta:readme, cp beta:readme mine, run beta:hello");
             say!("running on a linked instance: HOST:run <program> [args], e.g. beta:run hello, beta:run alpha:hello");
         }
         "ls" | "run" | "revoke" | "write" | "cat" | "rm" | "cp" | "sum" | "cd" | "pwd" | "mkdir" | "rmdir" | "mv" if !s.disk => say!("{}: no disk", word),
@@ -1083,6 +1106,17 @@ fn run(cmd: &str) {
                 _ if recursive => start(rm_all(buf, n), After::Prompt),
                 _ => start(rm(buf, n), After::Prompt),
             };
+        }
+        "delegate" | "undelegate" => {
+            let peer = rest.trim().as_bytes();
+            if peer.is_empty() {
+                say!("usage: {} <peer>", word);
+                return prompt();
+            }
+            let mut buf = [0u8; 128];
+            let n = peer.len().min(buf.len());
+            buf[..n].copy_from_slice(&peer[..n]);
+            return start(delegate(buf, n, word == "delegate"), After::Prompt);
         }
         "revoke" => return start(revoke(), After::Prompt),
         "links" => return start(links(), After::Prompt),

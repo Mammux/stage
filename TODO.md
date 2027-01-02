@@ -132,6 +132,28 @@ when a change leaves something out or an idea for later comes up.
 * One program provides a service (`provide NAME`), the last one root
   ran; no name server lookup, and only `amqp` is known.
 
+## Users
+
+* Accounts are a flat `accounts` file with one key each and only the
+  `user` and `admin` profiles; no editing command, password login, key
+  rotation UI or account-lock command yet (deleting the file line and
+  rebooting disables an account).
+* No certificate-based offline login: `name@instance` requires the live
+  link to the home instance for `#keys`, and undelegated remote logins
+  get a transient local home instead of the home instance's files.
+* A delegated home is a link proxy: if the link drops, reads and writes
+  through an already open session's `/home` fail (`Gone`/`Dead`) and are
+  not remounted automatically when the link returns.
+* There is one delegation record per account and peer (read-write or
+  read-only) and no per-subdirectory delegation; a remote session cannot
+  itself delegate its transient home onward.
+* Namespace mounts are fixed (`system`, `home`, `data`, `tmp`, `www`),
+  at most eight namespaces live at once, and there is no per-user disk
+  quota beyond the shared disk.
+* Namespace file indices use the high 32 bits for the mount id; a
+  program that crafts raw fs requests could hold a stale index after a
+  session ends (the namespace actor is stopped then).
+
 ## Links between instances
 
 * Raw one-way sends have no backpressure across a link: the bridge's

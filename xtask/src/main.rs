@@ -709,6 +709,210 @@ fn rwindow_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
     (ok, format!("{a_text}\n----- beta -----\n{b_text}\n{report}"))
 }
 
+/// `demo=users`: two linked instances and host SSH sessions. `alpha` has
+/// the local account `alice` (key `id_test_user`). Checks local alice's
+/// namespace, a remote `alice@alpha` login on beta before delegation
+/// (transient local home), delegation from alpha (`delegate beta`), the
+/// delegated home mounted on beta back to alpha, revocation, and a new
+/// remote login falling back to a transient local home.
+fn users_test(k: &PathBuf, smp: u32, boot: &str) -> (bool, String) {
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    let link_port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).unwrap_or(4433);
+    let spawn = |mut cmd: Command| {
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("run qemu");
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        for r in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
+            let (out, mut r) = (out.clone(), r);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = r.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.lock().unwrap().extend_from_slice(&buf[..n]);
+                }
+            });
+        }
+        (child, out)
+    };
+    let text = |o: &Arc<Mutex<Vec<u8>>>| String::from_utf8_lossy(&o.lock().unwrap()).into_owned();
+    let has = |o: &Arc<Mutex<Vec<u8>>>, what: &str| text(o).contains(what);
+    let wait = |o: &Arc<Mutex<Vec<u8>>>, what: &str, limit: Duration| {
+        let start = Instant::now();
+        while !has(o, what) && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        has(o, what)
+    };
+    let wait_count = |o: &Arc<Mutex<Vec<u8>>>, what: &str, n: usize, limit: Duration| {
+        let start = Instant::now();
+        while text(o).matches(what).count() < n && start.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        text(o).matches(what).count() >= n
+    };
+    let fwd = format!(",hostfwd=tcp:127.0.0.1:{link_port}-:4433");
+    let mut beta_port = free_port();
+    while beta_port.abs_diff(link_port) < 32 {
+        beta_port = free_port();
+    }
+    let mut alpha_port = free_port();
+    while alpha_port.abs_diff(beta_port) < 32 || alpha_port.abs_diff(link_port) < 32 {
+        alpha_port = free_port();
+    }
+    let (mut beta, beta_out) = spawn(qemu_with(k, smp, &format!("{boot} name=beta link=listen"), beta_port, None, None, &fwd));
+    let mut ok = wait_prompt(&mut beta, &beta_out, Duration::from_secs(30));
+    let (mut alpha, alpha_out) = spawn(qemu(k, smp, &format!("{boot} name=alpha link=connect:{link_port}"), alpha_port, None, None));
+    ok &= wait_prompt(&mut alpha, &alpha_out, Duration::from_secs(30));
+    ok &= wait(&alpha_out, "link: up with beta", Duration::from_secs(20));
+    ok &= wait(&beta_out, "link: up with alpha", Duration::from_secs(20));
+    ok &= wait(&alpha_out, "beta's users service is users@beta", Duration::from_secs(20));
+    ok &= wait(&beta_out, "alpha's users service is users@alpha", Duration::from_secs(20));
+
+    let mut report = String::new();
+    let mut step = |what: &str, good: bool| {
+        report.push_str(&format!("host: users: {what}{}\n", if good { "" } else { " FAILED" }));
+        good
+    };
+    let beta_ssh = ssh_port(beta_port);
+    let alpha_ssh = ssh_port(alpha_port);
+
+    // Local account alice on alpha: namespace mounts, home writes and the
+    // manifest's data and read-only www directories.
+    let mut alpha_sess = Sess::open_as(alpha_ssh, "alice", "user", "curve25519-sha256");
+    let mut local_ok = alpha_sess.as_ref().is_some_and(|s| s.until("Type help.", 10) && s.until("stage> ", 10));
+    if let Some(s) = alpha_sess.as_mut() {
+        s.say("ls\n");
+        local_ok &= s.until("director(ies)", 15);
+        s.say("write home/hello from alice\n");
+        local_ok &= s.until("write: home/hello now has", 15);
+        s.say("cat home/hello\n");
+        local_ok &= s.until("from alice", 15);
+        s.say("write system/nope x\n");
+        local_ok &= s.until("write system/nope: not permitted", 15);
+        s.say("cat system/accounts\n");
+        local_ok &= s.until("cat system/accounts: no such file", 15);
+        let before = s.bytes();
+        let lses = s.count("file(s)");
+        s.say("ls system\n");
+        local_ok &= s.until_n("file(s)", lses + 1, 15);
+        if let Ok(seen) = s.seen.lock() {
+            let text = String::from_utf8_lossy(&seen[before.min(seen.len())..]);
+            local_ok &= !text.contains("accounts") && !text.contains("  home/") && !text.contains("  tmp/");
+        }
+        s.say("run notes add local note\n");
+        local_ok &= s.until("noted (", 20);
+        s.say("run notes\n");
+        local_ok &= s.until("- local note", 20);
+    }
+    ok &= step("local alice gets a per-user namespace and writes its home and data", local_ok);
+
+    // Remote login on beta before delegation: identity comes through the
+    // link, home is the transient local fallback.
+    let mut beta_trans = Sess::open_as(beta_ssh, "alice@alpha", "user", "curve25519-sha256");
+    let mut trans_ok = beta_trans.as_ref().is_some_and(|s| s.until("Type help.", 20) && s.until("stage> ", 10));
+    trans_ok &= wait(&beta_out, "transient local home", Duration::from_secs(20));
+    if let Some(s) = beta_trans.as_mut() {
+        s.say("ls\n");
+        trans_ok &= s.until("director(ies)", 15);
+        s.say("write home/note beta transient\n");
+        trans_ok &= s.until("write: home/note now has", 15);
+        s.say("cat home/note\n");
+        trans_ok &= s.until("beta transient", 15);
+        s.say("write system/nope x\n");
+        trans_ok &= s.until("write system/nope: not permitted", 15);
+        s.say("delegate beta\n");
+        trans_ok &= s.until("delegate: not permitted", 15);
+        s.say("exit\n");
+        trans_ok &= s.ended(15).is_some_and(|st| st.success());
+    }
+    ok &= step("remote alice@alpha logs in over the link with a transient local home", trans_ok);
+
+    // Delegate alpha's home to beta, then a remote session sees it as /home.
+    let mut delegate_ok = true;
+    if let Some(s) = alpha_sess.as_mut() {
+        s.say("delegate beta\n");
+        delegate_ok &= s.until("delegate: granted home to beta", 15);
+        s.say("write home/fromalpha hello from alpha\n");
+        delegate_ok &= s.until("write: home/fromalpha now has", 15);
+    } else {
+        delegate_ok = false;
+    }
+    ok &= step("alpha delegates alice's home to beta", delegate_ok);
+
+    let mut beta_del = Sess::open_as(beta_ssh, "alice@alpha", "user", "curve25519-sha256");
+    let mut del_ok = beta_del.as_ref().is_some_and(|s| s.until("Type help.", 20) && s.until("stage> ", 10));
+    del_ok &= wait(&beta_out, "delegated home", Duration::from_secs(20));
+    if let Some(s) = beta_del.as_mut() {
+        s.say("cat home/fromalpha\n");
+        del_ok &= s.until("hello from alpha", 15);
+        s.say("write home/frombeta hello from beta\n");
+        del_ok &= s.until("write: home/frombeta now has", 15);
+    }
+    let mut alpha_sees = false;
+    if let Some(s) = alpha_sess.as_mut() {
+        s.say("cat home/frombeta\n");
+        alpha_sees = s.until("hello from beta", 15);
+    }
+    ok &= step("the delegated session on beta reads and writes alpha's home", del_ok && alpha_sees);
+
+    // Revoke while the beta session is open: its mount stops working, and
+    // a new remote login falls back to a fresh transient local home.
+    let mut revoke_ok = false;
+    if let Some(s) = alpha_sess.as_mut() {
+        s.say("undelegate beta\n");
+        revoke_ok = s.until("undelegate: revoked home from beta", 15);
+    }
+    let mut blocked = false;
+    if let Some(s) = beta_del.as_mut() {
+        s.say("write home/shouldfail x\n");
+        blocked = s.until("write home/shouldfail: ", 10);
+        s.say("exit\n");
+        revoke_ok &= s.ended(15).is_some_and(|st| st.success());
+    }
+    let mut beta_fallback = Sess::open_as(beta_ssh, "alice@alpha", "user", "curve25519-sha256");
+    let mut fallback_ok = beta_fallback.as_ref().is_some_and(|s| s.until("Type help.", 20) && s.until("stage> ", 10));
+    fallback_ok &= wait_count(&beta_out, "transient local home", 2, Duration::from_secs(20));
+    if let Some(s) = beta_fallback.as_mut() {
+        s.say("cat home/fromalpha\n");
+        fallback_ok &= s.until("no such file", 15);
+        s.say("exit\n");
+        fallback_ok &= s.ended(15).is_some_and(|st| st.success());
+    }
+    ok &= step("undelegate revokes the mounted home and a new login gets a transient one", revoke_ok && blocked && fallback_ok);
+
+    if let Some(s) = alpha_sess.as_mut() {
+        s.say("exit\n");
+        ok &= s.ended(15).is_some_and(|st| st.success());
+    }
+
+    // End alpha through its console shell so its demo reports PASS.
+    if let Some(stdin) = alpha.stdin.as_mut() {
+        let _ = stdin.write_all(b"exit\n");
+        let _ = stdin.flush();
+    }
+    let start = Instant::now();
+    ok = loop {
+        if let Some(st) = alpha.try_wait().unwrap() {
+            break ok && st.success();
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            let _ = alpha.kill();
+            let _ = alpha.wait();
+            alpha_out.lock().unwrap().extend_from_slice(b"\n<timed out>");
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = beta.kill();
+    let _ = beta.wait();
+    std::thread::sleep(Duration::from_millis(200));
+    let (a_text, b_text) = (text(&alpha_out), text(&beta_out));
+    (ok, format!("{a_text}\n----- beta -----\n{b_text}\n{report}"))
+}
+
 /// What the listening instance's shell (`beta`) types in `demo=link`:
 /// alpha's disk, through `alpha:` names. Root publishes the read-only
 /// `fs`, so the write is refused.
@@ -947,8 +1151,13 @@ struct Sess {
 impl Sess {
     /// Log in with test key `who` (`port` is the SSH host port).
     fn open(port: u16, who: &str, kex: &str) -> Option<Sess> {
+        Self::open_as(port, "stage", who, kex)
+    }
+
+    /// Log in as login name `user` with test key `who`.
+    fn open_as(port: u16, user: &str, who: &str, kex: &str) -> Option<Sess> {
         use std::io::Read;
-        let mut child = ssh_cmd(port, &["-tt", "-i", &ssh_key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "stage@127.0.0.1"])
+        let mut child = ssh_cmd(port, &["-tt", "-i", &ssh_key(who), "-o", "IdentitiesOnly=yes", "-o", &format!("KexAlgorithms={kex}"), "-l", user, "127.0.0.1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -2302,6 +2511,17 @@ const TESTS: &[Test] = &[
         check: Some(check_logins),
         net: Some(("mem\r", "mem: kernel heap", talk_logins)),
     },
+    // Users across a link: local and remote namespaces, delegation and
+    // revocation (see users_test).
+    Test {
+        args: "demo=users",
+        secs: 240,
+        input: no_input,
+        expect: "host: users: local alice gets a per-user namespace and writes its home and data|host: users: remote alice@alpha logs in over the link with a transient local home|host: users: alpha delegates alice's home to beta|host: users: the delegated session on beta reads and writes alpha's home|host: users: undelegate revokes the mounted home and a new login gets a transient one|PASS",
+        ready: "",
+        check: None,
+        net: None,
+    },
     // Networked messages: two instances, a bridge each, root's checks
     // through the link (see link_test).
     Test {
@@ -2418,6 +2638,8 @@ fn main() {
                         storage_test(&k, smp, &boot, t)
                     } else if args.starts_with("demo=rwindow") {
                         rwindow_test(&k, smp, &boot)
+                    } else if args.starts_with("demo=users") {
+                        users_test(&k, smp, &boot)
                     } else if args.starts_with("demo=link") {
                         link_test(&k, smp, &boot, t)
                     } else {

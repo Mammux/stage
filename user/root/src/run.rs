@@ -143,8 +143,10 @@ pub fn start(d: &Delivery, remote: Option<usize>) {
     let (given, parent) = (keep(d.caps[0]), if remote.is_some() { NO_CAP } else { keep(d.caps[1]) });
     unsafe { *core::ptr::addr_of_mut!(PEER_DISPLAY) = if remote.is_some() { keep(d.caps[1]) } else { NO_CAP } };
     *running = true;
-    let (fs, console) = (Fs(crate::boot::disk_fs()), crate::boot::b().console);
-    if crate::boot::exec().spawn(run(fs, cont, given, parent, console)).is_err() {
+    let fs = Fs(crate::boot::disk_fs());
+    let ns = crate::users::session_fs(d.badge).map(Fs).unwrap_or(fs);
+    let console = crate::boot::b().console;
+    if crate::boot::exec().spawn(run(fs, ns, cont, given, parent, console)).is_err() {
         *running = false;
         failed(cont, "busy");
         let display = unsafe { core::mem::replace(&mut *core::ptr::addr_of_mut!(PEER_DISPLAY), NO_CAP) };
@@ -176,7 +178,7 @@ async fn locate(fs: Fs, name: &[u8]) -> Result<(Fs, &[u8], bool), &'static str> 
 
 /// One `#run`: read `NAME`, load it, start it with the caller's
 /// continuation `cont`.
-async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, _console: CapSlot) {
+async fn run(fs: Fs, ns: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, _console: CapSlot) {
     let mut cont = cont;
     // SAFETY: set by `handle` for this run, which is the only one.
     let (buf, len) = unsafe { &*core::ptr::addr_of!(NAME) };
@@ -231,7 +233,7 @@ async fn run(fs: Fs, cont: CapSlot, mut given: CapSlot, parent: CapSlot, _consol
         // For the system monitor: what it was granted.
         grants.record(dom, gui);
         // What else its manifest asks for: workers, the timer, directories.
-        if let Err(why) = grants.give(actor, dom, label).await {
+        if let Err(why) = grants.give(actor, dom, label, ns).await {
             let _ = rt::drop_cap(actor);
             let _ = rt::drop_cap(dom);
             return Err(why);
@@ -419,7 +421,7 @@ impl Grants {
     /// domain with SPAWN and GRANT, the number of harts; its actors are
     /// charged to its domain like the program itself), `Setup::Timer`,
     /// its services (`Setup::Service`) and its directories from our disk.
-    async fn give(self, actor: CapSlot, dom: CapSlot, label: &str) -> Result<(), &'static str> {
+    async fn give(self, actor: CapSlot, dom: CapSlot, label: &str, disk: Fs) -> Result<(), &'static str> {
         use crate::boot::{only, SPAWN};
         use rt::abi::rights;
         use rt::program::Setup;
@@ -453,11 +455,9 @@ impl Grants {
         if !self.data && self.dirs.iter().all(|d| d.1 == 0) {
             return Ok(());
         }
-        let disk = crate::boot::disk_fs();
-        if disk == NO_CAP {
+        if disk.0 == NO_CAP {
             return Err("no disk for its directories");
         }
-        let disk = Fs(disk);
         if self.data {
             // `data/NAME`, made on its first run.
             let short = label.rsplit(':').next().unwrap_or(label).as_bytes();
